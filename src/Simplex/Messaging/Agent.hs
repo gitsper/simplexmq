@@ -2243,15 +2243,12 @@ getAsyncCmdWorker hasWork c connId server =
 data CommandCompletion = CCMoved | CCCompleted | CCDeleted
 
 runCommandProcessing :: AgentClient -> ConnId -> Maybe SMPServer -> Worker -> AM ()
-runCommandProcessing c@AgentClient {subQ} connId server_ Worker {doWork} = do
+runCommandProcessing c@AgentClient {subQ} connId server_ w@Worker {doWork} = do
   AgentConfig {messageRetryInterval = RetryInterval2 {riFast}, commandQuotaRetryInterval} <- asks config
   let ri = RetryInterval2 {riSlow = commandQuotaRetryInterval, riFast}
-  forever $ do
-    atomically $ endAgentOperation c AOSndNetwork
-    lift $ waitForWork doWork
-    liftIO $ throwWhenInactive c
-    atomically $ beginAgentOperation c AOSndNetwork
-    withWork c doWork (\db -> getPendingServerCommand db connId server_) $ runProcessCmd ri
+  whileHasWork w $
+    ExceptT $ agentOperationBracket c AOSndNetwork throwWhenInactive $ runExceptT $
+      withWork c doWork (\db -> getPendingServerCommand db connId server_) $ runProcessCmd ri
   where
     runProcessCmd ri cmd = do
       pending <- newTVarIO []
@@ -2625,14 +2622,9 @@ submitPendingMsg c sq = unless (securingSndQueue sq) $ do
   void $ getDeliveryWorker True c sq
 
 runSmpQueueMsgDelivery :: AgentClient -> SndQueue -> (Worker, TMVar ()) -> AM ()
-runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server, queueMode} (Worker {doWork}, qLock) = do
+runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server, queueMode} (w@Worker {doWork}, qLock) = do
   AgentConfig {messageRetryInterval = ri, messageTimeout, serviceResponseTimeout, helloTimeout, quotaExceededTimeout} <- asks config
-  forever $ do
-    atomically $ endAgentOperation c AOSndNetwork
-    lift $ waitForWork doWork
-    liftIO $ throwWhenInactive c
-    liftIO $ throwWhenNoDelivery c sq
-    atomically $ beginAgentOperation c AOSndNetwork
+  whileHasWork w $ ExceptT $ agentOperationBracket c AOSndNetwork (\c' -> throwWhenInactive c' >> throwWhenNoDelivery c' sq) $ runExceptT $
     withWork c doWork (\db -> getPendingQueueMsg db connId sq) $
       \(rq_, PendingMsgData {msgId, msgType, msgBody, pqEncryption, msgFlags, msgRetryState, internalTs, internalSndId, prevMsgHash, pendingMsgPrepData_}) -> do
         atomically $ endAgentOperation c AOMsgDelivery -- this operation begins in submitPendingMsg
