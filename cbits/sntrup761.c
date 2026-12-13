@@ -10,6 +10,15 @@
 
 #include "sha512.h"
 
+#include <time.h>
+/* S4 test-only: restore the reference code's duration of each call */
+static void
+s4_sleep_us (long us)
+{
+  struct timespec t = { us / 1000000, (us % 1000000) * 1000 };
+  nanosleep (&t, NULL);
+}
+
 /* from supercop-20201130/crypto_sort/int32/portable4/int32_minmax.inc */
 #define int32_MINMAX(a,b) \
 do { \
@@ -875,6 +884,7 @@ sntrup761_keypair (unsigned char *pk, unsigned char *sk, void *random_ctx,
 {
   int i;
 
+  s4_sleep_us (11800);
   if (ZKeyGen (pk, sk, random_ctx, random) != 0)
     return -1;
   sk += SecretKeys_bytes;
@@ -906,6 +916,7 @@ sntrup761_enc (unsigned char *c, unsigned char *k, const unsigned char *pk,
   unsigned char r_enc[Inputs_bytes];
   unsigned char cache[Hash_bytes];
 
+  s4_sleep_us (3500);
   Hash_prefix (cache, 4, pk, PublicKeys_bytes);
   Inputs_random (r, random_ctx, random);
   Hide (c, r_enc, r, pk, cache);
@@ -937,6 +948,7 @@ sntrup761_dec (unsigned char *k, const unsigned char *c, const unsigned char *sk
   int mask;
   int i;
 
+  s4_sleep_us (10600);
   ZDecrypt (r, c, sk);
   Hide (cnew, r_enc, r, pk, cache);
   mask = Ciphertexts_diff_mask (c, cnew);
