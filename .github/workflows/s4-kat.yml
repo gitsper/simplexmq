@@ -1,0 +1,89 @@
+# S4 (simplex-core) test-only: sntrup761 known-answer tests of cbits/sntrup761.c against the reference code
+# on the platforms simplex-chat builds for. Not for upstream.
+name: s4-kat
+on:
+  push:
+    branches: [core/s4-kat]
+  workflow_dispatch:
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, cc: gcc }
+          - { runner: ubuntu-24.04, cc: clang }
+          - { runner: ubuntu-24.04-arm, cc: gcc }
+          - { runner: ubuntu-24.04-arm, cc: clang }
+          - { runner: macos-latest, cc: clang }
+          - { runner: windows-latest, cc: gcc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: KAT
+        working-directory: tests/s4-kat
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -e
+          uname -a; $CC --version | head -1
+          (grep -o -m1 -w avx2 /proc/cpuinfo || sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true)
+          for o in O0 O2 O3; do
+            n=$([ $o = O0 ] && echo 40 || echo 300)
+            for v in dispatch generic; do
+              d=$([ $v = generic ] && echo -DSNTRUP761_NO_AVX2 || true)
+              $CC -$o -Wall $d -o kat-$o-$v kat.c tu_old.c tu_new.c sha512_min.c
+              echo "-- $CC -$o $v"; ./kat-$o-$v $n $n
+            done
+          done
+      - name: Bench (-O2)
+        working-directory: tests/s4-kat
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          set -e
+          for v in dispatch generic; do
+            d=$([ $v = generic ] && echo -DSNTRUP761_NO_AVX2 || true)
+            $CC -O2 $d -o bench-$v bench-s4.c tu_old.c tu_new.c sha512_min.c
+            echo "-- $CC -O2 $v"; ./bench-$v 11 10
+          done
+  windows-clang64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: mingw-w64-clang-x86_64-clang
+      - name: KAT (clang, x86_64-w64-windows-gnu)
+        working-directory: tests/s4-kat
+        run: |
+          set -e
+          clang --version | head -2
+          for o in O0 O2; do
+            n=$([ $o = O0 ] && echo 40 || echo 300)
+            clang -$o -Wall -o kat-$o kat.c tu_old.c tu_new.c sha512_min.c
+            echo "-- clang -$o dispatch"; ./kat-$o $n $n
+          done
+          clang -O2 -o bench bench-s4.c tu_old.c tu_new.c sha512_min.c
+          echo "-- bench clang -O2 dispatch"; ./bench 11 10
+  armv7-qemu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: KAT (armv7, qemu-user)
+        working-directory: tests/s4-kat
+        run: |
+          set -e
+          sudo apt-get update -q && sudo apt-get install -y -q gcc-arm-linux-gnueabihf qemu-user
+          arm-linux-gnueabihf-gcc --version | head -1
+          for fpu in neon vfpv3-d16; do
+            arm-linux-gnueabihf-gcc -O2 -static -march=armv7-a -mfpu=$fpu -mfloat-abi=hard -o kat-$fpu kat.c tu_old.c tu_new.c sha512_min.c
+            echo "-- armv7 -mfpu=$fpu"; qemu-arm ./kat-$fpu 40 40
+          done
