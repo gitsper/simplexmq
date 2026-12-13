@@ -24,6 +24,7 @@ extra-source-files:
     CHANGELOG.md
     cbits/sha512.h
     cbits/sntrup761.h
+    cbits/sntrup761_poly.inc
     cbits/blst/**/*.c
     cbits/blst/**/*.h
     cbits/blst/**/*.s

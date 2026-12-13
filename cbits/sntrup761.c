@@ -430,134 +430,7 @@ R3_fromRq (small * out, const Fq * r)
     out[i] = F3_freeze (r[i]);
 }
 
-/* h = f*g in the ring R3 */
-static void
-R3_mult (small * h, const small * f, const small * g)
-{
-  small fg[p + p - 1];
-  small result;
-  int i, j;
-
-  for (i = 0; i < p; ++i)
-    {
-      result = 0;
-      for (j = 0; j <= i; ++j)
-        result = F3_freeze (result + f[j] * g[i - j]);
-      fg[i] = result;
-    }
-  for (i = p; i < p + p - 1; ++i)
-    {
-      result = 0;
-      for (j = i - p + 1; j < p; ++j)
-        result = F3_freeze (result + f[j] * g[i - j]);
-      fg[i] = result;
-    }
-
-  for (i = p + p - 2; i >= p; --i)
-    {
-      fg[i - p] = F3_freeze (fg[i - p] + fg[i]);
-      fg[i - p + 1] = F3_freeze (fg[i - p + 1] + fg[i]);
-    }
-
-  for (i = 0; i < p; ++i)
-    h[i] = fg[i];
-}
-
-/* returns 0 if recip succeeded; else -1 */
-static int
-R3_recip (small * out, const small * in)
-{
-  small f[p + 1], g[p + 1], v[p + 1], r[p + 1];
-  int i, loop, delta;
-  int sign, swap, t;
-
-  for (i = 0; i < p + 1; ++i)
-    v[i] = 0;
-  for (i = 0; i < p + 1; ++i)
-    r[i] = 0;
-  r[0] = 1;
-  for (i = 0; i < p; ++i)
-    f[i] = 0;
-  f[0] = 1;
-  f[p - 1] = f[p] = -1;
-  for (i = 0; i < p; ++i)
-    g[p - 1 - i] = in[i];
-  g[p] = 0;
-
-  delta = 1;
-
-  for (loop = 0; loop < 2 * p - 1; ++loop)
-    {
-      for (i = p; i > 0; --i)
-        v[i] = v[i - 1];
-      v[0] = 0;
-
-      sign = -g[0] * f[0];
-      swap = int16_t_negative_mask (-delta) & int16_t_nonzero_mask (g[0]);
-      delta ^= swap & (delta ^ -delta);
-      delta += 1;
-
-      for (i = 0; i < p + 1; ++i)
-        {
-          t = swap & (f[i] ^ g[i]);
-          f[i] ^= t;
-          g[i] ^= t;
-          t = swap & (v[i] ^ r[i]);
-          v[i] ^= t;
-          r[i] ^= t;
-        }
-
-      for (i = 0; i < p + 1; ++i)
-        g[i] = F3_freeze (g[i] + sign * f[i]);
-      for (i = 0; i < p + 1; ++i)
-        r[i] = F3_freeze (r[i] + sign * v[i]);
-
-      for (i = 0; i < p; ++i)
-        g[i] = g[i + 1];
-      g[p] = 0;
-    }
-
-  sign = f[0];
-  for (i = 0; i < p; ++i)
-    out[i] = sign * v[p - 1 - i];
-
-  return int16_t_nonzero_mask (delta);
-}
-
 /* ----- polynomials mod q */
-
-/* h = f*g in the ring Rq */
-static void
-Rq_mult_small (Fq * h, const Fq * f, const small * g)
-{
-  Fq fg[p + p - 1];
-  Fq result;
-  int i, j;
-
-  for (i = 0; i < p; ++i)
-    {
-      result = 0;
-      for (j = 0; j <= i; ++j)
-        result = Fq_freeze (result + f[j] * (int32_t) g[i - j]);
-      fg[i] = result;
-    }
-  for (i = p; i < p + p - 1; ++i)
-    {
-      result = 0;
-      for (j = i - p + 1; j < p; ++j)
-        result = Fq_freeze (result + f[j] * (int32_t) g[i - j]);
-      fg[i] = result;
-    }
-
-  for (i = p + p - 2; i >= p; --i)
-    {
-      fg[i - p] = Fq_freeze (fg[i - p] + fg[i]);
-      fg[i - p + 1] = Fq_freeze (fg[i - p + 1] + fg[i]);
-    }
-
-  for (i = 0; i < p; ++i)
-    h[i] = fg[i];
-}
 
 /* h = 3f in Rq */
 static void
@@ -569,69 +442,93 @@ Rq_mult3 (Fq * h, const Fq * f)
     h[i] = Fq_freeze (3 * f[i]);
 }
 
-/* out = 1/(3*in) in Rq */
-/* returns 0 if recip succeeded; else -1 */
+/* ----- quadratic-time polynomial arithmetic (sntrup761_poly.inc) */
+
+#define p_pad 768               /* p+1 rounded up to a multiple of 32 */
+#define Fq_qinv 15631           /* 1/q mod 2^16 */
+#define Fq_mont_r 1262          /* 2^16 mod q */
+
+#define POLY(name) name##_generic
+#define POLY_ATTR
+#define VLEN 16
+#include "sntrup761_poly.inc"
+#undef POLY
+#undef POLY_ATTR
+#undef VLEN
+
+/* x86_64: AVX2 versions, chosen at run time, so that binaries still run on CPUs without AVX2.
+   Not with GCC on Windows: it does not align the stack for 32-byte vectors there (GCC bug 54412). */
+#if defined(__x86_64__) && (defined(__clang__) || (defined(__GNUC__) && !defined(_WIN32))) && !defined(SNTRUP761_NO_AVX2)
+#define SNTRUP761_AVX2
+#endif
+
+#ifdef SNTRUP761_AVX2
+#include <cpuid.h>
+
+#define POLY(name) name##_avx2
+#define POLY_ATTR __attribute__ ((target ("avx2")))
+#define VLEN 32
+#include "sntrup761_poly.inc"
+#undef POLY
+#undef POLY_ATTR
+#undef VLEN
+
+static int
+cpu_has_avx2 (void)
+{
+  unsigned int a, b, c, d, xcr0, xcr0_hi;
+
+  if (!__get_cpuid (1, &a, &b, &c, &d) || !(c & bit_OSXSAVE) || !(c & bit_AVX))
+    return 0;
+  /* the OS saves the YMM registers */
+  __asm__ ("xgetbv" : "=a" (xcr0), "=d" (xcr0_hi) : "c" (0));
+  if ((xcr0 & 6) != 6 || __get_cpuid_max (0, NULL) < 7)
+    return 0;
+  __cpuid_count (7, 0, a, b, c, d);
+  return (b & bit_AVX2) != 0;
+}
+
+static int
+use_avx2 (void)
+{
+  static int cpu = 0;           /* 0: not checked yet, 1: generic, 2: AVX2 */
+  int c = __atomic_load_n (&cpu, __ATOMIC_RELAXED);
+
+  if (c == 0)
+    {
+      c = cpu_has_avx2 () ? 2 : 1;
+      __atomic_store_n (&cpu, c, __ATOMIC_RELAXED);
+    }
+  return c == 2;
+}
+
+#define POLY_DISPATCH(name) (use_avx2 () ? name##_avx2 : name##_generic)
+#else
+#define POLY_DISPATCH(name) name##_generic
+#endif
+
+static void
+R3_mult (small * h, const small * f, const small * g)
+{
+  POLY_DISPATCH (R3_mult) (h, f, g);
+}
+
+static int
+R3_recip (small * out, const small * in)
+{
+  return POLY_DISPATCH (R3_recip) (out, in);
+}
+
+static void
+Rq_mult_small (Fq * h, const Fq * f, const small * g)
+{
+  POLY_DISPATCH (Rq_mult_small) (h, f, g);
+}
+
 static int
 Rq_recip3 (Fq * out, const small * in)
 {
-  Fq f[p + 1], g[p + 1], v[p + 1], r[p + 1];
-  int i, loop, delta;
-  int swap, t;
-  int32_t f0, g0;
-  Fq scale;
-
-  for (i = 0; i < p + 1; ++i)
-    v[i] = 0;
-  for (i = 0; i < p + 1; ++i)
-    r[i] = 0;
-  r[0] = Fq_recip (3);
-  for (i = 0; i < p; ++i)
-    f[i] = 0;
-  f[0] = 1;
-  f[p - 1] = f[p] = -1;
-  for (i = 0; i < p; ++i)
-    g[p - 1 - i] = in[i];
-  g[p] = 0;
-
-  delta = 1;
-
-  for (loop = 0; loop < 2 * p - 1; ++loop)
-    {
-      for (i = p; i > 0; --i)
-        v[i] = v[i - 1];
-      v[0] = 0;
-
-      swap = int16_t_negative_mask (-delta) & int16_t_nonzero_mask (g[0]);
-      delta ^= swap & (delta ^ -delta);
-      delta += 1;
-
-      for (i = 0; i < p + 1; ++i)
-        {
-          t = swap & (f[i] ^ g[i]);
-          f[i] ^= t;
-          g[i] ^= t;
-          t = swap & (v[i] ^ r[i]);
-          v[i] ^= t;
-          r[i] ^= t;
-        }
-
-      f0 = f[0];
-      g0 = g[0];
-      for (i = 0; i < p + 1; ++i)
-        g[i] = Fq_freeze (f0 * g[i] - g0 * f[i]);
-      for (i = 0; i < p + 1; ++i)
-        r[i] = Fq_freeze (f0 * r[i] - g0 * v[i]);
-
-      for (i = 0; i < p; ++i)
-        g[i] = g[i + 1];
-      g[p] = 0;
-    }
-
-  scale = Fq_recip (f[0]);
-  for (i = 0; i < p; ++i)
-    out[i] = Fq_freeze (scale * (int32_t) v[p - 1 - i]);
-
-  return int16_t_nonzero_mask (delta);
+  return POLY_DISPATCH (Rq_recip3) (out, in);
 }
 
 /* ----- rounded polynomials mod q */

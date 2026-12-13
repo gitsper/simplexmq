@@ -16,10 +16,11 @@ import Crypto.Number.Serialize.LE (i2ospOf_)
 import qualified Crypto.PubKey.Curve25519 as X25519
 import qualified Crypto.PubKey.RSA as RSA
 import qualified Data.Aeson as J
-import Data.Bits (xor)
+import Data.Bits (shiftR, xor)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Either (isLeft, isRight)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
@@ -29,11 +30,11 @@ import Data.Time.Clock (UTCTime (..))
 import qualified Data.Text.Lazy as LT
 import qualified Data.Text.Lazy.Encoding as LE
 import Data.Type.Equality
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
 import qualified Data.X509 as X
 import qualified Data.X509.CertificateStore as XS
 import qualified Data.X509.Validation as XV
-import Foreign (FunPtr, allocaBytes, fillBytes, freeHaskellFunPtr, nullPtr)
+import Foreign (FunPtr, Ptr, allocaBytes, castPtr, fillBytes, freeHaskellFunPtr, nullPtr, peekByteOff, pokeByteOff)
 import Foreign.C.Types (CInt, CSize (..))
 import qualified SMPClient
 import qualified Simplex.Messaging.Crypto as C
@@ -42,7 +43,7 @@ import Simplex.Messaging.Crypto.BBS
 import Simplex.Messaging.Crypto.Entitlement
 import Simplex.Messaging.Crypto.SNTRUP761.Bindings
 import Simplex.Messaging.Crypto.SNTRUP761.Bindings.Defines
-import Simplex.Messaging.Crypto.SNTRUP761.Bindings.FFI (c_sntrup761_keypair)
+import Simplex.Messaging.Crypto.SNTRUP761.Bindings.FFI (c_sntrup761_dec, c_sntrup761_enc, c_sntrup761_keypair)
 import Simplex.Messaging.Crypto.SNTRUP761.Bindings.RNG (RNGFunc)
 import Simplex.Messaging.Encoding (Large (..), smpDecode, smpEncode)
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
@@ -128,6 +129,7 @@ cryptoTests = do
     it "should validate certificates" testValidateX509
   describe "sntrup761" $ do
     it "should enc/dec key" testSNTRUP761
+    it "should match known answers" testSNTRUP761KnownAnswers
     it "should reject malformed KEM encodings" testSNTRUP761RejectsMalformedEncodings
     it "should fail key generation with degenerate RNG" testSNTRUP761KeypairDegenerateRNG
   describe "BBS+" $ do
@@ -356,6 +358,48 @@ testSNTRUP761 = do
   (c, KEMSharedKey k) <- sntrup761Enc drg pk
   KEMSharedKey k' <- sntrup761Dec c sk
   k' `shouldBe` k
+
+testSNTRUP761KnownAnswers :: IO ()
+testSNTRUP761KnownAnswers =
+  -- sha256 of pk, sk, ciphertext, shared secret and the shared secret of the ciphertext with one bit flipped,
+  -- computed with the reference code of draft-josefsson-ntruprime-streamlined-00
+  forM_ knownAnswers $ \(seed, digest) -> do
+    st <- newIORef seed
+    bracket (mkRNGFunc $ splitMix64 st) freeHaskellFunPtr $ \rng ->
+      allocaBytes c_SNTRUP761_PUBLICKEY_SIZE $ \pk ->
+        allocaBytes c_SNTRUP761_SECRETKEY_SIZE $ \sk ->
+          allocaBytes c_SNTRUP761_CIPHERTEXT_SIZE $ \c ->
+            allocaBytes c_SNTRUP761_SIZE $ \k ->
+              allocaBytes c_SNTRUP761_SIZE $ \k' -> do
+                c_sntrup761_keypair pk sk nullPtr rng `shouldReturn` 0
+                c_sntrup761_enc c k pk nullPtr rng
+                pk' <- bytes pk c_SNTRUP761_PUBLICKEY_SIZE
+                sk' <- bytes sk c_SNTRUP761_SECRETKEY_SIZE
+                c' <- bytes c c_SNTRUP761_CIPHERTEXT_SIZE
+                sharedKey <- bytes k c_SNTRUP761_SIZE
+                c_sntrup761_dec k' c sk
+                bytes k' c_SNTRUP761_SIZE `shouldReturn` sharedKey
+                peekByteOff c 100 >>= pokeByteOff c 100 . xor (1 :: Word8)
+                c_sntrup761_dec k' c sk
+                rejectedKey <- bytes k' c_SNTRUP761_SIZE
+                strEncode (C.sha256Hash $ B.concat [pk', sk', c', sharedKey, rejectedKey]) `shouldBe` digest
+  where
+    knownAnswers :: [(Word64, B.ByteString)]
+    knownAnswers =
+      [ (1, "JWeNkSOQQ7qoW1VRBzVNrR9B4PuKYAyZ5O0qW_sTCyU="),
+        (2, "47BryFSmC9udj-mCKwQGIFHGchMKUpWKGGqEOetTuss="),
+        (3, "AxeMyh8mSjOy9260H5ZfEi9oOHeAcpjXftDJcacPfpw=")
+      ]
+    bytes :: Ptr Word8 -> Int -> IO B.ByteString
+    bytes p n = B.packCStringLen (castPtr p, n)
+    -- splitmix64, one byte per output
+    splitMix64 :: IORef Word64 -> RNGFunc
+    splitMix64 st _ sz buf = forM_ [0 .. fromIntegral sz - 1] $ \i -> do
+      s <- (+ 0x9e3779b97f4a7c15) <$> readIORef st
+      writeIORef st s
+      let z = mix 27 0x94d049bb133111eb $ mix 30 0xbf58476d1ce4e5b9 s
+      pokeByteOff buf i (fromIntegral (z `xor` (z `shiftR` 31)) :: Word8)
+    mix n m z = (z `xor` (z `shiftR` n)) * m
 
 foreign import ccall "wrapper"
   mkRNGFunc :: RNGFunc -> IO (FunPtr RNGFunc)
