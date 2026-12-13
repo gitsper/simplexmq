@@ -3902,17 +3902,21 @@ getCleanupSndFilesDeleted db =
       WHERE deleted = 1
     |]
 
-getSndFilesExpired :: DB.Connection -> NominalDiffTime -> IO [(DBSndFileId, SndFileId, Maybe FilePath)]
+-- the last field is True for files that were not completed, failed or deleted
+getSndFilesExpired :: DB.Connection -> NominalDiffTime -> IO [(DBSndFileId, SndFileId, Maybe FilePath, Bool)]
 getSndFilesExpired db ttl = do
   cutoffTs <- addUTCTime (-ttl) <$> getCurrentTime
-  DB.query
-    db
-    [sql|
-      SELECT snd_file_id, snd_file_entity_id, prefix_path
-      FROM snd_files
-      WHERE created_at < ?
-    |]
-    (Only cutoffTs)
+  map toExpired
+    <$> DB.query
+      db
+      [sql|
+        SELECT snd_file_id, snd_file_entity_id, prefix_path, status, deleted
+        FROM snd_files
+        WHERE created_at < ?
+      |]
+      (Only cutoffTs)
+  where
+    toExpired (dbId, entId, p, status, BI deleted) = (dbId, entId, p, not deleted && status /= SFSComplete && status /= SFSError)
 
 getNotDeletedOrFailedSndFileIds :: DB.Connection -> IO [SndFileId]
 getNotDeletedOrFailedSndFileIds db =
