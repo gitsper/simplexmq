@@ -175,6 +175,7 @@ data AgentConfig = AgentConfig
     rcvFilesTTL :: NominalDiffTime,
     sndFilesTTL :: NominalDiffTime,
     xftpConsecutiveRetries :: Int,
+    xftpStalledUploadDelay :: Int64,
     xftpMaxRecipientsPerRequest :: Int,
     deleteErrorCount :: Int,
     keepAddressKeys :: Int,
@@ -253,6 +254,7 @@ defaultAgentConfig =
       rcvFilesTTL = 2 * nominalDay,
       sndFilesTTL = nominalDay,
       xftpConsecutiveRetries = 3,
+      xftpStalledUploadDelay = 330_000000, -- 5.5 minutes, longer than XFTP server timeout to receive a chunk (5 minutes)
       xftpMaxRecipientsPerRequest = 200,
       deleteErrorCount = 10,
       keepAddressKeys = 3,

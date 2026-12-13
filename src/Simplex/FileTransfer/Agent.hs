@@ -81,7 +81,7 @@ import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Protocol (ProtocolServer, ProtocolType (..), XFTPServer)
 import qualified Simplex.Messaging.TMap as TM
-import Simplex.Messaging.Util (allFinally, catchAll_, catchAllErrors, handleAllErrors, ifM, liftError, tshow, unlessM, whenM)
+import Simplex.Messaging.Util (allFinally, catchAll_, catchAllErrors, handleAllErrors, ifM, liftError, threadDelay', tshow, unlessM, whenM)
 import System.FilePath (takeFileName, (</>))
 import UnliftIO
 import UnliftIO.Directory
@@ -533,18 +533,32 @@ runXFTPSndWorker c srv Worker {doWork} = do
     runXFTPOperation cfg
   where
     runXFTPOperation :: AgentConfig -> AM ()
-    runXFTPOperation cfg@AgentConfig {sndFilesTTL, reconnectInterval = ri, xftpConsecutiveRetries} = do
+    runXFTPOperation cfg@AgentConfig {sndFilesTTL, reconnectInterval = ri, xftpConsecutiveRetries, xftpStalledUploadDelay} = do
       withWork c doWork (\db -> getNextSndChunkToUpload db srv sndFilesTTL) $ \case
         SndFileChunk {sndFileId, sndFileEntityId, filePrefixPath, replicas = []} -> sndWorkerInternalError c sndFileId sndFileEntityId (Just filePrefixPath) (INTERNAL "chunk has no replicas")
         fc@SndFileChunk {userId, sndFileId, sndFileEntityId, filePrefixPath, digest, replicas = replica@SndFileChunkReplica {sndChunkReplicaId, server, delay} : _} -> do
           let ri' = maybe ri (\d -> ri {initialInterval = d, increaseAfter = 0}) delay
+          prevFileIOErr <- newTVarIO False
           withRetryIntervalLimit xftpConsecutiveRetries ri' $ \delay' loop -> do
             liftIO $ waitWhileSuspended c
             liftIO $ waitForUserNetwork c
             incXFTPServerStat c userId srv uploadAttempts
-            uploadFileChunk cfg fc replica
-              `catchAllErrors` \e -> retryOnError "XFTP snd worker" (retryLoop loop e delay') (retryDone e) e
+            uploadFileChunk cfg fc replica `catchAllErrors` \e -> do
+              let fileIOErr = serverFileIOError e
+              prevFileIOErr' <- atomically $ swapTVar prevFileIOErr fileIOErr
+              if fileIOErr && not prevFileIOErr'
+                then do
+                  logError $ "XFTP snd worker error, retrying after the earlier upload stops: " <> tshow e
+                  retryLoop (liftIO (threadDelay' xftpStalledUploadDelay) >> loop) e delay'
+                else retryOnError "XFTP snd worker" (retryLoop loop e delay') (retryDone e) e
           where
+            -- The server answers FILE_IO to an upload of a chunk while an earlier upload of it is still open,
+            -- e.g. after the connection was interrupted without the server noticing it, until that upload times out.
+            -- This error is retried once, after the server timeout, and only then treated as permanent.
+            -- Local file errors are FILE errors, they are not retried.
+            serverFileIOError = \case
+              XFTP _ XFTP.FILE_IO -> True
+              _ -> False
             retryLoop loop e replicaDelay = do
               flip catchAllErrors (\_ -> pure ()) $ do
                 when (serverHostError e) $ notify c sndFileEntityId $ SFWARN e

@@ -33,7 +33,7 @@ import Simplex.FileTransfer.Description (FileChunk (..), FileDescription (..), F
 import Simplex.FileTransfer.Protocol (FileParty (..), GrantedStorageTime (..))
 import Simplex.FileTransfer.Server.Env (AFStoreType, XFTPServerConfig (..), defaultFileExpiration)
 import Simplex.FileTransfer.Server.Store (STMFileStore)
-import Simplex.FileTransfer.Transport (XFTPErrorType (AUTH))
+import Simplex.FileTransfer.Transport (XFTPErrorType (AUTH, FILE_IO))
 import Simplex.FileTransfer.Types (FileErrorType (NO_FILE), RcvFileId, SndFileId)
 import Simplex.Messaging.Agent (AgentClient, testProtocolServer, xftpDeleteRcvFile, xftpDeleteSndFileInternal, xftpDeleteSndFileRemote, xftpPrepareReceiveFile, xftpPrepareSendFile, xftpReceiveFile, xftpSendDescription, xftpStartReceiveFile, xftpStartSendFile, xftpStartWorkers)
 import qualified Simplex.Messaging.Agent as XA
@@ -42,7 +42,7 @@ import Simplex.Messaging.Agent.Env.SQLite (AgentConfig, xftpCfg)
 import qualified Simplex.Messaging.Agent.Env.SQLite as AEnv
 import Simplex.Messaging.Agent.Protocol hiding (SFDONE)
 import qualified Simplex.Messaging.Agent.Protocol as A
-import Simplex.Messaging.Agent.Stats (AgentXFTPServerStats (downloadAttempts, uploadAttempts))
+import Simplex.Messaging.Agent.Stats (AgentXFTPServerStats (downloadAttempts, uploadAttempts, uploads))
 import Simplex.Messaging.Agent.Store.Common (withTransaction)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Messaging.Agent.Store.Interface (closeDBStore)
@@ -93,6 +93,8 @@ xftpAgentTests =
       it "should report permanent error even when rcv tmp path cannot be removed" $ \_ -> testXFTPAgentReceiveCleanupError
       it "should resume sending file after restart" $ \_ -> testXFTPAgentSendRestore
       it "should cleanup snd prefix path after permanent error" $ \_ -> testXFTPAgentSendCleanup
+      it "should retry uploading chunk once after server file error" $ \_ -> testXFTPAgentSendRetryFileIO
+      it "should report repeated server file error when uploading chunk" $ \_ -> testXFTPAgentSendFileIOError
       it "should delete sent file on server" testXFTPAgentDelete
       it "should resume deleting file after restart" $ \_ -> testXFTPAgentDeleteRestore
       -- TODO when server is fixed to correctly send AUTH error, this test has to be modified to expect AUTH error
@@ -709,6 +711,56 @@ testXFTPAgentSendCleanup = withGlobalLogging logCfgNoLogs $ do
   -- prefix path should be removed after permanent error
   doesDirectoryExist prefixPath `shouldReturn` False
   doesFileExist encPath `shouldReturn` False
+
+-- server answers FILE_IO to the upload while its files folder is read-only,
+-- as it does to a repeated upload of a chunk while an earlier upload is stalled
+testXFTPAgentSendRetryFileIO :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendRetryFileIO = withGlobalLogging logCfgNoLogs $ do
+  filePath <- createRandomFile_ (kb 128 :: Integer) "testfile"
+  withXFTPServerThreadOn $ \_ -> withReadOnlyServerFiles $ \restorePerms ->
+    withAgent 1 agentCfg {AEnv.xftpStalledUploadDelay = 3000000} initAgentServers testDB $ \sndr -> do
+      sfId <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath) 1
+      -- the first upload fails with FILE_IO, the retry starts after xftpStalledUploadDelay
+      timeout 10000000 (atomically $ uploadAttemptsCount sndr >>= checkSTM . (>= 1)) `shouldReturn` Just ()
+      threadDelay 1000000
+      restorePerms
+      timeout 30000000 (waitSndFileDone sndr sfId) `shouldReturn` Just ()
+      -- the file has several chunks: exactly one attempt failed and was retried
+      atomically ((-) <$> uploadAttemptsCount sndr <*> uploadsCount sndr) `shouldReturn` 1
+
+testXFTPAgentSendFileIOError :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendFileIOError = withGlobalLogging logCfgNoLogs $ do
+  filePath <- createRandomFile_ (kb 128 :: Integer) "testfile"
+  withXFTPServerThreadOn $ \_ -> withReadOnlyServerFiles $ \_ ->
+    withAgent 1 agentCfg {AEnv.xftpStalledUploadDelay = 1000000} initAgentServers testDB $ \sndr -> do
+      sfId <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath) 1
+      timeout 30000000 (sfGet sndr) >>= \case
+        Just ("", sfId', SFERR (XFTP srv FILE_IO)) -> do
+          sfId' `shouldBe` sfId
+          srv `shouldBe` testXFTPServerStr
+        r -> expectationFailure $ "unexpected event " <> show r
+      atomically (uploadAttemptsCount sndr) `shouldReturn` 2
+
+withReadOnlyServerFiles :: HasTestEnv => (IO () -> IO ()) -> IO ()
+withReadOnlyServerFiles action = do
+  perms <- getPermissions xftpServerFiles
+  setPermissions xftpServerFiles perms {writable = False}
+  let restorePerms = setPermissions xftpServerFiles perms
+      probe = xftpServerFiles </> ".probe"
+  writeBlocked <- (writeFile probe "" >> removeFile probe >> pure False) `catchAny` \_ -> pure True
+  if writeBlocked
+    then action restorePerms `finally` restorePerms
+    else restorePerms >> pendingWith "root may write to a read-only directory"
+
+uploadAttemptsCount :: AgentClient -> STM Int
+uploadAttemptsCount c = readTVar (xftpServersStats c) >>= fmap sum . mapM (readTVar . uploadAttempts) . M.elems
+
+uploadsCount :: AgentClient -> STM Int
+uploadsCount c = readTVar (xftpServersStats c) >>= fmap sum . mapM (readTVar . uploads) . M.elems
 
 testXFTPAgentSuspendSending :: (HasCallStack, HasTestEnv) => AFStoreType -> IO ()
 testXFTPAgentSuspendSending = withXFTPServer $ do
