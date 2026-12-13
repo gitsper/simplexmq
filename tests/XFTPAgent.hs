@@ -118,6 +118,7 @@ xftpAgentTests =
         testXFTPAgentSuspendAfter $ \sndr -> XA.disconnectAgentClient sndr >> XA.resumeAgentClient sndr
       it "should not access database when suspending while database is suspended" $ \_ -> testXFTPAgentSuspendDatabaseSuspended
       it "should not wait for database when suspending" $ \_ -> testXFTPAgentSuspendDatabaseBusy
+      it "should report error for unfinished file removed by TTL cleanup" $ \_ -> testXFTPAgentSendExpired
       it "should not wait for file removed by TTL cleanup while agent is suspending" $ \_ -> testXFTPAgentSuspendExpiredFile
       it "should not wait for file resumed at worker start" $ \_ -> testXFTPAgentSuspendResumedFile
       it "should stop uploads when sending network is suspended while agent is suspending" testXFTPAgentSuspendSndNetworkSuspended
@@ -804,6 +805,31 @@ testXFTPAgentSuspendDatabaseBusy = withGlobalLogging logCfgNoLogs $
       timeout 1000000 (XA.suspendAgent sndr 500000) `shouldReturn` Just ()
       timeout 5000000 (atomically $ readTVar (XA.sndNetworkOp sndr) >>= checkSTM . opSuspended) `shouldReturn` Just ()
     shouldSuspend sndr sfId
+
+testXFTPAgentSendExpired :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendExpired = withGlobalLogging logCfgNoLogs $ do
+  filePath1 <- createRandomFile_ (kb 128 :: Integer) "testfile1"
+  filePath2 <- createRandomFile_ (kb 128 :: Integer) "testfile2"
+  -- file 1 is sent, file 2 is not sent as the server is down
+  sfId2 <- withAgent 1 agentCfg initAgentServers testDB $ \sndr -> do
+    withXFTPServerThreadOn $ \_ -> do
+      sfId1 <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath1) 1
+      timeout 30000000 (waitSndFileDone sndr sfId1) `shouldReturn` Just ()
+    sfId2 <- runRight $ xftpSendFile sndr 1 (CF.plain filePath2) 1
+    threadDelay 1000000
+    pure sfId2
+  threadDelay 1000000
+  -- workers ignore expired files, so only cleanup can report the error
+  let cfg = agentCfg {AEnv.initialCleanupDelay = 1000000, AEnv.cleanupInterval = 1000000, AEnv.sndFilesTTL = 1}
+  withAgent 2 cfg initAgentServers testDB $ \sndr -> do
+    runRight_ $ xftpStartWorkers sndr (Just senderFiles)
+    timeout 10000000 (sfGet sndr) >>= \case
+      Just ("", sfId', SFERR e) -> (sfId', e) `shouldBe` (sfId2, FILE NO_FILE)
+      r -> expectationFailure $ "unexpected event " <> show r
+    -- completed file 1 is removed without error
+    timeout 3000000 (sfGet sndr) `shouldReturn` Nothing
 
 testXFTPAgentSuspendExpiredFile :: (HasCallStack, HasTestEnv) => IO ()
 testXFTPAgentSuspendExpiredFile = withGlobalLogging logCfgNoLogs $ do
