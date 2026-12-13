@@ -98,7 +98,7 @@ import SMPClient
 import Simplex.Messaging.Agent hiding (acceptContact, createConnection, deleteConnection, deleteConnections, getConnShortLink, joinConnection, sendMessage, setConnShortLink, subscribeConnection, suspendConnection)
 import qualified Simplex.Messaging.Agent as A
 import Simplex.Messaging.Agent.Client (AgentOpState (..), ProtocolTestFailure (..), ProtocolTestStep (..), ServerQueueInfo (..), UserNetworkInfo (..), UserNetworkType (..), sendAgentMessage, waitForUserNetwork)
-import Simplex.Messaging.Agent.Env.SQLite (AgentConfig (..), Env (..), InitialAgentServers (..), createAgentStore)
+import Simplex.Messaging.Agent.Env.SQLite (AgentConfig (..), Env (..), InitialAgentServers (..), Worker (..), createAgentStore)
 import Simplex.Messaging.Agent.Protocol hiding (CON, CONF, INFO, REQ, SENT)
 import qualified Simplex.Messaging.Agent.Protocol as A
 import Simplex.Messaging.Agent.Store (Connection' (..), SomeConn' (..), StoredRcvQueue (..), StoredSndQueue (..))
@@ -668,6 +668,7 @@ functionalAPITests ps = do
     it "should delete sent message after its receipt is acknowledged" $ withSmpServer ps testReceiptDeletesSentMessage
     it "should accept and delete receipt for deleted sent message" $ withSmpServer ps testReceiptForDeletedSentMessage
     it "send delivery receipts concurrently with messages" $ testDeliveryReceiptsConcurrent ps
+    it "should stop delivery and command workers when they have no work" $ withSmpServer ps testIdleWorkersStop
   describe "Connections with apps of earlier versions" $ do
     describe "app with agent versions 2-6, client versions 1-3, e2e versions 2-3" $
       appVersionTests ps 6 (appVersionsCfg (2, 6) (1, 3) (2, 3))
@@ -4841,6 +4842,40 @@ testDeliveryReceiptsConcurrent (t, msType) =
           3000000 `timeout` get client >>= \case
             Just r -> pure r
             _ -> error "timeout"
+
+testIdleWorkersStop :: (HasCallStack, HasTestEnv) => IO ()
+testIdleWorkersStop =
+  withAgentClients2 $ \a b -> do
+    (aId, bId) <- runRight $ makeConnection a b
+    exchange a b aId bId 2
+    workersStopped a
+    workersStopped b
+    -- stopped workers start again when there is work
+    exchange a b aId bId 4
+    workersStopped a
+    workersStopped b
+    noMessages a "nothing else should be delivered to alice"
+    noMessages b "nothing else should be delivered to bob"
+  where
+    exchange a b aId bId msgId = runRight_ $ do
+      msgId' <- sendMessage a bId SMP.noMsgFlags "hello"
+      liftIO $ msgId' `shouldBe` msgId
+      get a ##> ("", bId, SENT msgId)
+      get b =##> \case ("", c, Msg "hello") -> c == aId; _ -> False
+      ackMessageAsync b "1" aId msgId $ Just ""
+      get b ##> ("1", aId, OK)
+      get a =##> \case ("", c, Rcvd rcptId) -> c == bId && rcptId == msgId; _ -> False
+      ackMessage a bId (msgId + 1) Nothing
+    workersStopped :: AgentClient -> IO ()
+    workersStopped c = go (50 :: Int)
+      where
+        go n = do
+          ws <- (<>) <$> (map fst . M.elems <$> readTVarIO (smpDeliveryWorkers c)) <*> (M.elems <$> readTVarIO (asyncCmdWorkers c))
+          stopped <- mapM (\Worker {action} -> maybe False isNothing <$> atomically (tryReadTMVar action)) ws
+          unless (not (null ws) && and stopped) $
+            if n > 0
+              then threadDelay 100000 >> go (n - 1)
+              else expectationFailure "workers did not stop"
 
 appVersionsCfg :: HasTestEnv => (Word16, Word16) -> (Word16, Word16) -> (Word16, Word16) -> AgentConfig
 appVersionsCfg (a1, a2) (c1, c2) (e1, e2) =

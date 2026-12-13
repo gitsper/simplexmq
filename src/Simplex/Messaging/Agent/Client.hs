@@ -135,6 +135,7 @@ module Simplex.Messaging.Agent.Client
     getAgentWorker',
     cancelWorker,
     waitForWork,
+    whileHasWork,
     hasWorkToDo,
     hasWorkToDo',
     withWork,
@@ -425,15 +426,15 @@ getAgentWorker' toW fromW name hasWork c@AgentClient {agentEnv} key ws work = do
     runWorker w = runWorkerAsync (toW w) runWork
       where
         runWork :: m ()
-        runWork = tryAllErrors' (work w) >>= restartOrDelete
-        restartOrDelete :: Either e () -> m ()
-        restartOrDelete e_ = do
+        runWork = tryAllErrors' (work w) >>= either restartOrDelete pure
+        restartOrDelete :: e -> m ()
+        restartOrDelete e = do
           t <- liftIO getSystemTime
           let maxRestarts = maxWorkerRestartsPerMin $ config agentEnv
           -- worker may terminate because it was deleted from the map (getWorker returns Nothing), then it won't restart
-          restart <- atomically $ getWorker >>= maybe (pure False) (shouldRestart e_ (toW w) t maxRestarts)
+          restart <- atomically $ getWorker >>= maybe (pure False) (shouldRestart e (toW w) t maxRestarts)
           when restart runWork
-        shouldRestart e_ Worker {workerId = wId, doWork, restarts} t maxRestarts w'
+        shouldRestart e Worker {workerId = wId, doWork, restarts} t maxRestarts w'
           | wId == workerId (toW w') = do
               rc <- readTVar restarts
               isActive <- readTVar $ active c
@@ -453,8 +454,7 @@ getAgentWorker' toW fromW name hasWork c@AgentClient {agentEnv} key ws work = do
                   pure False
               where
                 notifyErr err = do
-                  let e = either ((", error: " <>) . show) (\_ -> ", no error") e_
-                      msg = "Worker " <> name <> " for " <> show key <> " terminated " <> show (restartCount rc) <> " times" <> e
+                  let msg = "Worker " <> name <> " for " <> show key <> " terminated " <> show (restartCount rc) <> " times, error: " <> show e
                   writeTBQueue (subQ c) ("", "", AEvt SAEConn $ ERR $ err msg)
 
 newWorker :: AgentClient -> STM Worker
@@ -2304,6 +2304,16 @@ cryptoError = \case
 waitForWork :: MonadIO m => TMVar () -> m ()
 waitForWork = void . atomically . readTMVar
 {-# INLINE waitForWork #-}
+
+-- | Runs worker iterations while it has work to do, and returns when it has none, ending worker thread.
+-- getAgentWorker starts the thread again when work is added.
+-- The worker is marked as not running in the same transaction that finds no work,
+-- and getAgentWorker signals work before checking whether the worker is running, so the work cannot be missed.
+whileHasWork :: MonadIO m => Worker -> m () -> m ()
+whileHasWork Worker {doWork, action} iteration = loop
+  where
+    loop = whenM (atomically hasWorkOrStop) $ iteration >> loop
+    hasWorkOrStop = ifM (isEmptyTMVar doWork) (takeTMVar action >> putTMVar action Nothing $> False) (pure True)
 
 withWork :: AgentClient -> TMVar () -> (DB.Connection -> IO (Either StoreError (Maybe a))) -> (a -> AM ()) -> AM ()
 withWork c doWork = withWork_ c doWork . withStoreIsolation' c RepeatableRead
