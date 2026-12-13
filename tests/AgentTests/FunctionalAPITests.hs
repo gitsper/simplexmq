@@ -93,6 +93,9 @@ import Data.Tuple (swap)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import Data.Word (Word16)
 import GHC.Stack (withFrozenCallStack)
+import GHC.Conc (ThreadStatus (..), listThreads, threadStatus)
+import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
+import System.Mem (performMajorGC)
 import SMPAgentClient
 import SMPClient
 import Simplex.Messaging.Agent hiding (acceptContact, createConnection, deleteConnection, deleteConnections, getConnShortLink, joinConnection, sendMessage, setConnShortLink, subscribeConnection, suspendConnection)
@@ -660,6 +663,8 @@ functionalAPITests ps = do
   describe "getConnectionVerifyCodes" $
     it "should return the same codes for both peers" $
       withSmpServer ps testConnectionVerifyCodes
+  describe "S3 memory" $
+    it "300 connections with traffic" $ withSmpServer ps $ testS3Memory 300
   describe "Delivery receipts" $ do
     it "should send and receive delivery receipt" $ withSmpServer ps testDeliveryReceipts
     it "should deliver receipt again after client restart without acknowledgement" $ testDuplicateReceipt ps False False
@@ -4727,6 +4732,52 @@ testDeliveryReceipts =
     get b =##> \case ("", c, Rcvd 4) -> c == aId; _ -> False
     ackMessage b aId 5 (Just "") `catchError` \case (A.CMD PROHIBITED _) -> pure (); e -> liftIO $ expectationFailure ("unexpected error " <> show e)
     ackMessage b aId 5 Nothing
+
+testS3Memory :: (HasCallStack, HasTestEnv) => Int -> IO ()
+testS3Memory n =
+  withAgentClients2 $ \a b -> do
+    report "start" a b
+    conns <- replicateM n $ runRight $ makeConnection a b
+    report "connected" a b
+    t1 <- getCurrentTime
+    forM_ conns $ \(aId, bId) -> runRight_ $ do
+      2 <- sendMessage a bId SMP.noMsgFlags "hello"
+      get a ##> ("", bId, SENT 2)
+      get b =##> \case ("", c, Msg "hello") -> c == aId; _ -> False
+      ackMessageAsync b "1" aId 2 $ Just ""
+      get b ##> ("1", aId, OK)
+      get a =##> \case ("", c, Rcvd 2) -> c == bId; _ -> False
+      ackMessageAsync a "1" bId 3 Nothing
+      get a ##> ("1", bId, OK)
+      4 <- sendMessage b aId SMP.noMsgFlags "hello too"
+      get b ##> ("", aId, SENT 4)
+      get a =##> \case ("", c, Msg "hello too") -> c == bId; _ -> False
+      ackMessageAsync a "1" bId 4 $ Just ""
+      get a ##> ("1", bId, OK)
+      get b =##> \case ("", c, Rcvd 4) -> c == aId; _ -> False
+      ackMessageAsync b "1" aId 5 Nothing
+      get b ##> ("1", aId, OK)
+    t2 <- getCurrentTime
+    putStrLn $ "S3 traffic time: " <> show (diffUTCTime t2 t1)
+    threadDelay 3000000
+    report "after traffic" a b
+  where
+    report :: String -> AgentClient -> AgentClient -> IO ()
+    report name a b = do
+      performMajorGC
+      ts <- listThreads
+      ss <- mapM threadStatus ts
+      let blocked = length [() | ThreadBlocked _ <- ss]
+      RTSStats {gc = GCDetails {gcdetails_live_bytes, gcdetails_mem_in_use_bytes}, max_live_bytes} <- getRTSStats
+      wa <- workers a
+      wb <- workers b
+      putStrLn $
+        "S3 " <> name <> ": threads " <> show (length ts) <> " (blocked " <> show blocked <> ")"
+          <> ", live_bytes " <> show gcdetails_live_bytes
+          <> ", mem_in_use " <> show gcdetails_mem_in_use_bytes
+          <> ", max_live " <> show max_live_bytes
+          <> ", workers (delivery, cmd) a " <> show wa <> " b " <> show wb
+    workers c = (,) <$> (M.size <$> readTVarIO (smpDeliveryWorkers c)) <*> (M.size <$> readTVarIO (asyncCmdWorkers c))
 
 testDuplicateReceipt :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> Bool -> Bool -> IO ()
 testDuplicateReceipt ps statusLost sentAfter = do
