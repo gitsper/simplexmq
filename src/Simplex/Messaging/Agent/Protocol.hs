@@ -2231,6 +2231,8 @@ data ConnectionErrorType
     NOT_ACCEPTED
   | -- | connection not available on reply confirmation/HELLO after timeout
     NOT_AVAILABLE
+  | -- | connection is held by another device of the user
+    NOT_HELD
   deriving (Eq, Read, Show, Exception)
 
 -- | Errors of another SMP agent.

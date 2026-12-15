@@ -146,6 +146,8 @@ import Simplex.Messaging.Agent.Store.AgentStore (createCommand, createNtfSubscri
 import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
+#else
+import Simplex.Messaging.Agent.Store.SQLite.Lease (setConnHolds)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -555,6 +557,9 @@ functionalAPITests ps = do
         testBatchedPendingMessages 10 5
   describe "Batch send messages" $ do
     it "should send multiple messages to the same connection" $ withSmpServer ps testSendMessagesB
+#if !defined(dbPostgres)
+    it "should refuse to send to a connection held by another device" $ withSmpServer ps testSendNotHeld
+#endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
     describe "connect using async agent commands" $
@@ -3576,6 +3581,21 @@ testSendMessagesB = withAgentClients2 $ \a b -> runRight_ $ do
   receiveMsg b aId 3 "msg 2"
   receiveMsg b aId 4 "msg 3"
 
+#if !defined(dbPostgres)
+testSendNotHeld :: HasTestEnv => IO ()
+testSendNotHeld = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  let msg cId body = Right (cId, PQEncOn, SMP.noMsgFlags, vrValue body)
+      setHolds h = liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId h
+  setHolds False
+  [Left (CONN NOT_HELD _), Left (CONN NOT_HELD _)] <- sendMessagesB a ([msg bId "msg 1", msg "" "msg 2"] :: [Either AgentErrorType MsgReq])
+  -- the refused messages took no message IDs
+  setHolds True
+  [SentB 2] <- sendMessagesB a ([msg bId "msg 3"] :: [Either AgentErrorType MsgReq])
+  get a ##> ("", bId, SENT 2)
+  receiveMsg b aId 2 "msg 3"
+
+#endif
 testSendMessagesB2 :: HasTestEnv => IO ()
 testSendMessagesB2 = withAgentClients3 $ \a b c -> runRight_ $ do
   (abId, bId) <- makeConnection a b

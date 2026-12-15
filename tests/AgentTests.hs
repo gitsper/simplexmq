@@ -23,6 +23,7 @@ import Test.Hspec hiding (fit, it)
 import AgentTests.FunctionalAPITests (connectionDeletionTests, workItemReadTests)
 #else
 import AgentTests.SQLiteTests (storeTests)
+import AgentTests.LeaseStoreTests (leaseStoreTests)
 import AgentTests.SnapshotTests (snapshotTests)
 #endif
 
@@ -52,4 +53,5 @@ agentTests ps = do
 #if !defined(dbPostgres)
   describe "SQLite store" storeTests
   describe "Connection snapshot" snapshotTests
+  describe "Lease store" leaseStoreTests
 #endif

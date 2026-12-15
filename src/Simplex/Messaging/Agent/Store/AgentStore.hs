@@ -61,6 +61,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     removeRcvServiceAssocs,
     getConnIds,
     getConn,
+    connHeld,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -356,6 +357,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2622,6 +2624,14 @@ removeUserRcvServiceAssocs db userId =
 
 getConnIds :: DB.Connection -> IO [ConnId]
 getConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM connections WHERE deleted = 0"
+
+-- | Whether this device holds the connection: sending and receiving on it belong to the holder.
+connHeld :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+connHeld _ _ = pure True
+#else
+connHeld = getConnHolds
+#endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)
 getConn = getAnyConn False False

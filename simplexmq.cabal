@@ -274,6 +274,7 @@ library
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20260929_ratchet_indexes
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261005_commands_autoincrement
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261008_rcv_switch_status
+          Simplex.Messaging.Agent.Store.SQLite.Lease
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261018_xftp_autoincrement
           Simplex.Messaging.Agent.Store.SQLite.Snapshot
           Simplex.Messaging.Agent.Store.SQLite.Util
@@ -614,6 +615,7 @@ test-suite simplexmq-test
           Fixtures
   else
       other-modules:
+          AgentTests.LeaseStoreTests
           AgentTests.SchemaDump
           AgentTests.SQLiteTests
           AgentTests.SnapshotTests

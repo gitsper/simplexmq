@@ -2192,7 +2192,7 @@ sendMessagesB_ c reqs connIds = withConnLocks c connIds "sendMessages" $ do
         <$> if B.null connId
           then fromMaybe (Left $ INTERNAL "sendMessagesB_: empty prev connId") <$> readTVarIO prev
           else do
-            conn <- first storeError <$> getConn db connId
+            conn <- ifM (connHeld db connId) (first storeError <$> getConn db connId) (pure $ Left $ CONN NOT_HELD "sendMessagesB")
             conn <$ atomically (writeTVar prev $ Just conn)
     prepareConn :: Set ConnId -> Either AgentErrorType (MsgReq, Either AgentErrorType SomeConn) -> (Set ConnId, Either AgentErrorType (Either AgentErrorType (ConnData, NonEmpty SndQueue), Maybe PQEncryption, MsgFlags, ValueOrRef AMessage))
     prepareConn s (Left e) = (s, Left e)
