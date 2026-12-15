@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DuplicateRecordFields #-}
@@ -106,6 +107,10 @@ module Simplex.Messaging.Agent
     switchConnection,
     abortConnectionSwitch,
     synchronizeRatchet,
+#if !defined(dbPostgres)
+    exportConnection,
+    importConnection,
+#endif
     suspendConnection,
     deleteConnection,
     deleteConnections,
@@ -185,7 +190,7 @@ import Data.Functor.Identity
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
-import Data.List (find, sortOn)
+import Data.List (find, partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
@@ -214,6 +219,10 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
+#if !defined(dbPostgres)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (connHasWork, deleteConnLease, getConnHolds, setConnHolds)
+import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (..), dropConnRatchet, exportConnSnapshot, importConnSnapshot)
+#endif
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Messaging.Agent.Store.Entity
 import Simplex.Messaging.Agent.Store.Interface (closeDBStore, execSQL, getCurrentMigrations)
@@ -681,6 +690,19 @@ abortConnectionSwitch c = withAgentEnv c . abortConnectionSwitch' c
 synchronizeRatchet :: AgentClient -> ConnId -> PQSupport -> Bool -> AE ConnectionStats
 synchronizeRatchet c = withAgentEnv c .:. synchronizeRatchet' c
 {-# INLINE synchronizeRatchet #-}
+
+#if !defined(dbPostgres)
+-- | Gives the connection to another device of the user: returns its snapshot and stops holding it.
+-- The connection and its queues stay in the database, without the ratchet.
+exportConnection :: AgentClient -> ConnId -> AE ConnSnapshot
+exportConnection c = withAgentEnv c . exportConnection' c
+{-# INLINE exportConnection #-}
+
+-- | Takes the connection from another device of the user and subscribes to it.
+importConnection :: AgentClient -> UserId -> ConnSnapshot -> AE ()
+importConnection c = withAgentEnv c .: importConnection' c
+{-# INLINE importConnection #-}
+#endif
 
 -- | Suspend SMP agent connection (OFF command)
 suspendConnection :: AgentClient -> NetworkRequestMode -> ConnId -> AE ()
@@ -1906,7 +1928,12 @@ type QCmdResult = (QueueStatus, Either AgentErrorType ())
 
 subscribeConnections' :: AgentClient -> [ConnId] -> AM (Map ConnId (Either AgentErrorType ()))
 subscribeConnections' _ [] = pure M.empty
-subscribeConnections' c connIds = subscribeConnections_ c . zip connIds =<< withStore' c (`getConnSubs` connIds)
+subscribeConnections' c connIds = do
+  notHeld <- withStore' c getNotHeldConns
+  let (notHeldIds, heldIds) = partition (`S.member` notHeld) connIds
+      refused = M.fromList $ map (,Left $ CONN NOT_HELD "subscribeConnections") notHeldIds
+  rs <- if null heldIds then pure M.empty else subscribeConnections_ c . zip heldIds =<< withStore' c (`getConnSubs` heldIds)
+  pure $ rs `M.union` refused
 
 subscribeConnections_ :: AgentClient -> [(ConnId, Either StoreError SomeConnSub)] -> AM (Map ConnId (Either AgentErrorType ()))
 subscribeConnections_ c conns = do
@@ -2048,7 +2075,8 @@ subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
         loop !n cursor_ = do
           qs <- withStore' c $ \db -> getUserServerRcvQueueSubs db userId srv onlyNeeded hasService batchSize cursor_
           if null qs then pure n else do
-            lift $ subscribe qs
+            notHeld <- withStore' c getNotHeldConns
+            lift $ subscribe $ filter (\RcvQueueSub {connId} -> connId `S.notMember` notHeld) qs
             let n' = n + length qs
                 lastRcvId = Just $ queueId $ last qs
             if length qs < batchSize then pure n' else loop n' lastRcvId
@@ -2944,6 +2972,47 @@ abortConnectionSwitch' c connId =
         _ -> throwE $ CMD PROHIBITED "abortConnectionSwitch: not allowed"
       _ -> throwE $ CMD PROHIBITED "abortConnectionSwitch: not duplex"
 
+#if !defined(dbPostgres)
+exportConnection' :: AgentClient -> ConnId -> AM ConnSnapshot
+exportConnection' c connId = withConnLock c connId "exportConnection" $ do
+  rqs :: [RcvQueue] <- withStore c (`getConn` connId) >>= \case
+    SomeConn _ (DuplexConnection _ rqs _) -> pure $ L.toList rqs
+    SomeConn cType _ -> throwE $ CONN SIMPLEX $ "exportConnection " <> show (connType cType)
+  -- the snapshot and the change of the holder are one transaction
+  snapshot <- liftEither <=< withStore c $ \db -> runExceptT $ do
+    held <- liftIO $ getConnHolds db connId
+    hasWork <- liftIO $ connHasWork db connId
+    case () of
+      _
+        | not held -> pure $ Left $ CONN NOT_HELD "exportConnection"
+        | hasWork -> pure $ Left $ CMD PROHIBITED "exportConnection: messages or commands pending"
+        | otherwise -> do
+            snapshot <- ExceptT $ exportConnSnapshot db connId
+            liftIO $ setConnHolds db connId False
+            liftIO $ dropConnRatchet db connId
+            pure $ Right snapshot
+  -- SMP has no command to unsubscribe: the queues stay subscribed at the router until the new holder
+  -- subscribes (END), but this agent will not subscribe them again
+  atomically $ removeSubscriptions c [connId] rqs
+  pure snapshot
+
+importConnection' :: AgentClient -> UserId -> ConnSnapshot -> AM ()
+importConnection' c userId snapshot@ConnSnapshot {connId} = do
+  withConnLock c connId "importConnection" $
+    liftEither <=< withStore c $ \db -> runExceptT $ do
+      exists <- liftIO $ checkConnExists db connId
+      held <- liftIO $ getConnHolds db connId
+      if exists && held
+        then pure $ Left $ CONN DUPLICATE "importConnection"
+        else do
+          ExceptT $ importConnSnapshot db userId snapshot
+          liftIO $ deleteConnLease db connId
+          pure $ Right ()
+  subscribeConnection' c connId
+  where
+    checkConnExists db cId = isRight <$> getConn db cId
+#endif
+
 synchronizeRatchet' :: AgentClient -> ConnId -> PQSupport -> Bool -> AM ConnectionStats
 synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchronizeRatchet" $ do
   withStore c (`getConn` connId) >>= \case
@@ -3696,7 +3765,9 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
       smpMsg
       pendingMsgs =
         withConnLock c connId "processSMP" $ case smpMsg of
-          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> do
+          -- a message to a connection held by another device stays at the router for the holder:
+          -- it is not processed and not acknowledged
+          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ do
             incSMPServerStat c userId srv recvMsgs
             void . handleNotifyAck $ do
               msg' <- decryptSMPMessage rq msg

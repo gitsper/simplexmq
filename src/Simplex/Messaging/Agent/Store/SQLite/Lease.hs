@@ -2,6 +2,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Tables of the connection lease (floating endpoints).
 --
@@ -18,12 +19,17 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnHolds,
     deleteConnLease,
     deleteOrphanConnLeases,
+    getNotHeldConnIds,
+    connHasWork,
   )
 where
 
 import Control.Exception (onException)
 import Data.Functor (($>))
+import Data.Int (Int64)
 import Data.List (sortOn)
+import Data.Set (Set)
+import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
 import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Protocol (ConnId)
@@ -97,3 +103,13 @@ deleteConnLease db connId = DB.execute db "DELETE FROM conn_leases WHERE conn_id
 deleteOrphanConnLeases :: DB.Connection -> IO ()
 deleteOrphanConnLeases db =
   DB.execute_ db "DELETE FROM conn_leases WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
+
+getNotHeldConnIds :: DB.Connection -> IO (Set ConnId)
+getNotHeldConnIds db = S.fromList . map fromOnly <$> DB.query_ db "SELECT conn_id FROM conn_leases WHERE holds = 0"
+
+-- | The connection has messages to deliver or commands to run: it cannot be given away yet.
+connHasWork :: DB.Connection -> ConnId -> IO Bool
+connHasWork db connId = do
+  ds :: [Only Int64] <- DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND failed = 0 LIMIT 1" (Only connId)
+  cs :: [Only Int64] <- DB.query db "SELECT 1 FROM commands WHERE conn_id = ? AND failed = 0 LIMIT 1" (Only connId)
+  pure $ not (null ds && null cs)

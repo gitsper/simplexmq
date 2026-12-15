@@ -62,6 +62,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     getConnIds,
     getConn,
     connHeld,
+    getNotHeldConns,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -357,7 +358,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds, getNotHeldConnIds)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2631,6 +2632,14 @@ connHeld :: DB.Connection -> ConnId -> IO Bool
 connHeld _ _ = pure True
 #else
 connHeld = getConnHolds
+#endif
+
+-- | The connections held by other devices: they are not subscribed here.
+getNotHeldConns :: DB.Connection -> IO (S.Set ConnId)
+#if defined(dbPostgres)
+getNotHeldConns _ = pure S.empty
+#else
+getNotHeldConns = getNotHeldConnIds
 #endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)

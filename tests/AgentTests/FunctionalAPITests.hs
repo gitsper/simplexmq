@@ -559,6 +559,7 @@ functionalAPITests ps = do
     it "should send multiple messages to the same connection" $ withSmpServer ps testSendMessagesB
 #if !defined(dbPostgres)
     it "should refuse to send to a connection held by another device" $ withSmpServer ps testSendNotHeld
+    it "should move a connection to another device" $ withSmpServer ps testMoveConnection
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3594,6 +3595,32 @@ testSendNotHeld = withAgentClients2 $ \a b -> runRight_ $ do
   [SentB 2] <- sendMessagesB a ([msg bId "msg 3"] :: [Either AgentErrorType MsgReq])
   get a ##> ("", bId, SENT 2)
   receiveMsg b aId 2 "msg 3"
+
+#endif
+#if !defined(dbPostgres)
+testMoveConnection :: HasTestEnv => IO ()
+testMoveConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  exchangeGreetings a1 bId b aId
+  snapshot <- exportConnection a1 bId
+  -- the device that gave the connection away cannot use it or give it again
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  Left (CONN NOT_HELD _) <- tryError $ subscribeConnection a1 bId
+  Left (CONN NOT_HELD _) <- tryError $ exportConnection a1 bId
+  -- a message sent before the new holder subscribes is delivered to the old device, which leaves it at the router
+  (4, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "during the move"
+  get b ##> ("", aId, SENT 4)
+  importConnection a2 1 snapshot
+  get a1 ##> ("", bId, END)
+  receiveMsg a2 bId 4 "during the move"
+  exchangeGreetingsMsgId 5 a2 bId b aId
+  -- the new holder cannot be overwritten by an old snapshot
+  Left (CONN DUPLICATE _) <- tryError $ importConnection a2 1 snapshot
+  -- the connection goes back to the first device
+  snapshot' <- exportConnection a2 bId
+  importConnection a1 1 snapshot'
+  get a2 ##> ("", bId, END)
+  exchangeGreetingsMsgId 7 a1 bId b aId
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()
