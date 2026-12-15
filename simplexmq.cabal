@@ -275,6 +275,7 @@ library
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261005_commands_autoincrement
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261008_rcv_switch_status
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261018_xftp_autoincrement
+          Simplex.Messaging.Agent.Store.SQLite.Snapshot
           Simplex.Messaging.Agent.Store.SQLite.Util
   if flag(client_postgres) || flag(server_postgres)
       exposed-modules:
@@ -615,6 +616,7 @@ test-suite simplexmq-test
       other-modules:
           AgentTests.SchemaDump
           AgentTests.SQLiteTests
+          AgentTests.SnapshotTests
   if flag(server_postgres)
       other-modules:
           AgentTests.NotificationTests
