@@ -11,6 +11,7 @@ module AgentTests (agentCoreTests, agentTests) where
 import AgentTests.ConnectionRequestTests
 import AgentTests.DoubleRatchetTests (doubleRatchetTests)
 import AgentTests.FunctionalAPITests (functionalAPITests)
+import AgentTests.LeaseClockTests (leaseClockTests)
 import AgentTests.MigrationTests (migrationTests)
 import AgentTests.ResolveNameTests (resolveNameTests)
 import AgentTests.ServerChoice (serverChoiceTests)
@@ -50,6 +51,7 @@ agentTests ps = do
 #if defined(dbServerPostgres)
   describe "Notification tests" $ notificationTests ps
 #endif
+  describe "Lease clock" $ leaseClockTests ps
 #if !defined(dbPostgres)
   describe "SQLite store" storeTests
   describe "Connection snapshot" snapshotTests

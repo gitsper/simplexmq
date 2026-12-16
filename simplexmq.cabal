@@ -120,6 +120,7 @@ library
       Simplex.Messaging.Agent
       Simplex.Messaging.Agent.Client
       Simplex.Messaging.Agent.Env.SQLite
+      Simplex.Messaging.Agent.Lease.Clock
       Simplex.Messaging.Agent.Lease.Protocol
       Simplex.Messaging.Agent.Lock
       Simplex.Messaging.Agent.NtfSubSupervisor
@@ -392,6 +393,7 @@ library
     , base64-bytestring >=1.0 && <1.3
     , composition ==1.0.*
     , constraints >=0.12 && <0.14
+    , clock ==0.8.*
     , containers ==0.6.*
     , crypton ==0.34.*
     , crypton-x509 ==1.7.*
@@ -601,6 +603,7 @@ test-suite simplexmq-test
       SMPNamesTests
       SMPProxyTests
       Util
+      AgentTests.LeaseClockTests
       XFTPAgent
       XFTPCLI
       XFTPClient
