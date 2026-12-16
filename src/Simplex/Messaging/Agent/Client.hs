@@ -111,6 +111,14 @@ module Simplex.Messaging.Agent.Client
     hasGetLock,
     releaseGetLock,
     activeClientSession,
+    resubscribeSMPSession,
+    FenceCheck (..),
+    fenceSend,
+    fenceReceive,
+    fenceRelease,
+    leaseFenceOpen,
+    leaseFenceError,
+    confirmLeaseFence,
     agentClientStore,
     agentDRG,
     ServerQueueInfo (..),
@@ -201,7 +209,7 @@ where
 import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, killThread)
 import Control.Concurrent.Async (Async, uninterruptibleCancel)
-import Control.Concurrent.STM (retry)
+import Control.Concurrent.STM (lengthTBQueue, retry)
 import Control.Exception (AsyncException (..), BlockedIndefinitelyOnSTM (..))
 import Control.Logger.Simple
 import Control.Monad
@@ -219,9 +227,9 @@ import qualified Data.ByteString.Char8 as B
 import Data.Composition ((.:), (.:.))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (isRight, partitionEithers)
-import Data.Functor (($>))
+import Data.Functor (($>), (<&>))
 import Data.Int (Int64)
-import Data.List (find, foldl')
+import Data.List (find, foldl', nubBy, partition)
 import Data.List.NonEmpty (NonEmpty (..), (<|))
 import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
@@ -245,6 +253,8 @@ import qualified Simplex.FileTransfer.Transport as XFTP
 import Simplex.FileTransfer.Types (DeletedSndChunkReplica (..), NewSndChunkReplica (..), RcvFileChunkReplica (..), SndFileChunk (..), SndFileChunkReplica (..), SndFileId)
 import Simplex.FileTransfer.Util (uniqueCombine)
 import Simplex.Messaging.Agent.Env.SQLite
+import Simplex.Messaging.Agent.Lease.Clock
+import Simplex.Messaging.Agent.Lease.Protocol (Epoch)
 import Simplex.Messaging.Agent.Lock
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Agent.RetryInterval
@@ -350,6 +360,29 @@ data AgentClient = AgentClient
   { acThread :: TVar (Maybe (Weak ThreadId)),
     active :: TVar Bool,
     subQ :: TBQueue ATransmission,
+    -- The LEASE events on their way to subQ, in their order. An event is put here without waiting: the thread
+    -- that gives a connection away has its lock and the lock of the connection to the device, and the client that
+    -- reads subQ can wait for these locks while subQ is full (both waited then, and the grant was never sent).
+    leaseQ :: TQueue ATransmission,
+    -- The connections that this device keeps for now (a call is made on them): it does not give them to another
+    -- device of the user, asked or not. Not stored: it ends with the run of the agent, as the call does.
+    leaseKept :: TVar (Set ConnId),
+    -- The connections that another device asked for and that this device could not give at that moment: one thread
+    -- for a connection tries again for a short time (see retryGrant).
+    leaseAsked :: TVar (Set ConnId),
+    -- The connections that this device asked for, to send: with the time when it got the connection. Until it
+    -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
+    leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
+    -- The grants that are in the delivery queue of a device connection: the message with the last part of the
+    -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
+    leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
+    -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
+    -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
+    -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
+    leaseGrantsQueuing :: TVar Int,
+    leaseSentMsgs :: TVar (Set (ConnId, Int64)),
+    -- why the fence was closed when it was checked last (for the lease log)
+    leaseFenceWhy :: TVar Text,
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -400,7 +433,13 @@ data AgentClient = AgentClient
     smpServersStats :: TMap (UserId, SMPServer) AgentSMPServerStats,
     xftpServersStats :: TMap (UserId, XFTPServer) AgentXFTPServerStats,
     ntfServersStats :: TMap (UserId, NtfServer) AgentNtfServerStats,
-    srvStatsStartedAt :: TVar UTCTime
+    srvStatsStartedAt :: TVar UTCTime,
+    -- the lease fence: whether a batch of received transmissions is being processed and how many were processed,
+    rcvBusy :: TVar Bool,
+    rcvDone :: TVar Int,
+    -- the messages from the other devices that are not acknowledged, and how many were acknowledged
+    deviceUnacked :: TMap (SMPServer, SMP.RecipientId) SMP.MsgId,
+    deviceAckSeq :: TVar Int
   }
 
 data SMPConnectedClient = SMPConnectedClient
@@ -525,6 +564,14 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   acThread <- newTVarIO Nothing
   active <- newTVarIO True
   subQ <- newTBQueueIO qSize
+  leaseQ <- newTQueueIO
+  leaseKept <- newTVarIO S.empty
+  leaseAsked <- newTVarIO S.empty
+  leaseWanted <- newTVarIO M.empty
+  leaseGrantMsgs <- newTVarIO M.empty
+  leaseGrantsQueuing <- newTVarIO 0
+  leaseSentMsgs <- newTVarIO S.empty
+  leaseFenceWhy <- newTVarIO ""
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -564,11 +611,23 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   xftpServersStats <- TM.emptyIO
   ntfServersStats <- TM.emptyIO
   srvStatsStartedAt <- newTVarIO currentTs
+  rcvBusy <- newTVarIO False
+  rcvDone <- newTVarIO 0
+  deviceUnacked <- TM.emptyIO
+  deviceAckSeq <- newTVarIO 0
   return
     AgentClient
       { acThread,
         active,
         subQ,
+        leaseQ,
+        leaseKept,
+        leaseAsked,
+        leaseWanted,
+        leaseGrantMsgs,
+        leaseGrantsQueuing,
+        leaseSentMsgs,
+        leaseFenceWhy,
         msgQ,
         smpServers,
         smpClients,
@@ -612,7 +671,11 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         smpServersStats,
         xftpServersStats,
         ntfServersStats,
-        srvStatsStartedAt
+        srvStatsStartedAt,
+        rcvBusy,
+        rcvDone,
+        deviceUnacked,
+        deviceAckSeq
       }
 
 slowNetworkConfig :: NetworkConfig -> NetworkConfig
@@ -1656,15 +1719,31 @@ addPendingSubs :: AgentClient -> (SMPTransportSession, NonEmpty RcvQueueSub) -> 
 addPendingSubs c (tSess, qs') = atomically $ SS.batchAddPendingSubs tSess (L.toList qs') $ currentSubs c
 
 subscribeQueues_ :: AgentClient -> Bool -> (SMPTransportSession, NonEmpty RcvQueueSub) -> AM' (BatchResponses RcvQueueSub AgentErrorType (Maybe ServiceId))
-subscribeQueues_ c withEvents qs'@(tSess@(_, srv, _), _) = do
-  (rs, active) <- subscribeSessQueues_ c withEvents qs'
-  if active
-    then when (hasTempErrors rs) resubscribe $> rs
-    else do
-      logWarn "subcription batch result for replaced SMP client, resubscribing"
-      -- we use BROKER NETWORK error here instead of the original error, so it becomes temporary.
-      resubscribe $> L.map (second $ Left . toNESubscribeError) rs
+subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
+  leaseUserDeviceConns c userId >>= \case
+    Just [] -> subscribe qs
+    deviceConnIds_ -> do
+      -- R-FENCE: the queues of the leased connections are subscribed while the fence is open,
+      -- after the queues of the device connections. Otherwise they stay pending and are subscribed later.
+      let (dqs, lqs) = maybe ([], L.toList qs) (\ids -> L.partition ((`elem` ids) . qConnId) qs) deviceConnIds_
+      drs <- maybe (pure []) (fmap L.toList . subscribe) $ L.nonEmpty dqs
+      lrs <- case L.nonEmpty lqs of
+        Nothing -> pure []
+        Just lqs' ->
+          ifM
+            (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_)
+            (L.toList <$> subscribe lqs')
+            (resubscribe $> map (,Left $ leaseFenceError srv) lqs)
+      pure $ L.fromList $ drs <> lrs
   where
+    subscribe qs' = do
+      (rs, active) <- subscribeSessQueues_ c withEvents (tSess, qs')
+      if active
+        then when (hasTempErrors rs) resubscribe $> rs
+        else do
+          logWarn "subcription batch result for replaced SMP client, resubscribing"
+          -- we use BROKER NETWORK error here instead of the original error, so it becomes temporary.
+          resubscribe $> L.map (second $ Left . toNESubscribeError) rs
     -- treating host errors as temporary here as well
     hasTempErrors = any (either temporaryOrHostError (const False) . snd)
     toNESubscribeError = BROKER (B.unpack $ strEncode srv) . NETWORK . NESubscribeError . show
@@ -1703,7 +1782,27 @@ resubscribeSessQueues _ _ [] = pure ()
 resubscribeSessQueues c tSess qs = do
   batchSize <- asks $ subsBatchSize . config
   (errs, qs_) <- checkQueues c qs
-  subscribeChunks $ toChunks batchSize qs_
+  leaseUserDeviceConns c ((\(userId, _, _) -> userId) tSess) >>= \case
+    Just [] -> subscribeChunks $ toChunks batchSize qs_
+    deviceConnIds_ -> do
+      -- R-FENCE: as in subscribeQueues_, the queues that are not subscribed stay pending
+      let (dqs, lqs) = maybe ([], qs_) (\ids -> partition ((`elem` ids) . qConnId) qs_) deviceConnIds_
+      subscribeChunks $ toChunks batchSize dqs
+      -- Under the locks of the connections, and only for the connections that this device still has: the list of
+      -- the queues was read before this, and a connection can be given to another device since then. Its
+      -- subscription here, after the subscription of that device, would take the messages from the device that
+      -- has the connection, and this device does not read them.
+      unless (null lqs) $
+        withConnLocks c (S.fromList $ map qConnId lqs) "resubscribeSessQueues" $
+          runExceptT (withStore' c getNotHeldConns) >>= \case
+            Right notHeld -> do
+              let (gone, held) = partition ((`S.member` notHeld) . qConnId) lqs
+              unless (null gone) $ atomically $ SS.batchDeleteSubs tSess gone $ currentSubs c
+              unless (null held) $
+                whenM (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_) $
+                  subscribeChunks $ toChunks batchSize held
+            -- the queues stay pending
+            Left (_ :: AgentErrorType) -> pure ()
   forM_ (L.nonEmpty errs) $ notifySub c . ERRS . L.map (first qConnId)
   where
     subscribeChunks [] = pure ()
@@ -1928,6 +2027,180 @@ removeSubscriptions c connIds qs = do
   unless (null connIds) $ modifyTVar' (subscrConns c) (`S.difference` (S.fromList connIds))
   qss <- batchQueues mkSMPTSession qs <$> getSessionMode c
   forM_ qss $ \(tSess, qs') -> SS.batchDeleteSubs tSess (L.toList qs') $ currentSubs c
+
+-- * The lease fence (E8 R-FENCE)
+
+-- | How the fence is checked.
+data FenceCheck = FenceCheck
+  { -- | confirm the sessions with PING when the last confirmation is too old
+    fencePing :: Bool,
+    -- | wait until all that was received before is processed (not in the thread that processes it)
+    fenceWaitRcv :: Bool,
+    -- | the device connection whose message is being processed
+    fenceExcept :: Maybe ConnId
+  }
+
+-- before every attempt to send to the peer
+fenceSend :: FenceCheck
+fenceSend = FenceCheck {fencePing = True, fenceWaitRcv = True, fenceExcept = Nothing}
+
+-- before subscribing the queues of a leased connection
+fenceSubscribe :: FenceCheck
+fenceSubscribe = fenceSend
+
+-- before reading a message of a leased connection, in the thread that processes the messages
+fenceReceive :: FenceCheck
+fenceReceive = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing}
+
+-- before giving a connection to the device that asked for it, in the thread that processes its request
+fenceRelease :: ConnId -> FenceCheck
+fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, fenceExcept = Just deviceConnId}
+
+-- | A device that holds connections may send to the peers, subscribe and read their queues, and give the
+-- connections away only while it knows that no other device took them by force. It knows that while
+-- every router session with a subscription of a device connection was confirmed live within the interval
+-- (a device that takes over waits longer than that after the routers accepted its notices),
+-- and no message from another device waits to be processed or acknowledged.
+-- Without device connections there are no other devices and no fence. Device connections are not fenced.
+-- Any failure closes the fence.
+leaseFenceOpen :: AgentClient -> FenceCheck -> ConnId -> AM' Bool
+leaseFenceOpen c chk connId =
+  -- the devices of the user of this connection: the other users of the agent have their own devices or none
+  leaseConnDeviceConns c connId >>= \case
+    Just deviceConnIds
+      | null deviceConnIds || connId `elem` deviceConnIds -> pure True
+      | otherwise -> deviceFenceOpen c chk deviceConnIds
+    Nothing -> pure False
+
+leaseConnDeviceConns :: AgentClient -> ConnId -> AM' (Maybe [ConnId])
+leaseConnDeviceConns c connId = either (const Nothing) Just <$> runExceptT (withStore' c (`getConnDeviceConns` connId))
+
+leaseUserDeviceConns :: AgentClient -> UserId -> AM' (Maybe [ConnId])
+leaseUserDeviceConns c userId = either (const Nothing) Just <$> runExceptT (withStore' c (`getUserDeviceConns` userId))
+
+leaseDeviceConns :: AgentClient -> AM' (Maybe [ConnId])
+leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c getDeviceConns)
+
+deviceFenceOpen :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
+deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnIds = do
+  cfg <- asks $ leaseFence . config
+  deviceQueues c deviceConnIds >>= \case
+    Just rqs -> liftIO $ check cfg rqs fencePing
+    Nothing -> why "queues" $> False
+  where
+    why :: MonadIO m => Text -> m ()
+    why = liftIO . atomically . writeTVar (leaseFenceWhy c)
+    check cfg rqs ping =
+      (sequence <$> deviceSessions c rqs) >>= \case
+        Nothing -> do
+          ss <- deviceSessions c rqs
+          why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> False
+        Just smps -> do
+          now <- getFenceTime
+          -- the confirmations are read before the wait for what was received: all that the routers sent
+          -- before their answers is in the queue by then
+          confs <- atomically $ mapM clientLastConfirmed smps
+          if fenceOpen cfg now confs
+            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (why "unacked" $> False)
+            else
+              if ping
+                then do
+                  pingSessions [smp | (smp, conf) <- zip smps confs, not $ maybe False (confirmedLive cfg now) conf]
+                  check cfg rqs False
+                else why "not confirmed" $> False
+    -- No message from another device is unacknowledged (the router delivers the next one, which can be the notice
+    -- of a takeover, only after that), and what was received before is processed.
+    -- The router can deliver the next message in its response to the acknowledgement, while this waits:
+    -- then it waits again.
+    quiet rqs = go (3 :: Int)
+      where
+        go 0 = pure False
+        go n =
+          (join <$> timeout 3000000 (atomically snapshot)) >>= \case
+            Nothing -> pure False
+            Just (acks, target) ->
+              ifM
+                (maybe (pure True) drained target)
+                ( atomically (ifM unacked (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
+                    Just True -> pure True
+                    Just False -> go (n - 1)
+                    Nothing -> pure False
+                )
+                (pure False)
+        keys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
+        unacked = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
+        -- the client acknowledges the messages of the devices: this waits for it, for a short time
+        snapshot =
+          ifM unacked (if fenceWaitRcv then retry else pure Nothing) $ do
+            acks <- readTVar $ deviceAckSeq c
+            target <- if fenceWaitRcv then Just <$> rcvTarget else pure Nothing
+            pure $ Just (acks, target)
+        rcvTarget = do
+          done <- readTVar $ rcvDone c
+          queued <- lengthTBQueue $ msgQ c
+          busy <- readTVar $ rcvBusy c
+          pure $ done + fromIntegral queued + (if busy then 1 else 0)
+        drained target = isJust <$> timeout 5000000 (atomically $ readTVar (rcvDone c) >>= \done -> when (done < target) retry)
+
+-- | The receive queues of the device connections. Nothing when a device connection has none: it cannot be confirmed.
+deviceQueues :: AgentClient -> [ConnId] -> AM' (Maybe [RcvQueueSub])
+deviceQueues c deviceConnIds =
+  runExceptT (withStore' c (`getConnSubs` deviceConnIds)) <&> \case
+    Right conns
+      | Right cs <- sequence conns, let qss = map rcvQs cs, not (any null qss) -> Just $ concat qss
+    _ -> Nothing
+  where
+    rcvQs :: SomeConnSub -> [RcvQueueSub]
+    rcvQs (SomeConn _ conn) = case conn of
+      DuplexConnection _ rqs _ -> L.toList rqs
+      RcvConnection _ rq -> [rq]
+      ContactConnection _ rq -> [rq]
+      _ -> []
+
+-- | The clients of the sessions where the queues are subscribed now.
+deviceSessions :: AgentClient -> [RcvQueueSub] -> IO [Maybe SMPClient]
+deviceSessions c rqs = do
+  mode <- getSessionModeIO c
+  atomically . forM rqs $ \rq -> do
+    let tSess = mkSMPTSession rq mode
+    ifM
+      (SS.hasActiveSub tSess (queueId rq) $ currentSubs c)
+      (connected <$> tryReadSessVar tSess (smpClients c))
+      (pure Nothing)
+  where
+    connected = \case
+      Just (Right (SMPConnectedClient smp _)) -> Just smp
+      _ -> Nothing
+
+-- A session is confirmed when the router answered a command sent in it, PING when there is nothing else to send.
+pingSessions :: [SMPClient] -> IO ()
+pingSessions = void . mapConcurrently confirm . nubBy sameSession
+  where
+    confirm smp = do
+      t0 <- getFenceTime
+      whenM (isRight <$> runExceptT (pingSMP smp NRMBackground)) $
+        -- the confirmation is recorded after the messages received with the answer are in the queue
+        void $ timeout 2000000 $ atomically $ clientLastConfirmed smp >>= \conf -> unless (maybe False ((>= t0) . fst) conf) retry
+    sameSession smp smp' = sessionId (thParams smp) == sessionId (thParams smp')
+
+-- | Confirms the sessions of the device connections that were not confirmed for half of the interval.
+-- It is called on a timer while the device is in use: the fence is then open when the device sends,
+-- and the routers of the device connections do not see a PING before each message sent (E7b R-FENCE-COVER).
+confirmLeaseFence :: AgentClient -> AM' ()
+confirmLeaseFence c = do
+  FenceConfig {fenceInterval} <- asks $ leaseFence . config
+  leaseDeviceConns c >>= \case
+    Just deviceConnIds@(_ : _) ->
+      deviceQueues c deviceConnIds >>= mapM_ (\rqs -> liftIO $ do
+        smps <- catMaybes <$> deviceSessions c rqs
+        now <- getFenceTime
+        let stale = maybe True $ \(sentAt, _) -> maybe True (> fenceInterval / 2) $ fenceElapsed sentAt now
+        filterM (fmap stale . atomically . clientLastConfirmed) smps >>= pingSessions)
+    _ -> pure ()
+
+-- | The error of an operation that the closed fence did not allow. It is temporary: the operation is repeated.
+leaseFenceError :: SMPServer -> AgentErrorType
+leaseFenceError srv = BROKER (B.unpack $ strEncode srv) $ NETWORK $ NEConnectError "lease fence: the connections to the other devices are not confirmed"
 
 getSubscriptions :: AgentClient -> IO (Set ConnId)
 getSubscriptions = readTVarIO . subscrConns
