@@ -3338,7 +3338,11 @@ prepareDeleteConnections_ getConnections c waitDelivery connIds = do
 
 deleteConnQueues :: AgentClient -> NetworkRequestMode -> Bool -> Bool -> [RcvQueue] -> AM' (Map ConnId (Either AgentErrorType ()))
 deleteConnQueues c nm waitDelivery ntf rqs = do
-  rs <- connResults <$> (deleteQueueRecs =<< deleteQueues c nm rqs)
+  -- The queues of a connection that another device of the user has are removed from this device only:
+  -- at the routers they belong to the device that has the connection.
+  held <- S.fromList . map fst . filter snd . rights <$> withStoreBatch' c (\db -> map (\cId -> (cId,) <$> connHeld db cId) $ S.toList $ S.fromList $ map qConnId rqs)
+  let (heldRqs, otherRqs) = partition ((`S.member` held) . qConnId) rqs
+  rs <- connResults <$> (deleteQueueRecs . (map (,Right ()) otherRqs <>) =<< deleteQueues c nm heldRqs)
   let connIds = M.keys $ M.filter isRight rs
   deliveryTimeout <- if waitDelivery then asks (Just . connDeleteDeliveryTimeout . config) else pure Nothing
   cIds_ <- L.nonEmpty . catMaybes . rights <$> withStoreBatch' c (\db -> map (deleteConn db deliveryTimeout) connIds)

@@ -3626,11 +3626,14 @@ testMoveConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   exchangeGreetingsMsgId 5 a2 bId b aId
   -- the new holder cannot be overwritten by an old snapshot
   Left (CONN DUPLICATE _) <- tryError $ importConnection a2 1 snapshot
+  -- the device that gave the connection away deletes it: the queues stay at the routers for the new holder
+  deleteConnection a1 bId
+  exchangeGreetingsMsgId 7 a2 bId b aId
   -- the connection goes back to the first device
   snapshot' <- exportConnection a2 bId
   importConnection a1 1 snapshot'
   get a2 ##> ("", bId, END)
-  exchangeGreetingsMsgId 7 a1 bId b aId
+  exchangeGreetingsMsgId 9 a1 bId b aId
 
 #endif
 #if !defined(dbPostgres)
