@@ -36,6 +36,7 @@ leaseStoreTests = around withDB $ do
   describe "held connections" $ do
     it "should hold a connection unless told otherwise" testConnHolds
     it "should remove rows of deleted connections" testOrphans
+    it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
 withDB :: (DBOpts -> IO a) -> IO a
@@ -60,7 +61,7 @@ applied st table = withTransaction st $ \db ->
   map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
 
 leaseTables :: [Text]
-leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations"]
+leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_user_devices"]
 
 testNewDatabase :: DBOpts -> IO ()
 testNewDatabase opts = do
@@ -139,6 +140,31 @@ testConnHolds opts = do
     setConnHolds db "conn1" False
     deleteConnLease db "conn1"
     getConnHolds db "conn1" `shouldReturn` True
+  closeDBStore st
+
+-- The devices belong to one user of the agent: the connections of the other users are not fenced by them,
+-- and a record that stays after its connection was deleted (with the user) does not count.
+testUserDeviceConns :: DBOpts -> IO ()
+testUserDeviceConns opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (2)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('dev1' AS BLOB), 'INV', 1, 1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('conn1' AS BLOB), 'INV', 1, 1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (2, CAST('conn2' AS BLOB), 'INV', 1, 1)"
+    setDeviceConn db "dev1" 1
+    getDeviceConnIds db `shouldReturn` ["dev1"]
+    getUserDeviceConnIds db 1 `shouldReturn` ["dev1"]
+    getUserDeviceConnIds db 2 `shouldReturn` []
+    getConnDeviceConnIds db "conn1" `shouldReturn` ["dev1"]
+    getConnDeviceConnIds db "conn2" `shouldReturn` []
+    -- the user is deleted with the connections; the record of the device connection stays
+    DB.execute_ db "DELETE FROM users WHERE user_id = 1"
+    getDeviceConn db "dev1" `shouldReturn` Just 1
+    getDeviceConnIds db `shouldReturn` []
+    getUserDeviceConnIds db 1 `shouldReturn` []
+    getConnDeviceConnIds db "conn2" `shouldReturn` []
   closeDBStore st
 
 testOrphans :: DBOpts -> IO ()

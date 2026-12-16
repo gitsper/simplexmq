@@ -3702,7 +3702,7 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   setDeviceConnection a2 d1
   exchangeGreetings a1 bId b aId
   -- the second device asks for the connection that it never had
-  requestConnection a2 bId
+  requestConnection a2 1 bId
   getL a1 d2 ##> ("", bId, LEASE False)
   getL a2 d1 ##> ("", bId, LEASE True)
   getL a1 d2 ##> ("", bId, END)
@@ -3710,9 +3710,9 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   sendRecv a2 d1 bId b "" aId "from the second device"
   sendRecv b "" aId a2 d1 bId "to the second device"
   -- a request to the device that does not hold the connection is ignored, and the holder does not ask
-  requestConnection a2 bId
+  requestConnection a2 1 bId
   -- and back
-  requestConnection a1 bId
+  requestConnection a1 1 bId
   getL a2 d1 ##> ("", bId, LEASE False)
   getL a1 d2 ##> ("", bId, LEASE True)
   getL a2 d1 ##> ("", bId, END)
@@ -3762,10 +3762,10 @@ testPreparedDevice = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   ("", _, Msg' rId _ "hello") <- get a1
   ackMessage a1 d2 rId Nothing
   -- there is no confirmed device to ask
-  requestConnection a2 bId
+  requestConnection a2 1 bId
   -- the second device confirmed the first, the first did not confirm the second: its request is ignored
   setDeviceConnection a2 d1
-  requestConnection a2 bId
+  requestConnection a2 1 bId
   get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
   liftIO $ threadDelay 500000
   liftIO $ noMessages a1 "the request of a device that is not confirmed must be ignored"
@@ -3774,7 +3774,7 @@ testPreparedDevice = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   get b =##> \case ("", c, Msg' _ _ "still the holder") -> c == aId; _ -> False
   -- confirmed on both devices: the next request is granted
   setDeviceConnection a1 d2
-  requestConnection a2 bId
+  requestConnection a2 1 bId
   getL a1 d2 ##> ("", bId, LEASE False)
   getL a2 d1 ##> ("", bId, LEASE True)
   where

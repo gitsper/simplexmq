@@ -26,6 +26,8 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     prepareDeviceConn,
     getDeviceConn,
     getDeviceConnIds,
+    getUserDeviceConnIds,
+    getConnDeviceConnIds,
     getOrCreateDeviceId,
     ConnLease (..),
     getConnLease,
@@ -57,7 +59,7 @@ import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
 import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
-import Simplex.Messaging.Agent.Protocol (ConnId)
+import Simplex.Messaging.Agent.Protocol (ConnId, UserId)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
 import Simplex.Messaging.Agent.Store.SQLite.DB (BoolInt (..))
@@ -72,7 +74,8 @@ schemaMigrations =
   [ ("l20261215_conn_leases", l20261215_conn_leases, Just down_l20261215_conn_leases),
     ("l20261216_device_conns", l20261216_device_conns, Just down_l20261216_device_conns),
     ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs),
-    ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log)
+    ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log),
+    ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -82,6 +85,23 @@ leaseMigrations = sortOn name $ map migration schemaMigrations
     migration (name, up, down) = Migration {name, up = fromQuery up, down = fromQuery <$> down}
 
 -- a connection without a row is held by this device
+-- The ID of this device in lease epochs is per user: the devices of one user (profile) do not learn
+-- an ID that the devices of another user of this agent see. lease_device (one ID for the agent) is not used.
+l20261219_lease_user_devices :: Query
+l20261219_lease_user_devices =
+  [sql|
+CREATE TABLE lease_user_devices(
+  user_id INTEGER NOT NULL PRIMARY KEY,
+  device_id BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+|]
+
+down_l20261219_lease_user_devices :: Query
+down_l20261219_lease_user_devices =
+  [sql|
+DROP TABLE lease_user_devices;
+|]
+
 l20261215_conn_leases :: Query
 l20261215_conn_leases =
   [sql|
@@ -224,6 +244,9 @@ deleteOrphanConnLeases db = do
   DB.execute_ db "DELETE FROM lease_log WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM conn_leases WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM device_conns WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
+  DB.execute_ db "DELETE FROM lease_grants WHERE to_conn_id NOT IN (SELECT conn_id FROM connections)"
+  DB.execute_ db "DELETE FROM lease_grant_parts WHERE from_conn_id NOT IN (SELECT conn_id FROM connections)"
+  DB.execute_ db "DELETE FROM lease_user_devices WHERE user_id NOT IN (SELECT user_id FROM users)"
 
 getNotHeldConnIds :: DB.Connection -> IO (Set ConnId)
 getNotHeldConnIds db = S.fromList . map fromOnly <$> DB.query_ db "SELECT conn_id FROM conn_leases WHERE holds = 0"
@@ -261,14 +284,42 @@ prepareDeviceConn db connId =
 
 -- | The connections to the confirmed devices of the user: the devices that take part in the leases.
 getDeviceConnIds :: DB.Connection -> IO [ConnId]
-getDeviceConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM device_conns WHERE lease_version > 0 ORDER BY conn_id"
+getDeviceConnIds db =
+  map fromOnly
+    <$> DB.query_
+      db
+      -- a row of a connection that was deleted (with its user, for example) is not a device connection
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 ORDER BY d.conn_id"
 
--- | The ID of this device in lease epochs. The new ID is used when there is none yet.
-getOrCreateDeviceId :: DB.Connection -> ByteString -> IO ByteString
-getOrCreateDeviceId db newId =
-  DB.query_ db "SELECT device_id FROM lease_device LIMIT 1" >>= \case
+-- | The connections to the confirmed devices of this user. The devices are the devices of one user (profile):
+-- the connections of the other users of this agent have nothing to do with them.
+getUserDeviceConnIds :: DB.Connection -> UserId -> IO [ConnId]
+getUserDeviceConnIds db userId =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.user_id = ? ORDER BY d.conn_id"
+      (Only userId)
+
+-- | The connections to the confirmed devices of the user of this connection.
+getConnDeviceConnIds :: DB.Connection -> ConnId -> IO [ConnId]
+getConnDeviceConnIds db connId =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+        WHERE d.lease_version > 0 AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+        ORDER BY d.conn_id
+      |]
+      (Only connId)
+
+-- | The ID of this device in the lease epochs of this user. The new ID is used when there is none yet.
+getOrCreateDeviceId :: DB.Connection -> UserId -> ByteString -> IO ByteString
+getOrCreateDeviceId db userId newId =
+  DB.query db "SELECT device_id FROM lease_user_devices WHERE user_id = ?" (Only userId) >>= \case
     Only devId : _ -> pure devId
-    [] -> DB.execute db "INSERT INTO lease_device (device_id) VALUES (?)" (Only newId) $> newId
+    [] -> DB.execute db "INSERT INTO lease_user_devices (user_id, device_id) VALUES (?, ?)" (userId, newId) $> newId
 
 data ConnLease = ConnLease {holds :: Bool, epoch :: Epoch, fe :: Epoch, fs :: Epoch}
   deriving (Eq, Show)

@@ -65,6 +65,9 @@ module Simplex.Messaging.Agent.Store.AgentStore
     getNotHeldConns,
     connIsDevice,
     getDeviceConns,
+    getUserDeviceConns,
+    getConnDeviceConns,
+    deleteOrphanLeases,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -360,7 +363,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds, getDeviceConn, getDeviceConnIds, getNotHeldConnIds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getNotHeldConnIds, getUserDeviceConnIds)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2658,6 +2661,30 @@ getDeviceConns :: DB.Connection -> IO [ConnId]
 getDeviceConns _ = pure []
 #else
 getDeviceConns = getDeviceConnIds
+#endif
+
+-- | The connections to the other devices of this user.
+getUserDeviceConns :: DB.Connection -> UserId -> IO [ConnId]
+#if defined(dbPostgres)
+getUserDeviceConns _ _ = pure []
+#else
+getUserDeviceConns = getUserDeviceConnIds
+#endif
+
+-- | The connections to the other devices of the user of this connection.
+getConnDeviceConns :: DB.Connection -> ConnId -> IO [ConnId]
+#if defined(dbPostgres)
+getConnDeviceConns _ _ = pure []
+#else
+getConnDeviceConns = getConnDeviceConnIds
+#endif
+
+-- | Removes the lease records of the connections that were deleted.
+deleteOrphanLeases :: DB.Connection -> IO ()
+#if defined(dbPostgres)
+deleteOrphanLeases _ = pure ()
+#else
+deleteOrphanLeases = deleteOrphanConnLeases
 #endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)

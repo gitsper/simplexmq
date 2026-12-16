@@ -1679,8 +1679,8 @@ addPendingSubs :: AgentClient -> (SMPTransportSession, NonEmpty RcvQueueSub) -> 
 addPendingSubs c (tSess, qs') = atomically $ SS.batchAddPendingSubs tSess (L.toList qs') $ currentSubs c
 
 subscribeQueues_ :: AgentClient -> Bool -> (SMPTransportSession, NonEmpty RcvQueueSub) -> AM' (BatchResponses RcvQueueSub AgentErrorType (Maybe ServiceId))
-subscribeQueues_ c withEvents (tSess@(_, srv, _), qs) =
-  leaseDeviceConns c >>= \case
+subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
+  leaseUserDeviceConns c userId >>= \case
     Just [] -> subscribe qs
     deviceConnIds_ -> do
       -- R-FENCE: the queues of the leased connections are subscribed while the fence is open,
@@ -1742,7 +1742,7 @@ resubscribeSessQueues _ _ [] = pure ()
 resubscribeSessQueues c tSess qs = do
   batchSize <- asks $ subsBatchSize . config
   (errs, qs_) <- checkQueues c qs
-  leaseDeviceConns c >>= \case
+  leaseUserDeviceConns c ((\(userId, _, _) -> userId) tSess) >>= \case
     Just [] -> subscribeChunks $ toChunks batchSize qs_
     deviceConnIds_ -> do
       -- R-FENCE: as in subscribeQueues_, the queues that are not subscribed stay pending
@@ -2013,11 +2013,18 @@ fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, 
 -- Any failure closes the fence.
 leaseFenceOpen :: AgentClient -> FenceCheck -> ConnId -> AM' Bool
 leaseFenceOpen c chk connId =
-  leaseDeviceConns c >>= \case
+  -- the devices of the user of this connection: the other users of the agent have their own devices or none
+  leaseConnDeviceConns c connId >>= \case
     Just deviceConnIds
       | null deviceConnIds || connId `elem` deviceConnIds -> pure True
       | otherwise -> deviceFenceOpen c chk deviceConnIds
     Nothing -> pure False
+
+leaseConnDeviceConns :: AgentClient -> ConnId -> AM' (Maybe [ConnId])
+leaseConnDeviceConns c connId = either (const Nothing) Just <$> runExceptT (withStore' c (`getConnDeviceConns` connId))
+
+leaseUserDeviceConns :: AgentClient -> UserId -> AM' (Maybe [ConnId])
+leaseUserDeviceConns c userId = either (const Nothing) Just <$> runExceptT (withStore' c (`getUserDeviceConns` userId))
 
 leaseDeviceConns :: AgentClient -> AM' (Maybe [ConnId])
 leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c getDeviceConns)

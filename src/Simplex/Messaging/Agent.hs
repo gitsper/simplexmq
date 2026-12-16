@@ -731,8 +731,8 @@ sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
 
 -- | Asks the other devices of the user for the connection. The device that holds it gives it when it can
 -- (LEASE True event); the request is not repeated and can remain without an answer.
-requestConnection :: AgentClient -> ConnId -> AE ()
-requestConnection c = withAgentEnv c . requestConnection' c
+requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
+requestConnection c userId = withAgentEnv c . requestConnection' c userId
 {-# INLINE requestConnection #-}
 
 -- | Sends the grants that were made but not sent before the agent stopped.
@@ -977,7 +977,10 @@ deleteUser' :: AgentClient -> UserId -> Bool -> AM ()
 deleteUser' c@AgentClient {smpServersStats, xftpServersStats} userId delSMPQueues = do
   if delSMPQueues
     then withStore c (`setUserDeleted` userId) >>= deleteConnectionsAsync_ delUser c False
-    else withStore c (`deleteUserRecord` userId)
+    else do
+      withStore c (`deleteUserRecord` userId)
+      -- the lease records of the connections of the user: they are not removed with the connections
+      withStore' c deleteOrphanLeases
   atomically $ TM.delete userId $ smpServers c
   atomically $ TM.delete userId $ xftpServers c
   atomically $ TM.delete userId $ useClientServices c
@@ -3095,12 +3098,13 @@ processLeaseMsg _ _ _ = pure ()
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' _ = pure ()
 #else
-requestConnection' :: AgentClient -> ConnId -> AM ()
-requestConnection' c connId = do
+requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
+requestConnection' c userId connId = do
+  -- the devices of this user only: the devices of another user of the agent must not learn of the connection
   (held, deviceConnIds) <- withStore' c $ \db -> do
     exists <- isRight <$> getConn db connId
     held <- getConnHolds db connId
-    (exists && held,) <$> getDeviceConnIds db
+    (exists && held,) <$> getUserDeviceConns db userId
   unless held $
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
@@ -3118,12 +3122,19 @@ processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg c deviceConn leaseMsg =
   -- the lease messages of a device that the user did not confirm are ignored
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
-    LMReq connId -> do
-      granted <- grantConnection c deviceConnId connId
-      when granted $ sendLeaseGrants c deviceConn
+    LMReq connId ->
+      -- a device gets the connections of its user only
+      whenM (sameUser connId) $ do
+        granted <- grantConnection c deviceConnId connId
+        when granted $ sendLeaseGrants c deviceConn
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
-      acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
+      -- a grant does not replace a connection of another user
+      whenM (notOtherUser connId) $
+        acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
   where
+    connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
+    sameUser connId = (== Just userId) <$> connUser connId
+    notOtherUser connId = maybe True (== userId) <$> connUser connId
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
 
 -- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
@@ -3134,7 +3145,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
   -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
   fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
   withStore' c (`getConn` connId) >>= \case
-    Right (SomeConn _ (DuplexConnection ConnData {ratchetSyncState = RSOk} rqs _)) -> do
+    Right (SomeConn _ (DuplexConnection ConnData {userId, ratchetSyncState = RSOk} rqs _)) -> do
       g <- asks random
       newDeviceId <- atomically $ C.randomBytes 16 g
       granted <- withStore c $ \db -> runExceptT $ do
@@ -3146,7 +3157,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
             liftIO $ do
-              deviceId <- getOrCreateDeviceId db newDeviceId
+              deviceId <- getOrCreateDeviceId db userId newDeviceId
               let epoch' = Epoch (n + 1) deviceId
               setConnLease db connId (lease {holds = False, epoch = epoch'} :: ConnLease)
               dropConnRatchet db connId
