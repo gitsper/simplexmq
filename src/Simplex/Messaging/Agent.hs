@@ -3209,10 +3209,18 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
       pure accepted
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
-      r <- tryAllErrors' $ subscribeConnection' c connId
+      -- Under the lock of the connection, and only while this device has it: a grant of this connection to another
+      -- device waits for the answer of the router. Without it this subscription could reach the router after the
+      -- subscription of the device that got the connection next, and that device would get no messages.
+      r <- tryAllErrors' $ withConnLock c connId "acceptGrant subscribe" $
+        ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
       -- with a temporary error the queues are subscribed later (the fence can be closed until the grant is acknowledged)
-      let leaseEvt = either (\e -> if temporaryOrHostError e then LEASE True else ERR e) (const $ LEASE True) r
-      atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn leaseEvt)
+      let leaseEvt_ = case r of
+            Right True -> Just $ LEASE True
+            -- the connection was given to another device before this thread started
+            Right False -> Nothing
+            Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
+      forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn leaseEvt)
 #endif
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
