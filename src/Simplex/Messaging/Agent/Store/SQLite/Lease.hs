@@ -36,6 +36,10 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     saveGrantPart,
     getGrantParts,
     deleteGrantParts,
+    LeaseLogEvent (..),
+    LeaseLogEntry (..),
+    createLeaseLog,
+    getLeaseLog,
   )
 where
 
@@ -45,6 +49,8 @@ import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.Set (Set)
+import Data.Text (Text)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Word (Word16)
 import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
@@ -64,7 +70,8 @@ schemaMigrations :: [(String, Query, Maybe Query)]
 schemaMigrations =
   [ ("l20261215_conn_leases", l20261215_conn_leases, Just down_l20261215_conn_leases),
     ("l20261216_device_conns", l20261216_device_conns, Just down_l20261216_device_conns),
-    ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs)
+    ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs),
+    ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -157,6 +164,29 @@ ALTER TABLE conn_leases DROP COLUMN epoch_dev;
 ALTER TABLE conn_leases DROP COLUMN epoch_n;
 |]
 
+-- every change of the holder on this device, written in the transaction that makes it
+l20261218_lease_log :: Query
+l20261218_lease_log =
+  [sql|
+CREATE TABLE lease_log(
+  lease_log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  log_ts TEXT NOT NULL,
+  conn_id BLOB NOT NULL,
+  log_event TEXT NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL
+) STRICT;
+
+CREATE INDEX idx_lease_log_conn_id ON lease_log(conn_id);
+|]
+
+down_l20261218_lease_log :: Query
+down_l20261218_lease_log =
+  [sql|
+DROP INDEX idx_lease_log_conn_id;
+DROP TABLE lease_log;
+|]
+
 -- | Runs the lease migrations on a store that has the main schema. Closes the store on error.
 -- An empty list removes the lease tables (given the confirmation to migrate down).
 -- No backup and no vacuum here: both belong to the main list, and a second backup would replace the first.
@@ -190,6 +220,7 @@ deleteConnLease db connId = DB.execute db "DELETE FROM conn_leases WHERE conn_id
 -- | Rows are not removed with the connection (no foreign key), so they are removed here.
 deleteOrphanConnLeases :: DB.Connection -> IO ()
 deleteOrphanConnLeases db = do
+  DB.execute_ db "DELETE FROM lease_log WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM conn_leases WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM device_conns WHERE conn_id NOT IN (SELECT conn_id FROM connections)"
 
@@ -297,3 +328,49 @@ getGrantParts db fromConnId connId (Epoch en ed) =
 deleteGrantParts :: DB.Connection -> ConnId -> ConnId -> IO ()
 deleteGrantParts db fromConnId connId =
   DB.execute db "DELETE FROM lease_grant_parts WHERE from_conn_id = ? AND conn_id = ?" (fromConnId, connId)
+
+data LeaseLogEvent
+  = -- | this device stopped holding: it gave the connection with the epoch
+    LLGranted
+  | -- | this device holds: it accepted the grant with the epoch
+    LLAccepted
+  | -- | a complete grant was not accepted
+    LLRejected
+  | -- | given or taken by the client of the agent, without an epoch
+    LLExported
+  | LLImported
+  deriving (Eq, Show)
+
+leaseLogEventText :: LeaseLogEvent -> Text
+leaseLogEventText = \case
+  LLGranted -> "granted"
+  LLAccepted -> "accepted"
+  LLRejected -> "rejected"
+  LLExported -> "exported"
+  LLImported -> "imported"
+
+leaseLogEvent :: Text -> Maybe LeaseLogEvent
+leaseLogEvent = \case
+  "granted" -> Just LLGranted
+  "accepted" -> Just LLAccepted
+  "rejected" -> Just LLRejected
+  "exported" -> Just LLExported
+  "imported" -> Just LLImported
+  _ -> Nothing
+
+data LeaseLogEntry = LeaseLogEntry {logTs :: UTCTime, logEvent :: LeaseLogEvent, logEpoch :: Epoch}
+  deriving (Eq, Show)
+
+createLeaseLog :: DB.Connection -> ConnId -> LeaseLogEvent -> Epoch -> IO ()
+createLeaseLog db connId event (Epoch en ed) = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    "INSERT INTO lease_log (log_ts, conn_id, log_event, epoch_n, epoch_dev) VALUES (?,?,?,?,?)"
+    (ts, connId, leaseLogEventText event, en, ed)
+
+getLeaseLog :: DB.Connection -> ConnId -> IO [LeaseLogEntry]
+getLeaseLog db connId =
+  concatMap entry <$> DB.query db "SELECT log_ts, log_event, epoch_n, epoch_dev FROM lease_log WHERE conn_id = ? ORDER BY lease_log_id" (Only connId)
+  where
+    entry (logTs, event, en, ed) = [LeaseLogEntry {logTs, logEvent, logEpoch = Epoch en ed} | logEvent <- maybe [] (: []) (leaseLogEvent event)]

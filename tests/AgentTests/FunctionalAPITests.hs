@@ -79,7 +79,7 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import Data.Either (isRight, partitionEithers)
 import Data.Int (Int64)
-import Data.List (find, isInfixOf, isPrefixOf, isSuffixOf)
+import Data.List (find, isInfixOf, isPrefixOf, isSuffixOf, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map as M
 import Data.Maybe (isJust, isNothing)
@@ -148,7 +148,7 @@ import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..))
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), getConnLease, setConnHolds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, setConnHolds)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -3719,6 +3719,15 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
     (holds1, holds2) `shouldBe` (True, False)
     epochN epoch1 `shouldBe` 2
     epoch1 `shouldBe` epoch2
+  -- the logs of the two devices, merged by time: one holder at a time, and every grant is accepted before the next
+  log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+  liftIO $ do
+    map logEvent log1 `shouldBe` [LLGranted, LLAccepted]
+    map logEvent log2 `shouldBe` [LLAccepted, LLGranted]
+    let merged = sortOn (logTs . snd) $ map ("a1" :: String,) log1 <> map ("a2",) log2
+    map (\(d, LeaseLogEntry {logEvent, logEpoch}) -> (d, logEvent, epochN logEpoch)) merged
+      `shouldBe` [("a1", LLGranted, 1), ("a2", LLAccepted, 1), ("a2", LLGranted, 2), ("a1", LLAccepted, 2)]
   where
     -- the next event, other than the delivery of the agent's own lease messages to the other device
     getL c deviceConn =

@@ -84,7 +84,8 @@ notMovedTables =
     "conn_leases", -- whether this device holds the connection: each device has its own answer
     "device_conns", -- connections to the other devices are not given away
     "lease_grants", -- a grant made holds the snapshot itself
-    "lease_grant_parts"
+    "lease_grant_parts",
+    "lease_log" -- what happened on this device
   ]
 
 newtype SnapValue = SnapValue SQLData

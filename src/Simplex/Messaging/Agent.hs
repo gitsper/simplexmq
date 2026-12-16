@@ -2066,6 +2066,8 @@ subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
     withStore' c unsetQueuesToSubscribe
   resumeAllDelivery
   resumeAllCommands c
+  -- grants made and not sent before the agent stopped
+  resumeLeaseGrants' c
   where
     handleErr = (`catchAllErrors` \e -> notifySub' c "" (ERR e) >> throwE e)
     getService :: DB.Connection -> Map UserId Bool -> (UserId, SMPServer) -> IO ((UserId, SMPServer), Maybe ServiceSub)
@@ -3019,6 +3021,7 @@ exportConnection' c connId = withConnLock c connId "exportConnection" $ do
             snapshot <- ExceptT $ exportConnSnapshot db connId
             liftIO $ setConnHolds db connId False
             liftIO $ dropConnRatchet db connId
+            liftIO $ createLeaseLog db connId LLExported noEpoch
             pure $ Right snapshot
   -- SMP has no command to unsubscribe: the queues stay subscribed at the router until the new holder
   -- subscribes (END), but this agent will not subscribe them again
@@ -3047,6 +3050,7 @@ importConnection' c userId snapshot@ConnSnapshot {connId} = do
         else do
           ExceptT $ importConnSnapshot db userId snapshot
           liftIO $ deleteConnLease db connId
+          liftIO $ createLeaseLog db connId LLImported noEpoch
           pure $ Right ()
   subscribeConnection' c connId
   where
@@ -3069,6 +3073,9 @@ deviceMsgBody c connId body =
 #if defined(dbPostgres)
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg _ _ _ = pure ()
+
+resumeLeaseGrants' :: AgentClient -> AM ()
+resumeLeaseGrants' _ = pure ()
 #else
 requestConnection' :: AgentClient -> ConnId -> AM ()
 requestConnection' c connId = do
@@ -3121,6 +3128,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
               setConnLease db connId (lease {holds = False, epoch = epoch'} :: ConnLease)
               dropConnRatchet db connId
               createLeaseGrant db LeaseGrant {connId, toConnId = deviceConnId, epoch = epoch', fe, snapshot = smpEncode snapshot}
+              createLeaseLog db connId LLGranted epoch'
             pure True
       when granted $ do
         atomically $ removeSubscriptions c [connId] (L.toList rqs)
@@ -3160,8 +3168,9 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
         Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && epoch > knownEpoch && fe >= fs -> do
           ExceptT $ importConnSnapshot db userId snapshot
           liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}
+          liftIO $ createLeaseLog db connId LLAccepted epoch
           pure True
-        _ -> pure False
+        _ -> False <$ liftIO (createLeaseLog db connId LLRejected epoch)
       liftIO $ deleteGrantParts db deviceConnId connId
       pure accepted
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
