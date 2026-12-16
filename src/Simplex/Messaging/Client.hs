@@ -139,6 +139,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, mkWeakThreadId)
 import Control.Concurrent.Async
 import Control.Concurrent.STM
+import Data.IORef
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException)
 import qualified Control.Exception as E
 import Control.Logger.Simple
@@ -532,8 +533,8 @@ defaultSMPClientConfig =
 {-# INLINE defaultSMPClientConfig #-}
 
 -- | When the last answered command of this client was sent and when the answer came.
-clientLastConfirmed :: ProtocolClient v err msg -> IO (Maybe (FenceTime, FenceTime))
-clientLastConfirmed = readTVarIO . lastConfirmed . client_
+clientLastConfirmed :: ProtocolClient v err msg -> STM (Maybe (FenceTime, FenceTime))
+clientLastConfirmed = readTVar . lastConfirmed . client_
 
 data Request err msg = Request
   { corrId :: CorrId,
@@ -723,13 +724,17 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
     process c = forever $ atomically (readTBQueue $ rcvQ $ client_ c) >>= processMsgs c
 
     processMsgs :: ProtocolClient v err msg -> NonEmpty (Transmission (Either err msg)) -> IO ()
-    processMsgs c ts = do
-      ts' <- catMaybes <$> mapM (processMsg c) (L.toList ts)
+    processMsgs c@ProtocolClient {client_ = PClient {lastConfirmed}} ts = do
+      confirmed <- newIORef Nothing
+      ts' <- catMaybes <$> mapM (processMsg c confirmed) (L.toList ts)
       forM_ msgQ $ \q ->
         mapM_ (atomically . (writeTBQueue q . serverTransmission c <=< sequence)) (L.nonEmpty ts')
+      -- recorded after the messages of this batch are in the queue: whoever reads the confirmation
+      -- finds there all that the router sent before its answer
+      readIORef confirmed >>= mapM_ (\conf -> atomically $ modifyTVar' lastConfirmed $ max $ Just conf)
 
-    processMsg :: ProtocolClient v err msg -> Transmission (Either err msg) -> IO (Maybe (STM (EntityId, ServerTransmission err msg)))
-    processMsg ProtocolClient {client_ = PClient {sentCommands, lastConfirmed}} (corrId, entId, respOrErr)
+    processMsg :: ProtocolClient v err msg -> IORef (Maybe (FenceTime, FenceTime)) -> Transmission (Either err msg) -> IO (Maybe (STM (EntityId, ServerTransmission err msg)))
+    processMsg ProtocolClient {client_ = PClient {sentCommands}} confirmed (corrId, entId, respOrErr)
       | B.null $ bs corrId = sendMsg $ STEvent clientResp
       | otherwise =
           TM.lookupIO corrId sentCommands >>= \case
@@ -737,7 +742,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
             Just Request {entityId, command, pending, responseVar, sentAt} -> do
               -- any answer of the router, also a late one or an error, shows that the session was live when the command was sent
               answeredAt <- getFenceTime
-              atomically $ modifyTVar' lastConfirmed $ max $ Just (sentAt, answeredAt)
+              modifyIORef' confirmed $ max $ Just (sentAt, answeredAt)
               case msgQ of
                 Just _ | Right r <- resp, responseEvent r -> pure $ Just $ (entId,) <$> ifM passResponse (pure $ STEvent resp) (pure lateResp)
                 _ -> ifM (atomically passResponse) (pure Nothing) (sendMsg lateResp)

@@ -64,6 +64,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     connHeld,
     getNotHeldConns,
     connIsDevice,
+    getDeviceConns,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -359,7 +360,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds, getDeviceConn, getNotHeldConnIds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getConnHolds, getDeviceConn, getDeviceConnIds, getNotHeldConnIds)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2649,6 +2650,14 @@ connIsDevice :: DB.Connection -> ConnId -> IO Bool
 connIsDevice _ _ = pure False
 #else
 connIsDevice db connId = isJust <$> getDeviceConn db connId
+#endif
+
+-- | The connections to the other devices of the user.
+getDeviceConns :: DB.Connection -> IO [ConnId]
+#if defined(dbPostgres)
+getDeviceConns _ = pure []
+#else
+getDeviceConns = getDeviceConnIds
 #endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)

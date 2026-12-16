@@ -147,6 +147,7 @@ import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..))
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, setConnHolds)
 #endif
@@ -564,6 +565,8 @@ functionalAPITests ps = do
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
+    it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
+    it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3741,6 +3744,82 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
+
+-- A device connection is prepared when it is made: the devices exchange messages in the envelope.
+-- A device takes part in the leases only after the user confirmed it.
+testPreparedDevice :: HasTestEnv => IO ()
+testPreparedDevice = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  A.prepareDeviceConnection a1 d2
+  A.prepareDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  (mId, PQEncOn) <- sendDeviceMessage a2 d1 SMP.noMsgFlags "hello"
+  get a2 ##> ("", d1, SENT mId)
+  ("", _, Msg' rId _ "hello") <- get a1
+  ackMessage a1 d2 rId Nothing
+  -- there is no confirmed device to ask
+  requestConnection a2 bId
+  -- the second device confirmed the first, the first did not confirm the second: its request is ignored
+  setDeviceConnection a2 d1
+  requestConnection a2 bId
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  liftIO $ threadDelay 500000
+  liftIO $ noMessages a1 "the request of a device that is not confirmed must be ignored"
+  (mId', _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "still the holder"
+  get a1 ##> ("", bId, A.SENT mId' Nothing)
+  get b =##> \case ("", c, Msg' _ _ "still the holder") -> c == aId; _ -> False
+  -- confirmed on both devices: the next request is granted
+  setDeviceConnection a1 d2
+  requestConnection a2 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+
+-- The connection between the devices is on the first router and the connection to the peer on the second.
+-- While the first router is down, the holder cannot know that the other device did not take the connection:
+-- it does not send to the peer and does not read what the peer sent.
+testLeaseFence :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testLeaseFence ps@(t, ASType qsType _) =
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 2 agentCfg initAgentServers {smp = userServers [testSMPServer2]} testDB2 $ \b ->
+        withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+          (aId, bId, d2) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+            (d1, d2) <- makeConnection a1 a2
+            setDeviceConnection a1 d2
+            setDeviceConnection a2 d1
+            liftIO $ setProtocolServers a1 1 [noAuthSrvCfg testSMPServer2]
+            (aId, bId) <- makeConnection a1 b
+            exchangeGreetings a1 bId b aId
+            pure (aId, bId, d2)
+          nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
+          -- the last confirmation expires
+          threadDelay 2500000
+          (mId, mId') <- runRight $ do
+            (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+            (mId', _) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "not read"
+            get b =##> \case ("", c, A.SENT m _) -> c == aId && m == mId'; _ -> False
+            pure (mId, mId')
+          threadDelay 1500000
+          noMessages b "the holder with the closed fence must not send"
+          noMessages a1 "the holder with the closed fence must not read"
+          -- the router is back: the holder confirms the device connection, then sends and reads
+          withSmpServerStoreLogOn ps testPort $ \_ -> do
+            getInAnyOrder
+              a1
+              [ \case ("", "", AEvt SAENone (UP _ cs)) -> cs == [d2]; _ -> False,
+                \case ("", "", AEvt SAENone (UP _ cs)) -> cs == [bId]; _ -> False,
+                \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == bId && m == mId; _ -> False,
+                \case ("", c, AEvt SAEConn (Msg' _ _ "not read")) -> c == bId; _ -> False
+              ]
+            get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

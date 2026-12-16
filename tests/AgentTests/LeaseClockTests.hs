@@ -7,6 +7,7 @@
 module AgentTests.LeaseClockTests (leaseClockTests) where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (atomically)
 import Control.Monad.Trans.Except (runExceptT)
 import Data.Time.Clock (NominalDiffTime, addUTCTime, getCurrentTime)
 import SMPClient
@@ -103,14 +104,14 @@ testClientConfirmed = do
   ts <- getCurrentTime
   let srv = SMPServer testHost testPort testKeyHash
   c <- either (fail . show) pure =<< getProtocolClient g NRMInteractive (1, srv, Nothing) defaultSMPClientConfig [] Nothing ts (\_ -> pure ())
-  clientLastConfirmed c `shouldReturn` Nothing
+  atomically (clientLastConfirmed c) `shouldReturn` Nothing
   t0 <- getFenceTime
   Right () <- runExceptT $ pingSMP c NRMInteractive
   t1 <- getFenceTime
-  Just (sent, answered) <- clientLastConfirmed c
+  Just (sent, answered) <- atomically $ clientLastConfirmed c
   (t0 <= sent, sent <= answered, answered <= t1) `shouldBe` (True, True, True)
   threadDelay 100000
   Right () <- runExceptT $ pingSMP c NRMInteractive
-  Just (sent', answered') <- clientLastConfirmed c
+  Just (sent', answered') <- atomically $ clientLastConfirmed c
   (sent' > answered, answered' >= sent') `shouldBe` (True, True)
   closeProtocolClient c

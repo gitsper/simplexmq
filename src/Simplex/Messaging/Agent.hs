@@ -110,6 +110,7 @@ module Simplex.Messaging.Agent
 #if !defined(dbPostgres)
     exportConnection,
     importConnection,
+    prepareDeviceConnection,
     setDeviceConnection,
     sendDeviceMessage,
     requestConnection,
@@ -223,6 +224,7 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol
 #if !defined(dbPostgres)
 import Simplex.Messaging.Agent.Store.SQLite.Lease
@@ -321,6 +323,7 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
             [ run c "subscriber" $ subscriber c,
               run c "runNtfSupervisor" $ runNtfSupervisor c,
               run c "cleanupManager" $ cleanupManager c,
+              run c "leaseFenceMonitor" $ leaseFenceMonitor c,
               run c "logServersStats" $ logServersStats c
             ]
             `E.finally` saveServersStats c
@@ -708,8 +711,15 @@ importConnection :: AgentClient -> UserId -> ConnSnapshot -> AE ()
 importConnection c = withAgentEnv c .: importConnection' c
 {-# INLINE importConnection #-}
 
--- | Marks the connection as a connection to another device of the user.
--- Such a connection is never given away, and its messages are device messages.
+-- | Marks the connection as a connection to a device that the user did not confirm yet: its messages are
+-- device messages and it is never given away, but its lease messages are ignored and it gets none.
+-- To be called before the connection can receive messages (when it is created or joined).
+prepareDeviceConnection :: AgentClient -> ConnId -> AE ()
+prepareDeviceConnection c = withAgentEnv c . prepareDeviceConnection' c
+{-# INLINE prepareDeviceConnection #-}
+
+-- | Marks the connection as a connection to another device of the user, that the user confirmed.
+-- Such a connection is never given away, its messages are device messages, and the device takes part in the leases.
 setDeviceConnection :: AgentClient -> ConnId -> AE ()
 setDeviceConnection c = withAgentEnv c . setDeviceConnection' c
 {-# INLINE setDeviceConnection #-}
@@ -2698,20 +2708,23 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
-          resp <- tryAllErrors $ case msgType of
-            AM_CONN_INFO -> sendConfirmation c NRMBackground sq msgBody
-            AM_CONN_INFO_REPLY -> sendConfirmation c NRMBackground sq msgBody
-            AM_RJCT -> sendConfirmation c NRMBackground sq msgBody
-            AM_SRV_RESP -> sendConfirmation c NRMBackground sq msgBody
-            _ -> case pendingMsgPrepData_ of
-              Nothing -> sendAgentMessage c sq msgFlags msgBody
-              Just PendingMsgPrepData {encryptKey, paddedLen, sndMsgBody} -> do
-                let agentMsgStr = encodeAgentMsgStr sndMsgBody internalSndId prevMsgHash
-                AgentConfig {smpAgentVRange} <- asks config
-                encAgentMessage <- liftError cryptoError $ CR.rcEncryptMsg encryptKey paddedLen agentMsgStr
-                let agentVersion = maxVersion smpAgentVRange
-                    msgBody' = smpEncode $ AgentMsgEnvelope {agentVersion, encAgentMessage}
-                sendAgentMessage c sq msgFlags msgBody'
+          resp <- tryAllErrors $ do
+            -- R-FENCE: checked before every attempt to send, also a repeated one
+            unlessM (lift $ leaseFenceOpen c fenceSend connId) $ throwE $ leaseFenceError server
+            case msgType of
+              AM_CONN_INFO -> sendConfirmation c NRMBackground sq msgBody
+              AM_CONN_INFO_REPLY -> sendConfirmation c NRMBackground sq msgBody
+              AM_RJCT -> sendConfirmation c NRMBackground sq msgBody
+              AM_SRV_RESP -> sendConfirmation c NRMBackground sq msgBody
+              _ -> case pendingMsgPrepData_ of
+                Nothing -> sendAgentMessage c sq msgFlags msgBody
+                Just PendingMsgPrepData {encryptKey, paddedLen, sndMsgBody} -> do
+                  let agentMsgStr = encodeAgentMsgStr sndMsgBody internalSndId prevMsgHash
+                  AgentConfig {smpAgentVRange} <- asks config
+                  encAgentMessage <- liftError cryptoError $ CR.rcEncryptMsg encryptKey paddedLen agentMsgStr
+                  let agentVersion = maxVersion smpAgentVRange
+                      msgBody' = smpEncode $ AgentMsgEnvelope {agentVersion, encAgentMessage}
+                  sendAgentMessage c sq msgFlags msgBody'
           case resp of
             Left e -> do
               let err = if msgType == AM_A_MSG_ then MERR mId e else ERR e
@@ -3028,6 +3041,11 @@ exportConnection' c connId = withConnLock c connId "exportConnection" $ do
   atomically $ removeSubscriptions c [connId] rqs
   pure snapshot
 
+prepareDeviceConnection' :: AgentClient -> ConnId -> AM ()
+prepareDeviceConnection' c connId = withConnLock c connId "prepareDeviceConnection" $ do
+  SomeConn _ _ <- getHeldConn c connId "prepareDeviceConnection"
+  withStore' c (`prepareDeviceConn` connId)
+
 setDeviceConnection' :: AgentClient -> ConnId -> AM ()
 setDeviceConnection' c connId = withConnLock c connId "setDeviceConnection" $ do
   SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
@@ -3097,19 +3115,24 @@ resumeLeaseGrants' c = do
 -- | Processes a lease message from another device of the user, under the lock of the connection to this device.
 -- The lock of the leased connection is taken inside this lock, never the other way.
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
-processLeaseMsg c deviceConn = \case
-  LMReq connId -> do
-    granted <- grantConnection c deviceConnId connId
-    when granted $ sendLeaseGrants c deviceConn
-  LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
-    acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
+processLeaseMsg c deviceConn leaseMsg =
+  -- the lease messages of a device that the user did not confirm are ignored
+  whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
+    LMReq connId -> do
+      granted <- grantConnection c deviceConnId connId
+      when granted $ sendLeaseGrants c deviceConn
+    LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
+      acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
   where
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
 
 -- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
 -- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
 grantConnection :: AgentClient -> ConnId -> ConnId -> AM Bool
-grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" $
+grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" $ do
+  -- R-FENCE: a holder gives a connection away only while the fence is open.
+  -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
+  fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
   withStore' c (`getConn` connId) >>= \case
     Right (SomeConn _ (DuplexConnection ConnData {ratchetSyncState = RSOk} rqs _)) -> do
       g <- asks random
@@ -3118,7 +3141,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         lease@ConnLease {holds, epoch = Epoch n _, fe} <- liftIO $ getConnLease db connId
         hasWork <- liftIO $ connHasWork db connId
         device <- liftIO $ getDeviceConn db connId
-        if not holds || hasWork || isJust device
+        if not fenceOpen' || not holds || hasWork || isJust device
           then pure False
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
@@ -3176,7 +3199,9 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
       r <- tryAllErrors' $ subscribeConnection' c connId
-      atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ either ERR (const $ LEASE True) r)
+      -- with a temporary error the queues are subscribed later (the fence can be closed until the grant is acknowledged)
+      let leaseEvt = either (\e -> if temporaryOrHostError e then LEASE True else ERR e) (const $ LEASE True) r
+      atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn leaseEvt)
 #endif
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
@@ -3212,15 +3237,18 @@ synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchroni
     _ -> throwE $ CMD PROHIBITED "synchronizeRatchet: not duplex"
 
 ackQueueMessage :: AgentClient -> RcvQueue -> SMP.MsgId -> AM (Maybe ATransmission)
-ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvSwchStatus} srvMsgId = do
+ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvId, rcvSwchStatus} srvMsgId = do
   incSMPServerStat c userId server ackAttempts
   tryAllErrors (sendAck c rq srvMsgId) >>= \case
-    Right drained -> sendMsgNtf ackMsgs $ drained && rcvSwchStatus == Just RSReceivedQEND
-    Left (SMP _ SMP.NO_MSG) -> sendMsgNtf ackNoMsgErrs False
+    Right drained -> deviceAcked >> sendMsgNtf ackMsgs (drained && rcvSwchStatus == Just RSReceivedQEND)
+    Left (SMP _ SMP.NO_MSG) -> deviceAcked >> sendMsgNtf ackNoMsgErrs False
     Left e -> do
       unless (temporaryOrHostError e) $ incSMPServerStat c userId server ackOtherErrs
       throwE e
   where
+    -- the lease fence: the router answered, the next message from this device, if there is one, is received
+    deviceAcked =
+      atomically $ whenM (isJust <$> TM.lookupDelete (server, rcvId) (deviceUnacked c)) $ modifyTVar' (deviceAckSeq c) (+ 1)
     sendMsgNtf stat ended = do
       incSMPServerStat c userId server stat
       ifM (liftIO $ hasGetLock c rq)
@@ -3734,13 +3762,24 @@ getNextSMPServer c userId = getNextServer c userId storageSrvs
 {-# INLINE getNextSMPServer #-}
 
 subscriber :: AgentClient -> AM' ()
-subscriber c@AgentClient {msgQ, subQ} = run $ forever $ do
-  t <- atomically $ readTBQueue msgQ
-  agentOperationBracket c AORcvNetwork waitUntilActive $
-    processSMPTransmissions c t
+subscriber c@AgentClient {msgQ, subQ, rcvBusy, rcvDone} = run $ forever $ do
+  t <- atomically $ readTBQueue msgQ <* writeTVar rcvBusy True
+  -- the lease fence waits until what was received is processed
+  agentOperationBracket c AORcvNetwork waitUntilActive (processSMPTransmissions c t)
+    `E.finally` atomically (writeTVar rcvBusy False >> modifyTVar' rcvDone (+ 1))
   where
     run a = a `catchOwn` \e -> notify $ CRITICAL True $ "Agent subscriber stopped: " <> show e
     notify err = atomically $ writeTBQueue subQ ("", "", AEvt SAEConn $ ERR err)
+
+-- | While the device is in use, the sessions of the device connections are confirmed before the fence needs it.
+leaseFenceMonitor :: AgentClient -> AM' ()
+leaseFenceMonitor c = do
+  FenceConfig {fenceInterval} <- asks $ leaseFence . config
+  forever $ do
+    liftIO $ threadDelay' $ diffToMicroseconds $ fenceInterval / 4
+    active <- liftIO $ E.tryAny $ waitUntilActive c
+    foreground <- (ASForeground ==) <$> readTVarIO (agentState c)
+    when (isRight active && foreground) $ void $ E.tryAny $ confirmLeaseFence c
 
 maxRatchetKeyHashes :: Int
 maxRatchetKeyHashes = 100
@@ -3941,7 +3980,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
         withConnLock c connId "processSMP" $ case smpMsg of
           -- a message to a connection held by another device stays at the router for the holder:
           -- it is not processed and not acknowledged
-          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ do
+          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ whenM rcvFenceOpen $ do
             incSMPServerStat c userId srv recvMsgs
             void . handleNotifyAck $ do
               msg' <- decryptSMPMessage rq msg
@@ -3949,6 +3988,20 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                 SMP.ClientRcvMsgBody {msgTs = srvTs, msgFlags, msgBody} -> processClientMsg srvTs msgFlags msgBody
                 SMP.ClientRcvMsgQuota {} -> queueDrained >> ack
             where
+              -- R-FENCE: the holder reads the queue of a leased connection only while the fence is open.
+              -- The message it does not read is not acknowledged: the router delivers it again when the queue
+              -- is subscribed, and it is subscribed when the fence opens.
+              -- A message from another device is not acknowledged yet: it closes the fence.
+              rcvFenceOpen =
+                ifM
+                  (withStore' c (`connIsDevice` connId))
+                  (True <$ atomically (TM.insert (srv, rId) srvMsgId $ deviceUnacked c))
+                  (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ subscribeLater))
+              subscribeLater = do
+                atomically $ whenM (SS.hasActiveSub tSess rId $ currentSubs c) $ do
+                  SS.deleteSub tSess rId $ currentSubs c
+                  SS.addPendingSub tSess (rcvQueueSub rq) $ currentSubs c
+                lift $ resubscribeSMPSession c tSess
               queueDrained = case conn of
                 DuplexConnection _ _ sqs -> void $ enqueueMessages c cData sqs SMP.noMsgFlags $ A_QCONT (sndAddress rq)
                 _ -> pure ()

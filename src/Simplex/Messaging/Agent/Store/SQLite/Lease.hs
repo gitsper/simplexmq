@@ -23,6 +23,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getNotHeldConnIds,
     connHasWork,
     setDeviceConn,
+    prepareDeviceConn,
     getDeviceConn,
     getDeviceConnIds,
     getOrCreateDeviceId,
@@ -253,8 +254,14 @@ getDeviceConn db connId = version <$> DB.query db "SELECT lease_version FROM dev
       Only v : _ -> Just v
       [] -> Nothing
 
+-- | Marks the connection as a connection to a device that is not confirmed yet (version 0), unless it is marked.
+prepareDeviceConn :: DB.Connection -> ConnId -> IO ()
+prepareDeviceConn db connId =
+  DB.execute db "INSERT INTO device_conns (conn_id, lease_version) VALUES (?, 0) ON CONFLICT (conn_id) DO NOTHING" (Only connId)
+
+-- | The connections to the confirmed devices of the user: the devices that take part in the leases.
 getDeviceConnIds :: DB.Connection -> IO [ConnId]
-getDeviceConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM device_conns ORDER BY conn_id"
+getDeviceConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM device_conns WHERE lease_version > 0 ORDER BY conn_id"
 
 -- | The ID of this device in lease epochs. The new ID is used when there is none yet.
 getOrCreateDeviceId :: DB.Connection -> ByteString -> IO ByteString
