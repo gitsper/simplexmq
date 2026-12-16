@@ -37,6 +37,8 @@ module Simplex.Messaging.Client
     getProtocolClient,
     closeProtocolClient,
     protocolClientServer,
+    clientLastConfirmed,
+    pingSMP,
     protocolClientServer',
     transportHost',
     transportSession',
@@ -137,6 +139,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, mkWeakThreadId)
 import Control.Concurrent.Async
 import Control.Concurrent.STM
+import Data.IORef
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException)
 import qualified Control.Exception as E
 import Control.Logger.Simple
@@ -167,6 +170,7 @@ import Network.Socket (HostName, ServiceName)
 import Network.Socks5 (SocksCredentials (..))
 import Numeric.Natural
 import qualified Simplex.Messaging.Crypto as C
+import Simplex.Messaging.Agent.Lease.Clock (FenceTime, getFenceTime)
 import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (defaultJSON, dropPrefix, enumJSON, sumTypeJSON)
@@ -205,6 +209,8 @@ data PClient v err msg = PClient
     proxiedRelayVRange :: VersionRange v,
     sendPings :: TVar Bool,
     lastReceived :: TVar UTCTime,
+    -- | when the last answered command was sent, and when its answer came (for the lease fence)
+    lastConfirmed :: TVar (Maybe (FenceTime, FenceTime)),
     timeoutErrorCount :: TVar Int,
     clientCorrId :: TVar ChaChaDRG,
     sentCommands :: TMap CorrId (Request err msg),
@@ -221,6 +227,7 @@ smpClientStub g sessionId thVersion thAuth msgQ = do
   sentCommands <- TM.emptyIO
   sendPings <- newTVarIO False
   lastReceived <- newTVarIO ts
+  lastConfirmed <- newTVarIO Nothing
   timeoutErrorCount <- newTVarIO 0
   sndQ <- newTBQueueIO 100
   rcvQ <- newTBQueueIO 100
@@ -251,6 +258,7 @@ smpClientStub g sessionId thVersion thAuth msgQ = do
               proxiedRelayVRange = supportedClientSMPRelayVRange,
               sendPings,
               lastReceived,
+              lastConfirmed,
               timeoutErrorCount,
               clientCorrId,
               sentCommands,
@@ -524,12 +532,18 @@ defaultSMPClientConfig =
     }
 {-# INLINE defaultSMPClientConfig #-}
 
+-- | When the last answered command of this client was sent and when the answer came.
+clientLastConfirmed :: ProtocolClient v err msg -> STM (Maybe (FenceTime, FenceTime))
+clientLastConfirmed = readTVar . lastConfirmed . client_
+
 data Request err msg = Request
   { corrId :: CorrId,
     entityId :: EntityId,
     command :: ProtoCommand msg,
     pending :: TVar Bool,
-    responseVar :: TMVar (Either (ProtocolClientError err) msg)
+    responseVar :: TMVar (Either (ProtocolClientError err) msg),
+    -- | read before the command is written to the connection
+    sentAt :: FenceTime
   }
 
 data Response err msg = Response
@@ -596,6 +610,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       connected <- newTVarIO False
       sendPings <- newTVarIO False
       lastReceived <- newTVarIO ts
+      lastConfirmed <- newTVarIO Nothing
       timeoutErrorCount <- newTVarIO 0
       clientCorrId <- atomically $ C.newRandomDRG g
       sentCommands <- TM.emptyIO
@@ -611,6 +626,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
             proxiedRelayVRange,
             sendPings,
             lastReceived,
+            lastConfirmed,
             timeoutErrorCount,
             clientCorrId,
             sentCommands,
@@ -708,20 +724,28 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
     process c = forever $ atomically (readTBQueue $ rcvQ $ client_ c) >>= processMsgs c
 
     processMsgs :: ProtocolClient v err msg -> NonEmpty (Transmission (Either err msg)) -> IO ()
-    processMsgs c ts = do
-      ts' <- catMaybes <$> mapM (processMsg c) (L.toList ts)
+    processMsgs c@ProtocolClient {client_ = PClient {lastConfirmed}} ts = do
+      confirmed <- newIORef Nothing
+      ts' <- catMaybes <$> mapM (processMsg c confirmed) (L.toList ts)
       forM_ msgQ $ \q ->
         mapM_ (atomically . (writeTBQueue q . serverTransmission c <=< sequence)) (L.nonEmpty ts')
+      -- recorded after the messages of this batch are in the queue: whoever reads the confirmation
+      -- finds there all that the router sent before its answer
+      readIORef confirmed >>= mapM_ (\conf -> atomically $ modifyTVar' lastConfirmed $ max $ Just conf)
 
-    processMsg :: ProtocolClient v err msg -> Transmission (Either err msg) -> IO (Maybe (STM (EntityId, ServerTransmission err msg)))
-    processMsg ProtocolClient {client_ = PClient {sentCommands}} (corrId, entId, respOrErr)
+    processMsg :: ProtocolClient v err msg -> IORef (Maybe (FenceTime, FenceTime)) -> Transmission (Either err msg) -> IO (Maybe (STM (EntityId, ServerTransmission err msg)))
+    processMsg ProtocolClient {client_ = PClient {sentCommands}} confirmed (corrId, entId, respOrErr)
       | B.null $ bs corrId = sendMsg $ STEvent clientResp
       | otherwise =
           TM.lookupIO corrId sentCommands >>= \case
             Nothing -> sendMsg $ STUnexpectedError unexpected
-            Just Request {entityId, command, pending, responseVar}
-              | Just _ <- msgQ, Right r <- resp, responseEvent r -> pure $ Just $ (entId,) <$> ifM passResponse (pure $ STEvent resp) (pure lateResp)
-              | otherwise -> ifM (atomically passResponse) (pure Nothing) (sendMsg lateResp)
+            Just Request {entityId, command, pending, responseVar, sentAt} -> do
+              -- any answer of the router, also a late one or an error, shows that the session was live when the command was sent
+              answeredAt <- getFenceTime
+              modifyIORef' confirmed $ max $ Just (sentAt, answeredAt)
+              case msgQ of
+                Just _ | Right r <- resp, responseEvent r -> pure $ Just $ (entId,) <$> ifM passResponse (pure $ STEvent resp) (pure lateResp)
+                _ -> ifM (atomically passResponse) (pure Nothing) (sendMsg lateResp)
               where
                 resp = if entityId == entId then clientResp else Left unexpected
                 lateResp = if entityId == entId then STResponse command clientResp else STUnexpectedError unexpected
@@ -1303,6 +1327,13 @@ getSMPQueueInfo c nm pKey qId =
     INFO info -> pure info
     r -> throwE $ unexpectedResponse r
 
+-- | PING answered by PONG confirms that the session is live (see 'clientLastConfirmed').
+pingSMP :: SMPClient -> NetworkRequestMode -> ExceptT SMPClientError IO ()
+pingSMP c nm =
+  sendSMPCommand c nm Nothing NoEntity PING >>= \case
+    PONG -> pure ()
+    r -> throwE $ unexpectedResponse r
+
 okSMPCommand :: PartyI p => Command p -> SMPClient -> NetworkRequestMode -> C.APrivateAuthKey -> QueueId -> ExceptT SMPClientError IO ()
 okSMPCommand cmd c nm pKey qId =
   sendSMPCommand c nm (Just pKey) qId cmd >>= \case
@@ -1434,13 +1465,15 @@ mkTransmission_ ProtocolClient {thParams, client_ = PClient {clientCorrId}} nonc
     mkRequest corrId = do
       pending <- newTVarIO True
       responseVar <- newEmptyTMVarIO
+      sentAt <- getFenceTime
       let r =
             Request
               { corrId,
                 entityId,
                 command,
                 pending,
-                responseVar
+                responseVar,
+                sentAt
               }
       pure r
 
