@@ -566,6 +566,7 @@ functionalAPITests ps = do
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
+    it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
@@ -3744,6 +3745,41 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
       (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
       getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
       rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+-- The devices belong to one user (profile) of the agent. The second device is a device of user 1 of the first:
+-- it does not get a connection of user 2, and user 2 sends and receives whatever happens to the devices of user 1,
+-- also after user 1 is deleted without its queues (its device records must not close the fence of user 2).
+testDevicesPerUser :: HasTestEnv => IO ()
+testDevicesPerUser = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  user2 <- createUser a1 False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
+  (aId, bId) <- makeConnectionForUsers a1 user2 b 1
+  exchangeGreetings a1 bId b aId
+  -- the device of user 1 asks for the connection of user 2: it is not given
+  (mId, PQEncOn) <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+  get a2 ##> ("", d1, SENT mId)
+  (mId', PQEncOn) <- sendDeviceMessage a2 d1 SMP.noMsgFlags "after the request"
+  get a2 ##> ("", d1, SENT mId')
+  ("", _, Msg' rId _ "after the request") <- get a1
+  ackMessage a1 d2 rId Nothing
+  sendRecv a1 bId b aId "user 2 has the connection"
+  -- a request of user 2 does not go to the device of user 1
+  requestConnection a1 user2 bId
+  sendRecv b aId a1 bId "to user 2"
+  -- user 1 is deleted without its queues
+  deleteUser a1 1 False
+  sendRecv a1 bId b aId "after user 1 was deleted"
+  sendRecv b aId a1 bId "and back"
+  where
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      get from =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- get to >>= \case
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
