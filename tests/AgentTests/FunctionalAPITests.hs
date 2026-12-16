@@ -560,6 +560,7 @@ functionalAPITests ps = do
 #if !defined(dbPostgres)
     it "should refuse to send to a connection held by another device" $ withSmpServer ps testSendNotHeld
     it "should move a connection to another device" $ withSmpServer ps testMoveConnection
+    it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3621,6 +3622,35 @@ testMoveConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   importConnection a1 1 snapshot'
   get a2 ##> ("", bId, END)
   exchangeGreetingsMsgId 7 a1 bId b aId
+
+#endif
+#if !defined(dbPostgres)
+-- The holder is lost with the ratchet. A device that has the queues, but no ratchet, takes the connection
+-- and agrees a new ratchet with the peer, that only sees a ratchet re-synchronization.
+testTakeConnectionNoRatchet :: HasTestEnv => IO ()
+testTakeConnectionNoRatchet = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  exchangeGreetings a bId b aId
+  -- the snapshot is the lost holder
+  _ <- exportConnection a bId
+  liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId True
+  subscribeConnection a bId
+  ConnectionStats {ratchetSyncState} <- synchronizeRatchet a bId PQSupportOn True
+  liftIO $ ratchetSyncState `shouldBe` RSStarted
+  get b =##> ratchetSyncP aId RSAgreed
+  get a =##> ratchetSyncP bId RSAgreed
+  get b =##> ratchetSyncP aId RSOk
+  get a =##> ratchetSyncP bId RSOk
+  sendRecv a bId b aId "after the takeover"
+  sendRecv b aId a bId "reply"
+  where
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      get from ##> ("", fromConn, SENT mId)
+      rId <- get to >>= \case
+        ("", c, Msg' rId _ body') | c == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()
