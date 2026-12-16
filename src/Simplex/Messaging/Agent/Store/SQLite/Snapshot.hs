@@ -81,7 +81,8 @@ snapshotTables =
 notMovedTables :: [Text]
 notMovedTables =
   [ "ntf_subscriptions", -- the notification subscription stays with the device that holds the token
-    "conn_leases" -- whether this device holds the connection: each device has its own answer
+    "conn_leases", -- whether this device holds the connection: each device has its own answer
+    "device_conns" -- connections to the other devices are not given away
   ]
 
 newtype SnapValue = SnapValue SQLData

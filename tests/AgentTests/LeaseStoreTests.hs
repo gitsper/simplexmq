@@ -60,7 +60,7 @@ applied st table = withTransaction st $ \db ->
   map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
 
 leaseTables :: [Text]
-leaseTables = ["conn_leases", "lease_migrations"]
+leaseTables = ["conn_leases", "device_conns", "lease_migrations"]
 
 testNewDatabase :: DBOpts -> IO ()
 testNewDatabase opts = do
@@ -152,4 +152,9 @@ testOrphans opts = do
     deleteOrphanConnLeases db
     getConnHolds db "conn1" `shouldReturn` False
     getConnHolds db "conn2" `shouldReturn` True
+    setDeviceConn db "conn1" 1
+    setDeviceConn db "conn2" 1
+    deleteOrphanConnLeases db
+    getDeviceConn db "conn1" `shouldReturn` Just 1
+    getDeviceConn db "conn2" `shouldReturn` Nothing
   closeDBStore st

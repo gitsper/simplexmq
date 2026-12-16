@@ -147,6 +147,7 @@ import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), LeaseMsg (..))
 import Simplex.Messaging.Agent.Store.SQLite.Lease (setConnHolds)
 #endif
 #if defined(dbServerPostgres)
@@ -561,6 +562,7 @@ functionalAPITests ps = do
     it "should refuse to send to a connection held by another device" $ withSmpServer ps testSendNotHeld
     it "should move a connection to another device" $ withSmpServer ps testMoveConnection
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
+    it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3654,6 +3656,34 @@ testTakeConnectionNoRatchet = withAgentClients2 $ \a b -> runRight_ $ do
         ("", c, Msg' rId _ body') | c == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
+
+#endif
+#if !defined(dbPostgres)
+testDeviceMessages :: HasTestEnv => IO ()
+testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  Left (A.CMD PROHIBITED _) <- tryError $ sendDeviceMessage a bId SMP.noMsgFlags "not sent"
+  setDeviceConnection a bId
+  -- the other device does not know yet that this is a device connection: it gets the envelope
+  (2, PQEncOn) <- sendDeviceMessage a bId SMP.noMsgFlags "hello"
+  get a ##> ("", bId, SENT 2)
+  receiveMsg b aId 2 "Chello"
+  setDeviceConnection b aId
+  (3, PQEncOn) <- sendDeviceMessage a bId SMP.noMsgFlags "hello again"
+  get a ##> ("", bId, SENT 3)
+  receiveMsg b aId 3 "hello again"
+  (4, PQEncOn) <- sendDeviceMessage b aId SMP.noMsgFlags "hello too"
+  get b ##> ("", aId, SENT 4)
+  receiveMsg a bId 4 "hello too"
+  -- a lease message is for the agent, not for the client: the next event is the next message
+  (5, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LeaseMsg "lease"
+  get b ##> ("", aId, SENT 5)
+  (6, PQEncOn) <- sendDeviceMessage b aId SMP.noMsgFlags "after"
+  get b ##> ("", aId, SENT 6)
+  receiveMsg a bId 6 "after"
+  -- a connection to another device is not given away
+  Left (A.CMD PROHIBITED _) <- tryError $ exportConnection a bId
+  pure ()
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

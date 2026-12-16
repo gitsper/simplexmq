@@ -110,6 +110,8 @@ module Simplex.Messaging.Agent
 #if !defined(dbPostgres)
     exportConnection,
     importConnection,
+    setDeviceConnection,
+    sendDeviceMessage,
 #endif
     suspendConnection,
     deleteConnection,
@@ -219,8 +221,9 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
+import Simplex.Messaging.Agent.Lease.Protocol
 #if !defined(dbPostgres)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (connHasWork, deleteConnLease, getConnHolds, setConnHolds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (connHasWork, deleteConnLease, getConnHolds, getDeviceConn, setConnHolds, setDeviceConn)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (..), dropConnRatchet, exportConnSnapshot, importConnSnapshot)
 #endif
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -702,6 +705,17 @@ exportConnection c = withAgentEnv c . exportConnection' c
 importConnection :: AgentClient -> UserId -> ConnSnapshot -> AE ()
 importConnection c = withAgentEnv c .: importConnection' c
 {-# INLINE importConnection #-}
+
+-- | Marks the connection as a connection to another device of the user.
+-- Such a connection is never given away, and its messages are device messages.
+setDeviceConnection :: AgentClient -> ConnId -> AE ()
+setDeviceConnection c = withAgentEnv c . setDeviceConnection' c
+{-# INLINE setDeviceConnection #-}
+
+-- | Sends the message of the client to another device of the user.
+sendDeviceMessage :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AE (AgentMsgId, PQEncryption)
+sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
+{-# INLINE sendDeviceMessage #-}
 #endif
 
 -- | Suspend SMP agent connection (OFF command)
@@ -2982,8 +2996,10 @@ exportConnection' c connId = withConnLock c connId "exportConnection" $ do
   snapshot <- liftEither <=< withStore c $ \db -> runExceptT $ do
     held <- liftIO $ getConnHolds db connId
     hasWork <- liftIO $ connHasWork db connId
+    device <- liftIO $ getDeviceConn db connId
     case () of
       _
+        | isJust device -> pure $ Left $ CMD PROHIBITED "exportConnection: device connection"
         | not held -> pure $ Left $ CONN NOT_HELD "exportConnection"
         | hasWork -> pure $ Left $ CMD PROHIBITED "exportConnection: messages or commands pending"
         | otherwise -> do
@@ -2995,6 +3011,17 @@ exportConnection' c connId = withConnLock c connId "exportConnection" $ do
   -- subscribes (END), but this agent will not subscribe them again
   atomically $ removeSubscriptions c [connId] rqs
   pure snapshot
+
+setDeviceConnection' :: AgentClient -> ConnId -> AM ()
+setDeviceConnection' c connId = withConnLock c connId "setDeviceConnection" $ do
+  SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
+  withStore' c $ \db -> setDeviceConn db connId currentLeaseVersion
+
+sendDeviceMessage' :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AM (AgentMsgId, PQEncryption)
+sendDeviceMessage' c connId msgFlags msg =
+  withStore' c (`getDeviceConn` connId) >>= \case
+    Just _ -> sendMessage' c connId PQEncOn msgFlags $ smpEncode $ DMClient msg
+    Nothing -> throwE $ CMD PROHIBITED "sendDeviceMessage: not a device connection"
 
 importConnection' :: AgentClient -> UserId -> ConnSnapshot -> AM ()
 importConnection' c userId snapshot@ConnSnapshot {connId} = do
@@ -3012,6 +3039,23 @@ importConnection' c userId snapshot@ConnSnapshot {connId} = do
   where
     checkConnExists db cId = isRight <$> getConn db cId
 #endif
+
+-- | The body of A_MSG for the client, or the lease message for the agent:
+-- on a connection to another device of the user the body is a device message.
+deviceMsgBody :: AgentClient -> ConnId -> MsgBody -> AM (Either LeaseMsg MsgBody)
+deviceMsgBody c connId body =
+  ifM
+    (withStore' c (`connIsDevice` connId))
+    (either (\_ -> throwE $ AGENT $ A_MESSAGE "bad device message") (pure . fromDeviceMsg) $ smpDecode body)
+    (pure $ Right body)
+  where
+    fromDeviceMsg = \case
+      DMClient body' -> Right body'
+      DMLease leaseMsg -> Left leaseMsg
+
+-- The lease messages come with the lease: until then they are dropped.
+processLeaseMsg :: AgentClient -> ConnId -> LeaseMsg -> AM ()
+processLeaseMsg _ _ _ = logError "lease message ignored"
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
 -- or send to the peer, belong to the holder.
@@ -3835,8 +3879,9 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                               -- note that there is no ACK sent for A_MSG, it is sent with agent's user ACK command
                               A_MSG body -> do
                                 logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
-                                notify $ MSG msgMeta msgFlags body
-                                pure ACKPending
+                                deviceMsgBody c connId body >>= \case
+                                  Right body' -> notify (MSG msgMeta msgFlags body') $> ACKPending
+                                  Left leaseMsg -> processLeaseMsg c connId leaseMsg >> ackDel msgId
                               A_RCVD rcpts -> qDuplex conn'' "RCVD" $ messagesRcvd rcpts msgMeta
                               A_QCONT addr -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QCONT" (continueSending srvMsgId addr)
                               QADD qs -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QADD" (qAddMsg srvMsgId qs)
@@ -3880,8 +3925,10 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                         liftEither (parse smpP (AGENT $ A_MESSAGE "parse msg body 1") agentMsgBody) >>= \case
                                           AgentMessage _ (A_MSG body) -> do
                                             logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
-                                            notify $ MSG msgMeta {redelivered = True} msgFlags body
-                                            pure ACKPending
+                                            deviceMsgBody c connId body >>= \case
+                                              Right body' -> notify (MSG msgMeta {redelivered = True} msgFlags body') $> ACKPending
+                                              -- a lease message is acknowledged after it is processed: this one was not processed
+                                              Left leaseMsg -> processLeaseMsg c connId leaseMsg >> ackDel internalId
                                           AgentMessage _ (A_RCVD rcpts) -> qDuplex conn' "RCVD" $ messagesRcvd rcpts msgMeta {redelivered = True}
                                           _ -> ackDel internalId
                               _ -> checkDuplicateHash e encryptedMsgHash >> ack
