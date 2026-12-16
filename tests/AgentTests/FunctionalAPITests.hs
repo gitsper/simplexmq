@@ -3608,6 +3608,9 @@ testMoveConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
   Left (CONN NOT_HELD _) <- tryError $ subscribeConnection a1 bId
   Left (CONN NOT_HELD _) <- tryError $ exportConnection a1 bId
+  Left (CONN NOT_HELD _) <- tryError $ synchronizeRatchet a1 bId PQSupportOn True
+  Left (CONN NOT_HELD _) <- tryError $ switchConnection a1 NRMInteractive bId
+  Left (CONN NOT_HELD _) <- tryError $ ackMessage a1 bId 3 Nothing
   -- a message sent before the new holder subscribes is delivered to the old device, which leaves it at the router
   (4, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "during the move"
   get b ##> ("", aId, SENT 4)

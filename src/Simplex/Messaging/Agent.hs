@@ -1022,7 +1022,7 @@ acceptContactAsync' c corrId connId enableNtfs invId ownConnInfo pqSupport subMo
 
 ackMessageAsync' :: AgentClient -> ACorrId -> ConnId -> AgentMsgId -> Maybe MsgReceiptInfo -> AM ()
 ackMessageAsync' c corrId connId msgId rcptInfo_ = do
-  SomeConn cType _ <- withStore c (`getConn` connId)
+  SomeConn cType _ <- getHeldConn c connId "ackMessageAsync"
   case cType of
     SCDuplex -> enqueueAck
     SCRcv -> enqueueAck
@@ -1066,7 +1066,7 @@ deleteConnectionsAsync_ onSuccess c waitDelivery connIds = case connIds of
 switchConnectionAsync' :: AgentClient -> ACorrId -> ConnId -> AM ConnectionStats
 switchConnectionAsync' c corrId connId =
   withConnLock c connId "switchConnectionAsync" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "switchConnectionAsync" >>= \case
       SomeConn _ (DuplexConnection cData rqs@(rq :| _rqs) sqs)
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnectionAsync: already switching"
         | otherwise -> do
@@ -2873,7 +2873,7 @@ withConnLockNotify c connId name action = do
 
 ackMessage' :: AgentClient -> Maybe AsyncCmdId -> ConnId -> AgentMsgId -> Maybe MsgReceiptInfo -> AM ()
 ackMessage' c cmdId_ connId msgId rcptInfo_ = withConnLockNotify c connId "ackMessage" $ do
-  SomeConn _ conn <- withStore c (`getConn` connId)
+  SomeConn _ conn <- getHeldConn c connId "ackMessage"
   case conn of
     DuplexConnection {} -> ack $ sendRcpt conn
     RcvConnection {} -> ack $ pure ()
@@ -2921,7 +2921,7 @@ getConnectionQueueInfo' c nm connId = do
 switchConnection' :: AgentClient -> NetworkRequestMode -> ConnId -> AM ConnectionStats
 switchConnection' c nm connId =
   withConnLock c connId "switchConnection" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "switchConnection" >>= \case
       SomeConn _ conn@(DuplexConnection cData rqs@(rq :| _rqs) _)
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnection: already switching"
         | otherwise -> do
@@ -2951,7 +2951,7 @@ switchDuplexConnection c nm cmdId_ (DuplexConnection cData@ConnData {connId, use
 abortConnectionSwitch' :: AgentClient -> ConnId -> AM ConnectionStats
 abortConnectionSwitch' c connId =
   withConnLock c connId "abortConnectionSwitch" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "abortConnectionSwitch" >>= \case
       SomeConn _ (DuplexConnection cData rqs sqs) -> case switchingRQ rqs of
         Just rq
           | canAbortRcvSwitch cData rq -> do
@@ -3013,9 +3013,17 @@ importConnection' c userId snapshot@ConnSnapshot {connId} = do
     checkConnExists db cId = isRight <$> getConn db cId
 #endif
 
+-- | The connection, when this device holds it: commands that change the connection or its queues,
+-- or send to the peer, belong to the holder.
+getHeldConn :: AgentClient -> ConnId -> String -> AM SomeConn
+getHeldConn c connId cmd = do
+  held <- withStore' c (`connHeld` connId)
+  unless held $ throwE $ CONN NOT_HELD cmd
+  withStore c (`getConn` connId)
+
 synchronizeRatchet' :: AgentClient -> ConnId -> PQSupport -> Bool -> AM ConnectionStats
 synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchronizeRatchet" $ do
-  withStore c (`getConn` connId) >>= \case
+  getHeldConn c connId "synchronizeRatchet" >>= \case
     SomeConn _ (DuplexConnection cData@ConnData {pqSupport} rqs sqs)
       | ratchetSyncAllowed cData || force -> do
           -- check queues are not switching?
