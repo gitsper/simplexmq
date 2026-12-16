@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -8,6 +9,9 @@
 module Simplex.Messaging.Agent.Lease.Protocol
   ( DeviceMsg (..),
     LeaseMsg (..),
+    Epoch (..),
+    noEpoch,
+    grantPartSize,
     LeaseVersion,
     currentLeaseVersion,
   )
@@ -15,6 +19,7 @@ where
 
 import qualified Data.Attoparsec.ByteString.Char8 as A
 import Data.ByteString.Char8 (ByteString)
+import Data.Int (Int64)
 import Data.Word (Word16)
 import Simplex.Messaging.Encoding
 
@@ -31,16 +36,44 @@ data DeviceMsg
     DMClient ByteString
   deriving (Eq, Show)
 
--- | The lease messages are defined with the lease itself; until then the agent does not interpret them.
-newtype LeaseMsg = LeaseMsg ByteString
+-- | The lease epoch: a counter and the device that allocated it, ordered by the counter first.
+data Epoch = Epoch {epochN :: Int64, epochDev :: ByteString}
+  deriving (Eq, Ord, Show)
+
+noEpoch :: Epoch
+noEpoch = Epoch 0 ""
+
+instance Encoding Epoch where
+  smpEncode (Epoch n dev) = smpEncode (n, dev)
+  smpP = Epoch <$> smpP <*> smpP
+
+-- | The snapshot of a connection does not fit one message: a grant is sent in parts of this size.
+grantPartSize :: Int
+grantPartSize = 12000
+
+data LeaseMsg
+  = -- | the sender wants to hold the connection
+    LMReq {connId :: ByteString}
+  | -- | the sender gives the connection away, with its snapshot
+    LMGrant {connId :: ByteString, epoch :: Epoch, forcedEpoch :: Epoch, partNo :: Word16, parts :: Word16, part :: ByteString}
   deriving (Eq, Show)
+
+instance Encoding LeaseMsg where
+  smpEncode = \case
+    LMReq connId -> smpEncode ('R', connId)
+    LMGrant connId epoch fe partNo parts part -> smpEncode ('G', connId, epoch, fe, partNo, parts, Tail part)
+  smpP =
+    A.anyChar >>= \case
+      'R' -> LMReq <$> smpP
+      'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
+      _ -> fail "bad LeaseMsg"
 
 instance Encoding DeviceMsg where
   smpEncode = \case
-    DMLease (LeaseMsg s) -> smpEncode ('L', Tail s)
+    DMLease m -> smpEncode ('L', m)
     DMClient s -> smpEncode ('C', Tail s)
   smpP =
     A.anyChar >>= \case
-      'L' -> DMLease . LeaseMsg . unTail <$> smpP
+      'L' -> DMLease <$> smpP
       'C' -> DMClient . unTail <$> smpP
       _ -> fail "bad DeviceMsg"

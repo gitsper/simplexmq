@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -23,10 +24,23 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     connHasWork,
     setDeviceConn,
     getDeviceConn,
+    getDeviceConnIds,
+    getOrCreateDeviceId,
+    ConnLease (..),
+    getConnLease,
+    setConnLease,
+    LeaseGrant (..),
+    createLeaseGrant,
+    getLeaseGrants,
+    deleteLeaseGrant,
+    saveGrantPart,
+    getGrantParts,
+    deleteGrantParts,
   )
 where
 
 import Control.Exception (onException)
+import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
@@ -35,6 +49,7 @@ import Data.Word (Word16)
 import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
 import Database.SQLite.Simple.QQ (sql)
+import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
 import Simplex.Messaging.Agent.Protocol (ConnId)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
@@ -48,7 +63,8 @@ leaseMigrationsTable = "lease_migrations"
 schemaMigrations :: [(String, Query, Maybe Query)]
 schemaMigrations =
   [ ("l20261215_conn_leases", l20261215_conn_leases, Just down_l20261215_conn_leases),
-    ("l20261216_device_conns", l20261216_device_conns, Just down_l20261216_device_conns)
+    ("l20261216_device_conns", l20261216_device_conns, Just down_l20261216_device_conns),
+    ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -87,6 +103,58 @@ down_l20261216_device_conns :: Query
 down_l20261216_device_conns =
   [sql|
 DROP TABLE device_conns;
+|]
+
+-- epoch: the highest lease epoch known; fe: the forced epoch that the lease of the holder descends from;
+-- fs: the highest forced epoch seen.
+-- lease_grants: grants made and not yet in the delivery queue; lease_grant_parts: parts of a grant received.
+l20261217_lease_epochs :: Query
+l20261217_lease_epochs =
+  [sql|
+ALTER TABLE conn_leases ADD COLUMN epoch_n INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conn_leases ADD COLUMN epoch_dev BLOB NOT NULL DEFAULT x'';
+ALTER TABLE conn_leases ADD COLUMN fe_n INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conn_leases ADD COLUMN fe_dev BLOB NOT NULL DEFAULT x'';
+ALTER TABLE conn_leases ADD COLUMN fs_n INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conn_leases ADD COLUMN fs_dev BLOB NOT NULL DEFAULT x'';
+
+CREATE TABLE lease_device(
+  device_id BLOB NOT NULL PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE lease_grants(
+  conn_id BLOB NOT NULL PRIMARY KEY,
+  to_conn_id BLOB NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL,
+  fe_n INTEGER NOT NULL,
+  fe_dev BLOB NOT NULL,
+  snapshot BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE lease_grant_parts(
+  from_conn_id BLOB NOT NULL,
+  conn_id BLOB NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL,
+  part_no INTEGER NOT NULL,
+  part BLOB NOT NULL,
+  PRIMARY KEY (from_conn_id, conn_id, epoch_n, epoch_dev, part_no)
+) STRICT, WITHOUT ROWID;
+|]
+
+down_l20261217_lease_epochs :: Query
+down_l20261217_lease_epochs =
+  [sql|
+DROP TABLE lease_grant_parts;
+DROP TABLE lease_grants;
+DROP TABLE lease_device;
+ALTER TABLE conn_leases DROP COLUMN fs_dev;
+ALTER TABLE conn_leases DROP COLUMN fs_n;
+ALTER TABLE conn_leases DROP COLUMN fe_dev;
+ALTER TABLE conn_leases DROP COLUMN fe_n;
+ALTER TABLE conn_leases DROP COLUMN epoch_dev;
+ALTER TABLE conn_leases DROP COLUMN epoch_n;
 |]
 
 -- | Runs the lease migrations on a store that has the main schema. Closes the store on error.
@@ -153,3 +221,79 @@ getDeviceConn db connId = version <$> DB.query db "SELECT lease_version FROM dev
     version = \case
       Only v : _ -> Just v
       [] -> Nothing
+
+getDeviceConnIds :: DB.Connection -> IO [ConnId]
+getDeviceConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM device_conns ORDER BY conn_id"
+
+-- | The ID of this device in lease epochs. The new ID is used when there is none yet.
+getOrCreateDeviceId :: DB.Connection -> ByteString -> IO ByteString
+getOrCreateDeviceId db newId =
+  DB.query_ db "SELECT device_id FROM lease_device LIMIT 1" >>= \case
+    Only devId : _ -> pure devId
+    [] -> DB.execute db "INSERT INTO lease_device (device_id) VALUES (?)" (Only newId) $> newId
+
+data ConnLease = ConnLease {holds :: Bool, epoch :: Epoch, fe :: Epoch, fs :: Epoch}
+  deriving (Eq, Show)
+
+-- | A connection without a row is held, and was never given or taken.
+getConnLease :: DB.Connection -> ConnId -> IO ConnLease
+getConnLease db connId =
+  lease <$> DB.query db "SELECT holds, epoch_n, epoch_dev, fe_n, fe_dev, fs_n, fs_dev FROM conn_leases WHERE conn_id = ?" (Only connId)
+  where
+    lease = \case
+      (BI holds, en, ed, fen, fed, fsn, fsd) : _ -> ConnLease {holds, epoch = Epoch en ed, fe = Epoch fen fed, fs = Epoch fsn fsd}
+      [] -> ConnLease {holds = True, epoch = noEpoch, fe = noEpoch, fs = noEpoch}
+
+setConnLease :: DB.Connection -> ConnId -> ConnLease -> IO ()
+setConnLease db connId ConnLease {holds, epoch = Epoch en ed, fe = Epoch fen fed, fs = Epoch fsn fsd} =
+  DB.execute
+    db
+    [sql|
+      INSERT INTO conn_leases (conn_id, holds, epoch_n, epoch_dev, fe_n, fe_dev, fs_n, fs_dev) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT (conn_id) DO UPDATE SET
+        holds = EXCLUDED.holds,
+        epoch_n = EXCLUDED.epoch_n, epoch_dev = EXCLUDED.epoch_dev,
+        fe_n = EXCLUDED.fe_n, fe_dev = EXCLUDED.fe_dev,
+        fs_n = EXCLUDED.fs_n, fs_dev = EXCLUDED.fs_dev
+    |]
+    (connId, BI holds, en, ed, fen, fed, fsn, fsd)
+
+-- | A grant made: it is written with the change of the holder, and deleted when all its parts are in the delivery queue.
+data LeaseGrant = LeaseGrant {connId :: ConnId, toConnId :: ConnId, epoch :: Epoch, fe :: Epoch, snapshot :: ByteString}
+
+createLeaseGrant :: DB.Connection -> LeaseGrant -> IO ()
+createLeaseGrant db LeaseGrant {connId, toConnId, epoch = Epoch en ed, fe = Epoch fen fed, snapshot} =
+  DB.execute
+    db
+    "INSERT OR REPLACE INTO lease_grants (conn_id, to_conn_id, epoch_n, epoch_dev, fe_n, fe_dev, snapshot) VALUES (?,?,?,?,?,?,?)"
+    (connId, toConnId, en, ed, fen, fed, snapshot)
+
+getLeaseGrants :: DB.Connection -> ConnId -> IO [LeaseGrant]
+getLeaseGrants db toConnId =
+  map grant <$> DB.query db "SELECT conn_id, epoch_n, epoch_dev, fe_n, fe_dev, snapshot FROM lease_grants WHERE to_conn_id = ? ORDER BY conn_id" (Only toConnId)
+  where
+    grant (connId, en, ed, fen, fed, snapshot) = LeaseGrant {connId, toConnId, epoch = Epoch en ed, fe = Epoch fen fed, snapshot}
+
+deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
+deleteLeaseGrant db connId (Epoch en ed) =
+  DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+
+saveGrantPart :: DB.Connection -> ConnId -> ConnId -> Epoch -> Int -> ByteString -> IO ()
+saveGrantPart db fromConnId connId (Epoch en ed) partNo part =
+  DB.execute
+    db
+    "INSERT OR REPLACE INTO lease_grant_parts (from_conn_id, conn_id, epoch_n, epoch_dev, part_no, part) VALUES (?,?,?,?,?,?)"
+    (fromConnId, connId, en, ed, partNo, part)
+
+-- | The parts of the grant received so far, in order.
+getGrantParts :: DB.Connection -> ConnId -> ConnId -> Epoch -> IO [(Int, ByteString)]
+getGrantParts db fromConnId connId (Epoch en ed) =
+  DB.query
+    db
+    "SELECT part_no, part FROM lease_grant_parts WHERE from_conn_id = ? AND conn_id = ? AND epoch_n = ? AND epoch_dev = ? ORDER BY part_no"
+    (fromConnId, connId, en, ed)
+
+-- | Deletes the parts of this and of earlier grants of the connection from this device.
+deleteGrantParts :: DB.Connection -> ConnId -> ConnId -> IO ()
+deleteGrantParts db fromConnId connId =
+  DB.execute db "DELETE FROM lease_grant_parts WHERE from_conn_id = ? AND conn_id = ?" (fromConnId, connId)

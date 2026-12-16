@@ -112,6 +112,8 @@ module Simplex.Messaging.Agent
     importConnection,
     setDeviceConnection,
     sendDeviceMessage,
+    requestConnection,
+    resumeLeaseGrants,
 #endif
     suspendConnection,
     deleteConnection,
@@ -223,7 +225,7 @@ import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
 import Simplex.Messaging.Agent.Lease.Protocol
 #if !defined(dbPostgres)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (connHasWork, deleteConnLease, getConnHolds, getDeviceConn, setConnHolds, setDeviceConn)
+import Simplex.Messaging.Agent.Store.SQLite.Lease
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (..), dropConnRatchet, exportConnSnapshot, importConnSnapshot)
 #endif
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -716,6 +718,17 @@ setDeviceConnection c = withAgentEnv c . setDeviceConnection' c
 sendDeviceMessage :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AE (AgentMsgId, PQEncryption)
 sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
 {-# INLINE sendDeviceMessage #-}
+
+-- | Asks the other devices of the user for the connection. The device that holds it gives it when it can
+-- (LEASE True event); the request is not repeated and can remain without an answer.
+requestConnection :: AgentClient -> ConnId -> AE ()
+requestConnection c = withAgentEnv c . requestConnection' c
+{-# INLINE requestConnection #-}
+
+-- | Sends the grants that were made but not sent before the agent stopped.
+resumeLeaseGrants :: AgentClient -> AE ()
+resumeLeaseGrants c = withAgentEnv c $ resumeLeaseGrants' c
+{-# INLINE resumeLeaseGrants #-}
 #endif
 
 -- | Suspend SMP agent connection (OFF command)
@@ -3053,9 +3066,109 @@ deviceMsgBody c connId body =
       DMClient body' -> Right body'
       DMLease leaseMsg -> Left leaseMsg
 
--- The lease messages come with the lease: until then they are dropped.
-processLeaseMsg :: AgentClient -> ConnId -> LeaseMsg -> AM ()
-processLeaseMsg _ _ _ = logError "lease message ignored"
+#if defined(dbPostgres)
+processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
+processLeaseMsg _ _ _ = pure ()
+#else
+requestConnection' :: AgentClient -> ConnId -> AM ()
+requestConnection' c connId = do
+  (held, deviceConnIds) <- withStore' c $ \db -> do
+    exists <- isRight <$> getConn db connId
+    held <- getConnHolds db connId
+    (exists && held,) <$> getDeviceConnIds db
+  unless held $
+    forM_ deviceConnIds $ \deviceConnId ->
+      sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
+
+resumeLeaseGrants' :: AgentClient -> AM ()
+resumeLeaseGrants' c = do
+  deviceConnIds <- withStore' c getDeviceConnIds
+  forM_ deviceConnIds $ \deviceConnId ->
+    withConnLock c deviceConnId "resumeLeaseGrants" $
+      withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+
+-- | Processes a lease message from another device of the user, under the lock of the connection to this device.
+-- The lock of the leased connection is taken inside this lock, never the other way.
+processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
+processLeaseMsg c deviceConn = \case
+  LMReq connId -> do
+    granted <- grantConnection c deviceConnId connId
+    when granted $ sendLeaseGrants c deviceConn
+  LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
+    acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
+  where
+    ConnData {connId = deviceConnId, userId} = toConnData deviceConn
+
+-- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
+-- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
+grantConnection :: AgentClient -> ConnId -> ConnId -> AM Bool
+grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" $
+  withStore' c (`getConn` connId) >>= \case
+    Right (SomeConn _ (DuplexConnection ConnData {ratchetSyncState = RSOk} rqs _)) -> do
+      g <- asks random
+      newDeviceId <- atomically $ C.randomBytes 16 g
+      granted <- withStore c $ \db -> runExceptT $ do
+        lease@ConnLease {holds, epoch = Epoch n _, fe} <- liftIO $ getConnLease db connId
+        hasWork <- liftIO $ connHasWork db connId
+        device <- liftIO $ getDeviceConn db connId
+        if not holds || hasWork || isJust device
+          then pure False
+          else do
+            snapshot <- ExceptT $ exportConnSnapshot db connId
+            liftIO $ do
+              deviceId <- getOrCreateDeviceId db newDeviceId
+              let epoch' = Epoch (n + 1) deviceId
+              setConnLease db connId (lease {holds = False, epoch = epoch'} :: ConnLease)
+              dropConnRatchet db connId
+              createLeaseGrant db LeaseGrant {connId, toConnId = deviceConnId, epoch = epoch', fe, snapshot = smpEncode snapshot}
+            pure True
+      when granted $ do
+        atomically $ removeSubscriptions c [connId] (L.toList rqs)
+        atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ LEASE False)
+      pure granted
+    _ -> pure False
+
+-- | Puts the parts of the grants to this device into its delivery queue.
+-- A grant can be sent more than once (the agent stopped before deleting it): the receiver accepts an epoch once.
+sendLeaseGrants :: AgentClient -> Connection c -> AM ()
+sendLeaseGrants c = \case
+  DuplexConnection cData@ConnData {connId = deviceConnId} _ sqs -> do
+    grants <- withStore' c (`getLeaseGrants` deviceConnId)
+    forM_ grants $ \LeaseGrant {connId, epoch, fe, snapshot} -> do
+      let ps = splitParts snapshot
+          parts = fromIntegral $ length ps
+      forM_ (zip [0 ..] ps) $ \(partNo, part) ->
+        enqueueMessages c cData sqs SMP.noMsgFlags $ A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part}
+      withStore' c $ \db -> deleteLeaseGrant db connId epoch
+  _ -> pure ()
+  where
+    splitParts s
+      | B.length s <= grantPartSize = [s]
+      | otherwise = let (p, rest) = B.splitAt grantPartSize s in p : splitParts rest
+
+-- | Keeps the part of a grant; with all its parts, takes the connection if the grant is newer than what this device
+-- knows (the epoch) and descends from the last forced takeover it has seen. Then this device holds and subscribes.
+acceptGrant :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> Epoch -> Int -> Int -> ByteString -> AM ()
+acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
+  ps <- withStore' c $ \db -> do
+    saveGrantPart db deviceConnId connId epoch partNo part
+    getGrantParts db deviceConnId connId epoch
+  when (map fst ps == [0 .. parts - 1]) $ do
+    accepted <- withConnLock c connId "acceptGrant" $ withStore c $ \db -> runExceptT $ do
+      ConnLease {epoch = knownEpoch, fs} <- liftIO $ getConnLease db connId
+      accepted <- case smpDecode $ B.concat $ map snd ps of
+        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && epoch > knownEpoch && fe >= fs -> do
+          ExceptT $ importConnSnapshot db userId snapshot
+          liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}
+          pure True
+        _ -> pure False
+      liftIO $ deleteGrantParts db deviceConnId connId
+      pure accepted
+    -- subscribing waits for the router: not in the thread that processes the messages from the routers
+    when accepted . void . lift . forkIO $ do
+      r <- tryAllErrors' $ subscribeConnection' c connId
+      atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ either ERR (const $ LEASE True) r)
+#endif
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
 -- or send to the peer, belong to the holder.
@@ -3881,7 +3994,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                 logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
                                 deviceMsgBody c connId body >>= \case
                                   Right body' -> notify (MSG msgMeta msgFlags body') $> ACKPending
-                                  Left leaseMsg -> processLeaseMsg c connId leaseMsg >> ackDel msgId
+                                  Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel msgId
                               A_RCVD rcpts -> qDuplex conn'' "RCVD" $ messagesRcvd rcpts msgMeta
                               A_QCONT addr -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QCONT" (continueSending srvMsgId addr)
                               QADD qs -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QADD" (qAddMsg srvMsgId qs)
@@ -3928,7 +4041,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                             deviceMsgBody c connId body >>= \case
                                               Right body' -> notify (MSG msgMeta {redelivered = True} msgFlags body') $> ACKPending
                                               -- a lease message is acknowledged after it is processed: this one was not processed
-                                              Left leaseMsg -> processLeaseMsg c connId leaseMsg >> ackDel internalId
+                                              Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel internalId
                                           AgentMessage _ (A_RCVD rcpts) -> qDuplex conn' "RCVD" $ messagesRcvd rcpts msgMeta {redelivered = True}
                                           _ -> ackDel internalId
                               _ -> checkDuplicateHash e encryptedMsgHash >> ack

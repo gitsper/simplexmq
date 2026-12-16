@@ -147,8 +147,8 @@ import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
-import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), LeaseMsg (..))
-import Simplex.Messaging.Agent.Store.SQLite.Lease (setConnHolds)
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..))
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), getConnLease, setConnHolds)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -563,6 +563,7 @@ functionalAPITests ps = do
     it "should move a connection to another device" $ withSmpServer ps testMoveConnection
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
+    it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3676,7 +3677,7 @@ testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
   get b ##> ("", aId, SENT 4)
   receiveMsg a bId 4 "hello too"
   -- a lease message is for the agent, not for the client: the next event is the next message
-  (5, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LeaseMsg "lease"
+  (5, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq "no such connection"
   get b ##> ("", aId, SENT 5)
   (6, PQEncOn) <- sendDeviceMessage b aId SMP.noMsgFlags "after"
   get b ##> ("", aId, SENT 6)
@@ -3684,6 +3685,53 @@ testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
   -- a connection to another device is not given away
   Left (A.CMD PROHIBITED _) <- tryError $ exportConnection a bId
   pure ()
+
+#endif
+#if !defined(dbPostgres)
+testRequestConnection :: HasTestEnv => IO ()
+testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device asks for the connection that it never had
+  requestConnection a2 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  sendRecv a2 d1 bId b "" aId "from the second device"
+  sendRecv b "" aId a2 d1 bId "to the second device"
+  -- a request to the device that does not hold the connection is ignored, and the holder does not ask
+  requestConnection a2 bId
+  -- and back
+  requestConnection a1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  sendRecv a1 d2 bId b "" aId "from the first device"
+  sendRecv b "" aId a1 d2 bId "to the first device"
+  -- the epochs: each grant allocated a new one
+  ConnLease {holds = holds1, epoch = epoch1} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  ConnLease {holds = holds2, epoch = epoch2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+  liftIO $ do
+    (holds1, holds2) `shouldBe` (True, False)
+    epochN epoch1 `shouldBe` 2
+    epoch1 `shouldBe` epoch2
+  where
+    -- the next event, other than the delivery of the agent's own lease messages to the other device
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

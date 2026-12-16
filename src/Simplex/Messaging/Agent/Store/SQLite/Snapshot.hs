@@ -82,7 +82,9 @@ notMovedTables :: [Text]
 notMovedTables =
   [ "ntf_subscriptions", -- the notification subscription stays with the device that holds the token
     "conn_leases", -- whether this device holds the connection: each device has its own answer
-    "device_conns" -- connections to the other devices are not given away
+    "device_conns", -- connections to the other devices are not given away
+    "lease_grants", -- a grant made holds the snapshot itself
+    "lease_grant_parts"
   ]
 
 newtype SnapValue = SnapValue SQLData
