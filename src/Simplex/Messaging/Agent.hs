@@ -4020,11 +4020,19 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                   (withStore' c (`connIsDevice` connId))
                   (True <$ atomically (TM.insert (srv, rId) srvMsgId $ deviceUnacked c))
                   (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ subscribeLater))
-              subscribeLater = do
-                atomically $ whenM (SS.hasActiveSub tSess rId $ currentSubs c) $ do
-                  SS.deleteSub tSess rId $ currentSubs c
-                  SS.addPendingSub tSess (rcvQueueSub rq) $ currentSubs c
-                lift $ resubscribeSMPSession c tSess
+              -- The message stays at the router: it is delivered again when the queue is subscribed again.
+              -- That is done a moment later and whatever the state of the subscription is now: when this message
+              -- came during another subscription of the queue, the answer to it marks the queue as subscribed after
+              -- this, and without a new subscription the message would stay at the router until the next connection.
+              -- Under the lock of the connection, and only while this device has it (see acceptGrant).
+              subscribeLater = void . lift . forkIO $ do
+                liftIO $ threadDelay 1000000
+                void . tryAllErrors' $ withConnLock c connId "subscribeLater" $
+                  whenM (withStore' c (`connHeld` connId)) $ do
+                    atomically $ do
+                      SS.deleteSub tSess rId $ currentSubs c
+                      SS.addPendingSub tSess (rcvQueueSub rq) $ currentSubs c
+                    lift $ resubscribeSMPSession c tSess
               queueDrained = case conn of
                 DuplexConnection _ _ sqs -> void $ enqueueMessages c cData sqs SMP.noMsgFlags $ A_QCONT (sndAddress rq)
                 _ -> pure ()
