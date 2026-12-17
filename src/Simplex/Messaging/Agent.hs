@@ -114,6 +114,7 @@ module Simplex.Messaging.Agent
     setDeviceConnection,
     sendDeviceMessage,
     requestConnection,
+    releaseConnections,
     resumeLeaseGrants,
 #endif
     suspendConnection,
@@ -734,6 +735,13 @@ sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
 requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
 requestConnection c userId = withAgentEnv c . requestConnection' c userId
 {-# INLINE requestConnection #-}
+
+-- | Gives the connections that this device holds to another device of the user that did not ask for them
+-- (R-SLEEP, R-BG, R-QUIT: the device stops and gives its conversations to the main device).
+-- Returns the connections that were given: a connection with messages to deliver, or with the fence closed, stays.
+releaseConnections :: AgentClient -> ConnId -> [ConnId] -> AE [ConnId]
+releaseConnections c deviceConnId = withAgentEnv c . releaseConnections' c deviceConnId
+{-# INLINE releaseConnections #-}
 
 -- | Sends the grants that were made but not sent before the agent stopped.
 resumeLeaseGrants :: AgentClient -> AE ()
@@ -3097,6 +3105,9 @@ processLeaseMsg _ _ _ = pure ()
 
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' _ = pure ()
+
+releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
+releaseConnections' _ _ _ = pure []
 #else
 requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
 requestConnection' c userId connId = do
@@ -3115,6 +3126,27 @@ resumeLeaseGrants' c = do
   forM_ deviceConnIds $ \deviceConnId ->
     withConnLock c deviceConnId "resumeLeaseGrants" $
       withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+
+-- As a grant for a request: under the lock of the connection to the device, the lock of each connection inside it.
+-- Only to a device that the user confirmed, and only the connections of its user.
+releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
+releaseConnections' c deviceConnId connIds =
+  withConnLock c deviceConnId "releaseConnections" $
+    withStore c (`getConn` deviceConnId) >>= \(SomeConn _ deviceConn) -> do
+      let ConnData {userId} = toConnData deviceConn
+      confirmed <- maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)
+      if not confirmed
+        then pure []
+        else do
+          -- not the connection to the device itself: its lock is taken here
+          granted <- fmap catMaybes . forM (filter (/= deviceConnId) connIds) $ \connId -> do
+            sameUser <- either (const False) (\(SomeConn _ conn) -> (\ConnData {userId = u} -> u == userId) (toConnData conn)) <$> withStore' c (`getConn` connId)
+            r <- if sameUser then lift (tryAllErrors' $ grantConnection c deviceConnId connId) else pure (Right False)
+            pure $ case r of
+              Right True -> Just connId
+              _ -> Nothing
+          unless (null granted) $ sendLeaseGrants c deviceConn
+          pure granted
 
 -- | Processes a lease message from another device of the user, under the lock of the connection to this device.
 -- The lock of the leased connection is taken inside this lock, never the other way.

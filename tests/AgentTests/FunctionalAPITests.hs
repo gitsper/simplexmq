@@ -565,6 +565,7 @@ functionalAPITests ps = do
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
+    it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
@@ -3695,6 +3696,43 @@ testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
 
 #endif
 #if !defined(dbPostgres)
+testReleaseConnections :: HasTestEnv => IO ()
+testReleaseConnections = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the first device stops: it gives what it has to the second device
+  [bId'] <- releaseConnections a1 d2 [bId, "no such connection"]
+  liftIO $ bId' `shouldBe` bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  sendRecv a2 d1 bId b "" aId "from the second device"
+  sendRecv b "" aId a2 d1 bId "to the second device"
+  -- a connection that this device does not have is not given, and a connection to a device is not given
+  [] <- releaseConnections a1 d2 [bId, d2]
+  -- the first device asks for it back when the user comes back
+  requestConnection a1 1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  sendRecv a1 d2 bId b "" aId "from the first device"
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
 testRequestConnection :: HasTestEnv => IO ()
 testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b
