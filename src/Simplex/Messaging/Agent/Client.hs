@@ -1748,9 +1748,21 @@ resubscribeSessQueues c tSess qs = do
       -- R-FENCE: as in subscribeQueues_, the queues that are not subscribed stay pending
       let (dqs, lqs) = maybe ([], qs_) (\ids -> partition ((`elem` ids) . qConnId) qs_) deviceConnIds_
       subscribeChunks $ toChunks batchSize dqs
+      -- Under the locks of the connections, and only for the connections that this device still has: the list of
+      -- the queues was read before this, and a connection can be given to another device since then. Its
+      -- subscription here, after the subscription of that device, would take the messages from the device that
+      -- has the connection, and this device does not read them.
       unless (null lqs) $
-        whenM (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_) $
-          subscribeChunks $ toChunks batchSize lqs
+        withConnLocks c (S.fromList $ map qConnId lqs) "resubscribeSessQueues" $
+          runExceptT (withStore' c getNotHeldConns) >>= \case
+            Right notHeld -> do
+              let (gone, held) = partition ((`S.member` notHeld) . qConnId) lqs
+              unless (null gone) $ atomically $ SS.batchDeleteSubs tSess gone $ currentSubs c
+              unless (null held) $
+                whenM (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_) $
+                  subscribeChunks $ toChunks batchSize held
+            -- the queues stay pending
+            Left (_ :: AgentErrorType) -> pure ()
   forM_ (L.nonEmpty errs) $ notifySub c . ERRS . L.map (first qConnId)
   where
     subscribeChunks [] = pure ()
