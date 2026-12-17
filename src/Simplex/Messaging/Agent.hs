@@ -115,6 +115,7 @@ module Simplex.Messaging.Agent
     sendDeviceMessage,
     requestConnection,
     releaseConnections,
+    connectionHasWork,
     resumeLeaseGrants,
 #endif
     suspendConnection,
@@ -743,6 +744,13 @@ releaseConnections :: AgentClient -> ConnId -> [ConnId] -> AE [ConnId]
 releaseConnections c deviceConnId = withAgentEnv c . releaseConnections' c deviceConnId
 {-# INLINE releaseConnections #-}
 
+-- | Whether the connection has messages that are not sent to the router yet, or commands that are not done:
+-- before a device leaves a profile, the grants it made have to be sent to the other device.
+connectionHasWork :: AgentClient -> ConnId -> AE Bool
+connectionHasWork c connId = withAgentEnv c $ do
+  grants <- withStore' c (`getLeaseGrants` connId)
+  (not (null grants) ||) <$> withStore' c (`connHasWork` connId)
+
 -- | Sends the grants that were made but not sent before the agent stopped.
 resumeLeaseGrants :: AgentClient -> AE ()
 resumeLeaseGrants c = withAgentEnv c $ resumeLeaseGrants' c
@@ -984,7 +992,15 @@ createUser' c useService smp xftp = do
 deleteUser' :: AgentClient -> UserId -> Bool -> AM ()
 deleteUser' c@AgentClient {smpServersStats, xftpServersStats} userId delSMPQueues = do
   if delSMPQueues
-    then withStore c (`setUserDeleted` userId) >>= deleteConnectionsAsync_ delUser c False
+    then do
+      connIds <- withStore c (`setUserDeleted` userId)
+      -- The connections that another device of the user has now are not deleted at the routers: they are the
+      -- conversations of the profile on that device. This device forgets them.
+      notHeld <- withStore' c getNotHeldConns
+      let (gone, own) = partition (`S.member` notHeld) connIds
+      withStore' c $ \db -> forM_ gone $ deleteConnRecord db
+      deleteConnectionsAsync_ delUser c False own
+      withStore' c deleteOrphanLeases
     else do
       withStore c (`deleteUserRecord` userId)
       -- the lease records of the connections of the user: they are not removed with the connections

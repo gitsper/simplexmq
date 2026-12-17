@@ -566,6 +566,7 @@ functionalAPITests ps = do
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
+    it "should keep the connections given to another device when the profile is deleted here" $ withSmpServer ps testDeleteUserAfterRelease
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
@@ -3724,6 +3725,44 @@ testReleaseConnections = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
     getL c deviceConn =
       get c >>= \case
         ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+testDeleteUserAfterRelease :: HasTestEnv => IO ()
+testDeleteUserAfterRelease = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  getL a2 d1 ##> ("", bId, LEASE True)
+  -- the grant is sent: the first device has nothing more to send to the second device
+  waitNoWork a1 d2 (50 :: Int)
+  -- the user deletes the profile on the first device, with its queues at the routers
+  deleteUser a1 1 True
+  liftIO $ threadDelay 2000000
+  -- the connection that the second device has now still works
+  sendRecv a2 d1 bId b "" aId "after the first device left"
+  sendRecv b "" aId a2 d1 bId "to the device that stays"
+  where
+    waitNoWork c connId n = do
+      work <- connectionHasWork c connId
+      when work $
+        if n <= 0
+          then liftIO $ expectationFailure "the grant was not sent"
+          else liftIO (threadDelay 100000) >> waitNoWork c connId (n - 1)
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        ("", cId, END) | cId /= deviceConn -> getL c deviceConn
         r -> pure r
     sendRecv from fromDev fromConn to toDev toConn body = do
       (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
