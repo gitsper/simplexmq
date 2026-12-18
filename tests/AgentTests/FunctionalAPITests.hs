@@ -3733,6 +3733,19 @@ testReleaseConnections = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   getL a2 d1 ##> ("", bId, LEASE True)
   getL a1 d2 ##> ("", bId, END)
   sendRecv a2 d1 bId b "" aId "given after the call"
+  -- a device that asked for the connection and got it keeps it until it sent: the request of the other device
+  -- is granted after that, without another request
+  requestConnection a1 1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  requestConnection a2 1 bId
+  liftIO $ threadDelay 1500000
+  sendRecv a1 d2 bId b "" aId "sent before it is given"
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  sendRecv a2 d1 bId b "" aId "given after the send"
   where
     getL c deviceConn =
       get c >>= \case

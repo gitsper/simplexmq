@@ -2286,6 +2286,8 @@ sendMessagesB_ c reqs connIds = withConnLocks c connIds "sendMessages" $ do
   reqs' <- withStoreBatch c $ \db -> fmap (mapM $ getConn_ db prev) reqs
   let (toEnable, reqs'') = mapAccumL prepareConn [] reqs'
   void $ withStoreBatch' c $ \db -> map (\connId -> setConnPQSupport db connId PQSupportOn) $ S.toList toEnable
+  -- the device used the connections that it asked for: they can be given to another device after this delivery
+  atomically $ modifyTVar' (leaseWanted c) $ \m -> if M.null m then m else foldr (\(connId, _, _, _) -> M.delete connId) m [r | Right r <- toList reqs]
   enqueueMessagesB c reqs''
   where
     getConn_ :: DB.Connection -> TVar (Maybe (Either AgentErrorType SomeConn)) -> MsgReq -> IO (MsgReq, Either AgentErrorType SomeConn)
@@ -3140,7 +3142,8 @@ requestConnection' c userId connId = do
     exists <- isRight <$> getConn db connId
     held <- getConnHolds db connId
     (exists && held,) <$> getUserDeviceConns db userId
-  unless held $
+  unless held $ do
+    unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
 
@@ -3220,7 +3223,17 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
   -- R-FENCE: a holder gives a connection away only while the fence is open.
   -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
   fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
-  kept <- S.member connId <$> readTVarIO (leaseKept c)
+  kept' <- S.member connId <$> readTVarIO (leaseKept c)
+  -- A device that asked for the connection and got it has not sent yet: the chat learns of the connection after
+  -- the subscription, and the request of another device that waited for the lock of the connection in that time
+  -- would take the connection before it was used (three devices passed a connection around and none of them
+  -- sent). The request is granted after the device sent, or 10 seconds after it got the connection.
+  now <- liftIO getCurrentTime
+  wanted <- atomically $ stateTVar (leaseWanted c) $ \m -> case M.lookup connId m of
+    Just (Just t) | diffUTCTime now t < 10 -> (True, m)
+    Just (Just _) -> (False, M.delete connId m)
+    _ -> (False, m)
+  let kept = kept' || wanted
   withStore' c (`getConn` connId) >>= \case
     Right (SomeConn _ (DuplexConnection ConnData {userId, ratchetSyncState = RSOk} rqs _)) -> do
       g <- asks random
@@ -3284,6 +3297,7 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
         _ -> False <$ liftIO (createLeaseLog db connId LLRejected epoch)
       liftIO $ deleteGrantParts db deviceConnId connId
       pure accepted
+    when accepted $ liftIO getCurrentTime >>= \ts -> atomically $ modifyTVar' (leaseWanted c) $ M.adjust (const $ Just ts) connId
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
       -- Under the lock of the connection, and only while this device has it: a grant of this connection to another
