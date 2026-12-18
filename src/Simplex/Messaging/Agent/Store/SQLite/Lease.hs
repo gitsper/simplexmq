@@ -36,6 +36,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     createLeaseGrant,
     getLeaseGrants,
     deleteLeaseGrant,
+    deleteLeaseGrantTo,
     saveGrantPart,
     getGrantParts,
     deleteGrantParts,
@@ -366,6 +367,10 @@ getLeaseGrants db toConnId =
 deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
 deleteLeaseGrant db connId (Epoch en ed) =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+
+deleteLeaseGrantTo :: DB.Connection -> ConnId -> ConnId -> IO ()
+deleteLeaseGrantTo db connId toConnId =
+  DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND to_conn_id = ?" (connId, toConnId)
 
 saveGrantPart :: DB.Connection -> ConnId -> ConnId -> Epoch -> Int -> ByteString -> IO ()
 saveGrantPart db fromConnId connId (Epoch en ed) partNo part =

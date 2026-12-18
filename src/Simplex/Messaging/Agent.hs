@@ -2863,7 +2863,11 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                         notify $ CON pqEncryption
                     -- this branch should never be reached as receive queue is created before the confirmation,
                     _ -> logError "HELLO sent without receive queue"
-                AM_A_MSG_ -> notify $ SENT mId proxySrv_
+                AM_A_MSG_ -> do
+                  -- the last part of a grant to another device of the user was sent: the grant is done
+                  leased_ <- atomically $ stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
+                  forM_ leased_ $ \leased -> withStore' c $ \db -> deleteLeaseGrantTo db leased connId
+                  notify $ SENT mId proxySrv_
                 AM_A_RCVD_ -> pure ()
                 AM_QCONT_ -> pure ()
                 AM_QADD_ -> pure ()
@@ -3161,6 +3165,38 @@ requestConnection' c userId connId = do
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
 
+-- | The connection to another device of the user is deleted (the device left the profile, or was removed): the
+-- connections that this device gave to it with grants that were not sent come back to this device, with the
+-- state that the grant carries. The device did not get these grants: it deleted its queue, or is not served any
+-- more. Without this a device that comes online, finds the request of a device that was removed in the meantime
+-- and grants it, loses the connection for all devices (Kacper, 2026-12-18; chat test testDeviceRemovedWithRequest).
+-- Not part of the lease protocol that is model-checked (E8): there a device that is removed is not modelled.
+reclaimGrants :: AgentClient -> ConnId -> AM ()
+reclaimGrants c deviceConnId = do
+  grants <- withStore' c (`getLeaseGrants` deviceConnId)
+  forM_ grants $ \LeaseGrant {connId, epoch = epoch@(Epoch n _), snapshot} -> void . tryAllErrors $ do
+    g <- asks random
+    newDeviceId <- atomically $ C.randomBytes 16 g
+    taken <- withConnLock c connId "reclaimGrants" $ withStore c $ \db -> runExceptT $ do
+      lease@ConnLease {holds, epoch = known} <- liftIO $ getConnLease db connId
+      liftIO $ deleteLeaseGrantTo db connId deviceConnId
+      SomeConn _ conn <- ExceptT $ getConn db connId
+      let ConnData {userId} = toConnData conn
+      case smpDecode snapshot of
+        Right snap | not holds && known == epoch -> do
+          ExceptT $ importConnSnapshot db userId snap
+          liftIO $ do
+            deviceId <- getOrCreateDeviceId db userId newDeviceId
+            let epoch' = Epoch (n + 1) deviceId
+            setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
+            createLeaseLog db connId LLForced epoch'
+          pure True
+        _ -> pure False
+    atomically $ modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) leased -> not (d == deviceConnId && leased == connId))
+    when taken $ do
+      void $ tryAllErrors $ subscribeConnection' c connId
+      atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+
 takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
 takeConnectionForced' c userId connId = do
   g <- asks random
@@ -3304,9 +3340,16 @@ sendLeaseGrants c = \case
     forM_ grants $ \LeaseGrant {connId, epoch, fe, snapshot} -> do
       let ps = splitParts snapshot
           parts = fromIntegral $ length ps
-      forM_ (zip [0 ..] ps) $ \(partNo, part) ->
-        enqueueMessages c cData sqs SMP.noMsgFlags $ A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part}
-      withStore' c $ \db -> deleteLeaseGrant db connId epoch
+      -- A grant stays in the store until its last part is sent (see the SENT of the delivery): when the device
+      -- connection is deleted before that, the device did not get the grant and this device takes the connection
+      -- back (reclaimGrants). A grant that is in the delivery queue is not put there again.
+      queued <- (\m -> connId `elem` [leased | ((d, _), leased) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
+      unless queued $ do
+        mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
+          fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
+        case reverse mIds of
+          mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) connId
+          [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
   _ -> pure ()
   where
     splitParts s
@@ -3453,6 +3496,8 @@ prepareDeleteConnections_ ::
   [ConnId] ->
   AM (Map ConnId (Either AgentErrorType ()), [RcvQueue], [ConnId])
 prepareDeleteConnections_ getConnections c waitDelivery connIds = do
+  -- the connection to another device of the user: what was given to it and not sent comes back
+  forM_ connIds $ \connId -> void $ tryAllErrors $ reclaimGrants c connId
   conns <- withStore' c (`getConnections` connIds)
   let res@(delRs, rqs, connIds') = foldr partitionResultsConns (M.empty, [], []) $ zip connIds conns
   atomically $ removeSubscriptions c connIds' rqs
