@@ -318,7 +318,7 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
     checkServers protocol srvs =
       forM_ (M.assocs srvs) $ \(userId, srvs') -> checkUserServers ("getSMPAgentClient " <> protocol <> " " <> tshow userId) srvs'
     runAgentThreads c
-      | backgroundMode = run c "subscriber" $ subscriber c
+      | backgroundMode = raceAny_ [run c "subscriber" $ subscriber c, run c "leaseNotifier" $ leaseNotifier c]
       | otherwise = do
           restoreServersStats c
           raceAny_
@@ -326,6 +326,7 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
               run c "runNtfSupervisor" $ runNtfSupervisor c,
               run c "cleanupManager" $ cleanupManager c,
               run c "leaseFenceMonitor" $ leaseFenceMonitor c,
+              run c "leaseNotifier" $ leaseNotifier c,
               run c "logServersStats" $ logServersStats c
             ]
             `E.finally` saveServersStats c
@@ -3214,7 +3215,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
             pure True
       when granted $ do
         atomically $ removeSubscriptions c [connId] (L.toList rqs)
-        atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ LEASE False)
+        atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
       pure granted
     _ -> pure False
 
@@ -3268,7 +3269,7 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
             -- the connection was given to another device before this thread started
             Right False -> Nothing
             Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
-      forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn leaseEvt)
+      forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
 #endif
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
@@ -3833,6 +3834,10 @@ getNextSMPServer c userId = getNextServer c userId storageSrvs
 {-# INLINE getNextSMPServer #-}
 
 subscriber :: AgentClient -> AM' ()
+-- | Passes the LEASE events to the client, in their order (see leaseQ).
+leaseNotifier :: AgentClient -> AM' ()
+leaseNotifier AgentClient {leaseQ, subQ} = forever $ atomically (readTQueue leaseQ) >>= atomically . writeTBQueue subQ
+
 subscriber c@AgentClient {msgQ, subQ, rcvBusy, rcvDone} = run $ forever $ do
   t <- atomically $ readTBQueue msgQ <* writeTVar rcvBusy True
   -- the lease fence waits until what was received is processed

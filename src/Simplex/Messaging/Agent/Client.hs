@@ -358,6 +358,10 @@ data AgentClient = AgentClient
   { acThread :: TVar (Maybe (Weak ThreadId)),
     active :: TVar Bool,
     subQ :: TBQueue ATransmission,
+    -- The LEASE events on their way to subQ, in their order. An event is put here without waiting: the thread
+    -- that gives a connection away has its lock and the lock of the connection to the device, and the client that
+    -- reads subQ can wait for these locks while subQ is full (both waited then, and the grant was never sent).
+    leaseQ :: TQueue ATransmission,
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -540,6 +544,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   acThread <- newTVarIO Nothing
   active <- newTVarIO True
   subQ <- newTBQueueIO qSize
+  leaseQ <- newTQueueIO
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -588,6 +593,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
       { acThread,
         active,
         subQ,
+        leaseQ,
         msgQ,
         smpServers,
         smpClients,
