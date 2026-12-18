@@ -362,6 +362,9 @@ data AgentClient = AgentClient
     -- that gives a connection away has its lock and the lock of the connection to the device, and the client that
     -- reads subQ can wait for these locks while subQ is full (both waited then, and the grant was never sent).
     leaseQ :: TQueue ATransmission,
+    -- The connections that this device keeps for now (a call is made on them): it does not give them to another
+    -- device of the user, asked or not. Not stored: it ends with the run of the agent, as the call does.
+    leaseKept :: TVar (Set ConnId),
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -545,6 +548,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   active <- newTVarIO True
   subQ <- newTBQueueIO qSize
   leaseQ <- newTQueueIO
+  leaseKept <- newTVarIO S.empty
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -594,6 +598,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         active,
         subQ,
         leaseQ,
+        leaseKept,
         msgQ,
         smpServers,
         smpClients,

@@ -3721,6 +3721,18 @@ testReleaseConnections = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   getL a1 d2 ##> ("", bId, LEASE True)
   getL a2 d1 ##> ("", bId, END)
   sendRecv a1 d2 bId b "" aId "from the first device"
+  -- while the first device keeps the connection (a call), it is not given: not when asked, not when it stops
+  liftIO $ keepConnection a1 bId True
+  [] <- releaseConnections a1 d2 [bId]
+  requestConnection a2 1 bId
+  liftIO $ threadDelay 1000000
+  sendRecv a1 d2 bId b "" aId "kept"
+  liftIO $ keepConnection a1 bId False
+  requestConnection a2 1 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  sendRecv a2 d1 bId b "" aId "given after the call"
   where
     getL c deviceConn =
       get c >>= \case

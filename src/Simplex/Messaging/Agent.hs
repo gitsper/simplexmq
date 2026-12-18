@@ -115,6 +115,7 @@ module Simplex.Messaging.Agent
     sendDeviceMessage,
     requestConnection,
     releaseConnections,
+    keepConnection,
     connectionHasWork,
     resumeLeaseGrants,
 #endif
@@ -744,6 +745,12 @@ requestConnection c userId = withAgentEnv c . requestConnection' c userId
 releaseConnections :: AgentClient -> ConnId -> [ConnId] -> AE [ConnId]
 releaseConnections c deviceConnId = withAgentEnv c . releaseConnections' c deviceConnId
 {-# INLINE releaseConnections #-}
+
+-- | While it is kept, this device does not give the connection to another device of the user, asked or not:
+-- the other device asks again, as it does while this device has messages to send. For the time of a call:
+-- its signalling has to reach the device that has the call. A holder is free to delay a grant; this is not stored.
+keepConnection :: AgentClient -> ConnId -> Bool -> IO ()
+keepConnection c connId keep = atomically $ modifyTVar' (leaseKept c) $ (if keep then S.insert else S.delete) connId
 
 -- | Whether the connection has messages that are not sent to the router yet, or commands that are not done:
 -- before a device leaves a profile, the grants it made have to be sent to the other device.
@@ -3193,6 +3200,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
   -- R-FENCE: a holder gives a connection away only while the fence is open.
   -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
   fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
+  kept <- S.member connId <$> readTVarIO (leaseKept c)
   withStore' c (`getConn` connId) >>= \case
     Right (SomeConn _ (DuplexConnection ConnData {userId, ratchetSyncState = RSOk} rqs _)) -> do
       g <- asks random
@@ -3201,7 +3209,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         lease@ConnLease {holds, epoch = Epoch n _, fe} <- liftIO $ getConnLease db connId
         hasWork <- liftIO $ connHasWork db connId
         device <- liftIO $ getDeviceConn db connId
-        if not fenceOpen' || not holds || hasWork || isJust device
+        if not fenceOpen' || not holds || hasWork || isJust device || kept
           then pure False
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
