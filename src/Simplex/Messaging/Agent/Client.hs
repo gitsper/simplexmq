@@ -365,6 +365,9 @@ data AgentClient = AgentClient
     -- The connections that this device keeps for now (a call is made on them): it does not give them to another
     -- device of the user, asked or not. Not stored: it ends with the run of the agent, as the call does.
     leaseKept :: TVar (Set ConnId),
+    -- The connections that another device asked for and that this device could not give at that moment: one thread
+    -- for a connection tries again for a short time (see retryGrant).
+    leaseAsked :: TVar (Set ConnId),
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -549,6 +552,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   subQ <- newTBQueueIO qSize
   leaseQ <- newTQueueIO
   leaseKept <- newTVarIO S.empty
+  leaseAsked <- newTVarIO S.empty
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -599,6 +603,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         subQ,
         leaseQ,
         leaseKept,
+        leaseAsked,
         msgQ,
         smpServers,
         smpClients,

@@ -3182,12 +3182,32 @@ processLeaseMsg c deviceConn leaseMsg =
       -- a device gets the connections of its user only
       whenM (sameUser connId) $ do
         granted <- grantConnection c deviceConnId connId
-        when granted $ sendLeaseGrants c deviceConn
+        if granted then sendLeaseGrants c deviceConn else retryGrant connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
       -- a grant does not replace a connection of another user
       whenM (notOtherUser connId) $
         acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
   where
+    -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
+    -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
+    -- (a group, a contact that writes) can be busy every time it is asked. So the holder tries again itself for
+    -- some seconds, in the short times between its work: one thread for a connection, for the device that asked
+    -- first. It stops when the connection is given (also to another device), or after 10 seconds.
+    retryGrant connId =
+      whenM (atomically $ stateTVar (leaseAsked c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
+        void . lift . forkIO $ do
+          let loop :: Int -> AM' ()
+              loop n = when (n > 0) $ do
+                liftIO $ threadDelay 100000
+                r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
+                  ifM (not <$> withStore' c (`getConnHolds` connId)) (pure True) $ do
+                    granted <- grantConnection c deviceConnId connId
+                    when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+                    pure granted
+                case r of
+                  Right False -> loop (n - 1)
+                  _ -> pure ()
+          loop 100 `E.finally` atomically (modifyTVar' (leaseAsked c) $ S.delete connId)
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     sameUser connId = (== Just userId) <$> connUser connId
     notOtherUser connId = maybe True (== userId) <$> connUser connId
