@@ -114,6 +114,7 @@ module Simplex.Messaging.Agent
     setDeviceConnection,
     sendDeviceMessage,
     requestConnection,
+    takeConnectionForced,
     releaseConnections,
     keepConnection,
     connectionHasWork,
@@ -738,6 +739,19 @@ sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
 requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
 requestConnection c userId = withAgentEnv c . requestConnection' c userId
 {-# INLINE requestConnection #-}
+
+-- | Takes a connection that another device of the user has, without that device: for a device that the user
+-- removed from the profile without asking it (it is lost, or does not answer). This device does not have the
+-- state of the connection that the other device has: it subscribes to the queues with the keys that all devices
+-- have, and agrees new keys of the ratchet with the peer (as for a connection with broken encryption); the peer
+-- sees it as such. Messages that the other device received and did not give are not on this device.
+-- The device that had the connection must not use it after this: if it does, the two devices break the
+-- encryption for each other until one of them agrees the keys again. Nothing here prevents it (no fence): the
+-- user said that the device is gone. Not part of the lease protocol that is model-checked (E8).
+-- Returns False when this device has the connection already.
+takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
+takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
+{-# INLINE takeConnectionForced #-}
 
 -- | Gives the connections that this device holds to another device of the user that did not ask for them
 -- (R-SLEEP, R-BG, R-QUIT: the device stops and gives its conversations to the main device).
@@ -3146,6 +3160,27 @@ requestConnection' c userId connId = do
     unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
+
+takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
+takeConnectionForced' c userId connId = do
+  g <- asks random
+  newDeviceId <- atomically $ C.randomBytes 16 g
+  taken <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch = Epoch n _} <- getConnLease db connId
+    if holds
+      then pure False
+      else do
+        deviceId <- getOrCreateDeviceId db userId newDeviceId
+        let epoch' = Epoch (n + 1) deviceId
+        setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
+        createLeaseLog db connId LLForced epoch'
+        pure True
+  when taken $ do
+    atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+    -- with a temporary error the queues are subscribed later
+    void $ tryAllErrors $ subscribeConnection' c connId
+    void $ synchronizeRatchet' c connId PQSupportOn True
+  pure taken
 
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' c = do

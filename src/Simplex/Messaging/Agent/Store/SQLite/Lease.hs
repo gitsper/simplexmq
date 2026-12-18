@@ -397,11 +397,14 @@ data LeaseLogEvent
   | -- | given or taken by the client of the agent, without an epoch
     LLExported
   | LLImported
+  | -- | this device holds: it took the connection without the device that had it, with the epoch
+    LLForced
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
 leaseLogEventText = \case
   LLGranted -> "granted"
+  LLForced -> "forced"
   LLAccepted -> "accepted"
   LLRejected -> "rejected"
   LLExported -> "exported"
@@ -410,6 +413,7 @@ leaseLogEventText = \case
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
   "granted" -> Just LLGranted
+  "forced" -> Just LLForced
   "accepted" -> Just LLAccepted
   "rejected" -> Just LLRejected
   "exported" -> Just LLExported
