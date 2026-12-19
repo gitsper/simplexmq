@@ -380,6 +380,8 @@ data AgentClient = AgentClient
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
     leaseGrantsQueuing :: TVar Int,
     leaseSentMsgs :: TVar (Set (ConnId, Int64)),
+    -- why the fence was closed when it was checked last (for the lease log)
+    leaseFenceWhy :: TVar Text,
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -569,6 +571,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
+  leaseFenceWhy <- newTVarIO ""
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -624,6 +627,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantMsgs,
         leaseGrantsQueuing,
         leaseSentMsgs,
+        leaseFenceWhy,
         msgQ,
         smpServers,
         smpClients,
@@ -2082,24 +2086,28 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
   cfg <- asks $ leaseFence . config
   deviceQueues c deviceConnIds >>= \case
     Just rqs -> liftIO $ check cfg rqs fencePing
-    Nothing -> pure False
+    Nothing -> why "queues" $> False
   where
+    why :: MonadIO m => Text -> m ()
+    why = liftIO . atomically . writeTVar (leaseFenceWhy c)
     check cfg rqs ping =
       (sequence <$> deviceSessions c rqs) >>= \case
-        Nothing -> pure False
+        Nothing -> do
+          ss <- deviceSessions c rqs
+          why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> False
         Just smps -> do
           now <- getFenceTime
           -- the confirmations are read before the wait for what was received: all that the routers sent
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
           if fenceOpen cfg now confs
-            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (pure False)
+            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (why "unacked" $> False)
             else
               if ping
                 then do
                   pingSessions [smp | (smp, conf) <- zip smps confs, not $ maybe False (confirmedLive cfg now) conf]
                   check cfg rqs False
-                else pure False
+                else why "not confirmed" $> False
     -- No message from another device is unacknowledged (the router delivers the next one, which can be the notice
     -- of a takeover, only after that), and what was received before is processed.
     -- The router can deliver the next message in its response to the acknowledgement, while this waits:

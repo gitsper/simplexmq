@@ -3321,7 +3321,8 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         targetLive <- liftIO $ deviceConnLive db deviceConnId
         if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive
           then do
-            let why = T.unwords $ ["fence" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive]
+            fenceWhy <- liftIO $ readTVarIO (leaseFenceWhy c)
+            let why = T.unwords $ ["fence (" <> fenceWhy <> ")" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive]
             when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n "")
             pure False
           else do
