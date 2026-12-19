@@ -2767,7 +2767,7 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
           liftIO $ waitForUserNetwork c
           resp <- tryAllErrors $ do
             -- R-FENCE: checked before every attempt to send, also a repeated one
-            unlessM (lift $ leaseFenceOpen c fenceSend connId) $ throwE $ leaseFenceError server
+            unlessM (lift $ leaseFenceOpen c fenceSend connId) $ lift (logFenceClosed c connId "send") >> throwE (leaseFenceError server)
             case msgType of
               AM_CONN_INFO -> sendConfirmation c NRMBackground sq msgBody
               AM_CONN_INFO_REPLY -> sendConfirmation c NRMBackground sq msgBody
@@ -3425,6 +3425,19 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
             Right False -> Nothing
             Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
       forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
+#endif
+
+-- | Diagnostic: why the fence keeps the connection from receiving or sending, in the lease log (a reason that is
+-- the last entry already is not written again). The reason is the last one that the fence found.
+logFenceClosed :: AgentClient -> ConnId -> Text -> AM' ()
+#if !defined(dbPostgres)
+logFenceClosed c connId what = do
+  why <- readTVarIO (leaseFenceWhy c)
+  void . runExceptT . withStore' c $ \db -> do
+    ConnLease {epoch} <- getConnLease db connId
+    createLeaseLog db connId (LLRefused $ what <> " fence (" <> why <> ")") epoch
+#else
+logFenceClosed _ _ _ = pure ()
 #endif
 
 -- | The connection, when this device holds it: commands that change the connection or its queues,
@@ -4229,7 +4242,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                 ifM
                   (withStore' c (`connIsDevice` connId))
                   (True <$ atomically (TM.insert (srv, rId) srvMsgId $ deviceUnacked c))
-                  (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ subscribeLater))
+                  (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ (lift (logFenceClosed c connId "receive") >> subscribeLater)))
               -- The message stays at the router: it is delivered again when the queue is subscribed again.
               -- That is done a moment later and whatever the state of the subscription is now: when this message
               -- came during another subscription of the queue, the answer to it marks the queue as subscribed after
