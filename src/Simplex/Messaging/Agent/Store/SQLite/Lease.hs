@@ -38,6 +38,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deleteLeaseGrant,
     deleteLeaseGrantTo,
     deviceConnLive,
+    getUserConnsNotHeld,
     saveGrantPart,
     getGrantParts,
     deleteGrantParts,
@@ -370,6 +371,11 @@ getLeaseGrants db toConnId =
 deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
 deleteLeaseGrant db connId (Epoch en ed) =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+
+-- | The connections of the user that this device does not hold.
+getUserConnsNotHeld :: DB.Connection -> UserId -> IO [ConnId]
+getUserConnsNotHeld db userId =
+  map fromOnly <$> DB.query db "SELECT l.conn_id FROM conn_leases l JOIN connections c ON c.conn_id = l.conn_id WHERE c.user_id = ? AND l.holds = 0" (Only userId)
 
 -- | The connection is a connection to another device of the user, confirmed, and it is not being deleted.
 deviceConnLive :: DB.Connection -> ConnId -> IO Bool
