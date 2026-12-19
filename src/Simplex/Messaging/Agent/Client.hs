@@ -369,6 +369,8 @@ data AgentClient = AgentClient
     -- The connections that another device asked for and that this device could not give at that moment: one thread
     -- for a connection tries again for a short time (see retryGrant).
     leaseAsked :: TVar (Set ConnId),
+    -- | the connections that this device takes by force: it waits until its notices have aged
+    leaseForcing :: TVar (Set ConnId),
     -- The connections that this device asked for, to send: with the time when it got the connection. Until it
     -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
     leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
@@ -567,6 +569,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseQ <- newTQueueIO
   leaseKept <- newTVarIO S.empty
   leaseAsked <- newTVarIO S.empty
+  leaseForcing <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
@@ -623,6 +626,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseQ,
         leaseKept,
         leaseAsked,
+        leaseForcing,
         leaseWanted,
         leaseGrantMsgs,
         leaseGrantsQueuing,

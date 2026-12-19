@@ -115,6 +115,8 @@ module Simplex.Messaging.Agent
     sendDeviceMessage,
     requestConnection,
     takeConnectionForced,
+    forgetDeviceConnection,
+    abandonConnections,
     connectionLeases,
     releaseConnections,
     keepConnection,
@@ -229,7 +231,7 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
-import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, getFenceTime)
 import Simplex.Messaging.Agent.Lease.Protocol
 #if !defined(dbPostgres)
 import Simplex.Messaging.Agent.Store.SQLite.Lease
@@ -746,12 +748,29 @@ requestConnection c userId = withAgentEnv c . requestConnection' c userId
 -- state of the connection that the other device has: it subscribes to the queues with the keys that all devices
 -- have, and agrees new keys of the ratchet with the peer (as for a connection with broken encryption); the peer
 -- sees it as such. Messages that the other device received and did not give are not on this device.
--- The device that had the connection must not use it after this: if it does, the two devices break the
--- encryption for each other until one of them agrees the keys again. Nothing here prevents it (no fence): the
--- user said that the device is gone. Not part of the lease protocol that is model-checked (E8).
--- Returns False when this device has the connection already.
+-- R-TAKEOVER (E8): a notice of the takeover (LMForced, with the new epoch) goes to every device of the user,
+-- forgotten ones too, and this device holds, subscribes and agrees the keys only when the routers accepted the
+-- notices and the fence interval passed after that (with its grace and the clock tolerance). A device that holds
+-- the connection then has read the notice and stopped, or its fence is closed (R-FENCE). Until then the connection
+-- is not held here. A takeover that did not end when the agent stopped goes on when it starts (resumeLeaseGrants).
+-- Returns False when this device has the connection already; True when the takeover started (the LEASE event
+-- comes when it ends).
 takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
 takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
+
+-- | The device of this connection was removed from the profile, by this device or by another one: it is not asked
+-- for connections and gets none (its requests are ignored), but its connection stays until it says that it left,
+-- so that its notices of forced takeovers are read and it gets the notices of this device (E8 e9a30: a queue that is
+-- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
+forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
+forgetDeviceConnection c connId = withAgentEnv c $ withStore' c (`setDeviceConnForgotten` connId)
+
+-- | This device leaves the profile and could not give these connections: it stops holding them without giving
+-- them (it must not send on them any more: another device takes them by force). The client passes what it still
+-- holds after giving what it could. The forced takeovers of this device for the user that did not end stop too
+-- (a device that left must not hold after its takeover ends). Returns all connections that this device left.
+abandonConnections :: AgentClient -> UserId -> [ConnId] -> AE [ConnId]
+abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
 
 -- | The connections of the user that were given or taken, and whether this device holds them. The client learns
 -- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
@@ -3169,7 +3188,8 @@ requestConnection' c userId connId = do
   (held, deviceConnIds) <- withStore' c $ \db -> do
     exists <- isRight <$> getConn db connId
     held <- getConnHolds db connId
-    (exists && held,) <$> getUserDeviceConns db userId
+    -- not to the devices that were removed (forgotten): they get no connections
+    (exists && held,) <$> getUserMemberDeviceConnIds db userId
   unless held $ do
     unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
     forM_ deviceConnIds $ \deviceConnId ->
@@ -3211,25 +3231,124 @@ takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
 takeConnectionForced' c userId connId = do
   g <- asks random
   newDeviceId <- atomically $ C.randomBytes 16 g
-  taken <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
-    lease@ConnLease {holds, epoch = Epoch n _} <- getConnLease db connId
+  started <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch = epoch@(Epoch n _), fe} <- getConnLease db connId
     if holds
-      then pure False
+      then pure Nothing
       else do
         deviceId <- getOrCreateDeviceId db userId newDeviceId
-        let epoch' = Epoch (n + 1) deviceId
-        setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
-        createLeaseLog db connId LLForced epoch'
+        -- a takeover of this device that did not end keeps its epoch: the notices with it may be out already
+        let epoch' = if epoch == fe && epochDev epoch == deviceId && n > 0 then epoch else Epoch (n + 1) deviceId
+        -- R-CHAIN: a grant of an older chain is not accepted after this (fs), the epoch is the forced one (fe)
+        setConnLease db connId (lease {holds = False, epoch = epoch', fe = epoch', fs = epoch'} :: ConnLease)
+        createLeaseLog db connId LLForcing epoch'
+        pure $ Just epoch'
+  forM_ started $ startForce c userId connId
+  pure $ isJust started
+
+-- | The second part of a forced takeover, in its own thread (once for a connection).
+startForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
+startForce c userId connId e =
+  whenM (atomically $ stateTVar (leaseForcing c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
+    void . lift . forkIO $ (void . tryAllErrors' $ finishForce c userId connId e) `E.finally` atomically (modifyTVar' (leaseForcing c) $ S.delete connId)
+
+finishForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
+finishForce c userId connId e = do
+  -- every device of the user, the forgotten ones too (they may still run and hold the connection)
+  deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
+  sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId ->
+    either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMForced connId e)
+  -- the routers accepted the notices, or refused them for good (the device deleted its queue: it left)
+  let accepted = withStore' c $ \db -> not . or <$> mapM (uncurry $ sndMsgPending db) sent
+      waitAccepted = unlessM accepted $ liftIO (threadDelay 500000) >> waitAccepted
+  waitAccepted
+  FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
+  -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
+  let delta = fenceInterval + fenceGrace + fenceClockTolerance
+      waitDelta t0 = do
+        liftIO $ threadDelay 500000
+        now <- liftIO getFenceTime
+        case fenceElapsed t0 now of
+          Just d | d >= delta -> pure ()
+          Just _ -> waitDelta t0
+          -- the clocks disagree (a suspend, the wall clock was set): the wait starts again
+          Nothing -> waitDelta now
+  -- with no device connection there is no device to notify, and none that a wait would stop
+  unless (null deviceConnIds) $ liftIO getFenceTime >>= waitDelta
+  taken <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
+    -- not when the connection came with a grant in the meantime, a newer takeover was seen, or this device left
+    if not holds && epoch == e && fe == e
+      then do
+        setConnLease db connId (lease {holds = True} :: ConnLease)
+        createLeaseLog db connId LLForced e
         pure True
+      else pure False
   when taken $ do
-    atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
     -- with a temporary error the queues are subscribed later
     void $ tryAllErrors $ subscribeConnection' c connId
-    void $ synchronizeRatchet' c connId PQSupportOn True
-  pure taken
+    void $ tryAllErrors $ synchronizeRatchet' c connId PQSupportOn True
+    -- after the agreement of the keys started: the client waits for it before it sends
+    atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+
+abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
+abandonConnections' c userId connIds = do
+  forcing <- map fst . filter ((== userId) . snd) <$> withStore' c getUnfinishedForces
+  held <- fmap catMaybes . forM connIds $ \connId -> fmap (either (const Nothing) id) . tryAllErrors $ do
+    stopped <- withConnLock c connId "abandonConnections" $ withStore' c $ \db -> do
+      lease@ConnLease {holds, epoch} <- getConnLease db connId
+      isDevice <- isJust <$> getDeviceConn db connId
+      if holds && not isDevice
+        then do
+          setConnLease db connId (lease {holds = False} :: ConnLease)
+          dropConnRatchet db connId
+          createLeaseLog db connId LLAbandoned epoch
+          pure True
+        else pure False
+    when stopped $ stopHolding c connId
+    pure $ if stopped then Just connId else Nothing
+  -- a takeover ends only while the forced epoch is the epoch (finishForce)
+  cancelled <- fmap catMaybes . forM forcing $ \connId -> withConnLock c connId "abandonConnections" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
+    if not holds && epoch == fe
+      then do
+        setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
+        createLeaseLog db connId LLAbandoned epoch
+        pure $ Just connId
+      else pure Nothing
+  pure $ held <> cancelled
+
+-- | The queues of a connection that this device does not hold any more are not subscribed by it again.
+stopHolding :: AgentClient -> ConnId -> AM ()
+stopHolding c connId = do
+  withStore' c (`getConn` connId) >>= \case
+    Right (SomeConn _ (DuplexConnection _ rqs _)) -> atomically $ removeSubscriptions c [connId] (L.toList rqs)
+    Right (SomeConn _ (RcvConnection _ rq)) -> atomically $ removeSubscriptions c [connId] [rq]
+    _ -> pure ()
+  atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
+
+-- | A notice of a forced takeover from another device (R-TAKEOVER): the epoch and the chain are moved on, and a
+-- holder of an older forced chain stops holding (its ratchet is dropped: the device that forced agrees new keys).
+processForcedNotice :: AgentClient -> ConnId -> Epoch -> AM ()
+processForcedNotice c connId e = do
+  stopped <- withConnLock c connId "forcedNotice" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
+    let stops = holds && e > fe
+    when (e > epoch || e > fs || stops) $ do
+      setConnLease db connId (lease {holds = holds && not stops, epoch = max epoch e, fs = max fs e} :: ConnLease)
+      when stops $ do
+        dropConnRatchet db connId
+        createLeaseLog db connId LLForcedAway e
+    pure stops
+  when stopped $ stopHolding c connId
 
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' c = do
+  -- forced takeovers that did not end before the agent stopped
+  forces <- withStore' c getUnfinishedForces
+  forM_ forces $ \(connId, userId) -> do
+    ConnLease {epoch} <- withStore' c (`getConnLease` connId)
+    startForce c userId connId epoch
   deviceConnIds <- withStore' c getDeviceConnIds
   forM_ deviceConnIds $ \deviceConnId ->
     withConnLock c deviceConnId "resumeLeaseGrants" $
@@ -3263,14 +3382,17 @@ processLeaseMsg c deviceConn leaseMsg =
   -- the lease messages of a device that the user did not confirm are ignored
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
     LMReq connId ->
-      -- a device gets the connections of its user only
-      whenM (sameUser connId) $ do
+      -- a device gets the connections of its user only, and a device that was removed gets none
+      whenM ((&&) <$> sameUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $ do
         granted <- grantConnection c deviceConnId connId
         if granted then sendLeaseGrants c deviceConn else retryGrant connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
       -- a grant does not replace a connection of another user
       whenM (notOtherUser connId) $
         acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
+    LMForced {connId, epoch} ->
+      -- also from a device that was removed: it may still run and have taken the connection
+      whenM (sameUser connId) $ processForcedNotice c connId epoch
   where
     -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
     -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
@@ -3331,7 +3453,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         hasWork <- liftIO $ connHasWork db connId
         device <- liftIO $ getDeviceConn db connId
         -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
-        targetLive <- liftIO $ deviceConnLive db deviceConnId
+        targetLive <- liftIO $ (&&) <$> deviceConnLive db deviceConnId <*> (not <$> deviceConnForgotten db deviceConnId)
         if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive
           then do
             fenceWhy <- liftIO $ readTVarIO (leaseFenceWhy c)

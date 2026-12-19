@@ -570,6 +570,7 @@ functionalAPITests ps = do
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
+    it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3961,6 +3962,63 @@ testLeaseFence ps@(t, ASType qsType _) =
             get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+
+-- | The user forgets a device that still runs and holds a connection (E8, the check of e9a30): this device takes the
+-- connection by force. The forgotten device gets the notice of the takeover and stops holding before this device
+-- holds, which happens only after the notice was accepted and the fence interval passed (R-TAKEOVER). Then this
+-- device agrees new keys with the peer and they talk; the forgotten device cannot send, and its requests are ignored.
+-- Before 2026-12-20 the takeover sent no notice and did not wait: both devices held, and the peer dropped the
+-- messages of one of them.
+testForcedTakeover :: HasTestEnv => IO ()
+testForcedTakeover =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight_ $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        setDeviceConnection a1 d2
+        setDeviceConnection a2 d1
+        exchangeGreetings a1 bId b aId
+        -- the second device has the connection
+        requestConnection a2 1 bId
+        getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+        getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+        -- the user forgets the second device on the first one, which takes the connection by force
+        forgetDeviceConnection a1 d2
+        t0 <- liftIO getCurrentTime
+        True <- takeConnectionForced a1 1 bId
+        -- the forgotten device reads the notice and stops
+        getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+        Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
+        -- the first device holds after the wait (interval 2 s, grace 0.5 s, clock tolerance 2 s)
+        getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+        t1 <- liftIO getCurrentTime
+        liftIO $ diffUTCTime t1 t0 >= 4.5 `shouldBe` True
+        -- the keys are agreed again with the peer
+        getUntil b $ ratchetSyncP' aId RSOk
+        getUntil a1 $ ratchetSyncP' bId RSOk
+        (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "after the takeover"
+        getUntil a1 $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == bId && m == mId; _ -> False
+        getUntil b $ \case ("", c, AEvt SAEConn (Msg' _ _ "after the takeover")) -> c == aId; _ -> False
+        -- the forgotten device gets nothing when it asks
+        requestConnection a2 1 bId
+        liftIO $ threadDelay 2000000
+        ConnLease {holds = holds2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+        ConnLease {holds = holds1} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+        liftIO $ (holds1, holds2) `shouldBe` (True, False)
+        log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+        log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        liftIO $ do
+          map logEvent log1 `shouldBe` [LLGranted, LLForcing, LLForced]
+          map logEvent log2 `shouldBe` [LLAccepted, LLForcedAway]
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    -- the next event that matches, within 30 seconds; the others are skipped
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+      where
+        loop = pGet c >>= \t -> unless (p t) loop
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

@@ -27,6 +27,11 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getDeviceConn,
     getDeviceConnIds,
     getUserDeviceConnIds,
+    getUserMemberDeviceConnIds,
+    setDeviceConnForgotten,
+    deviceConnForgotten,
+    sndMsgPending,
+    getUnfinishedForces,
     getConnDeviceConnIds,
     getOrCreateDeviceId,
     ConnLease (..),
@@ -80,7 +85,8 @@ schemaMigrations =
     ("l20261216_device_conns", l20261216_device_conns, Just down_l20261216_device_conns),
     ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs),
     ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log),
-    ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices)
+    ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices),
+    ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -105,6 +111,21 @@ down_l20261219_lease_user_devices :: Query
 down_l20261219_lease_user_devices =
   [sql|
 DROP TABLE lease_user_devices;
+|]
+
+-- A device that the user removed from the profile without asking it (forgot), or that another device removed: it is
+-- not asked for connections and gets none, but its connection stays until it says that it left. Until then its
+-- notices of forced takeovers are read, and it gets the notices of this device (E8 e9a30, "drain + fence").
+l20261220_device_forgotten :: Query
+l20261220_device_forgotten =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20261220_device_forgotten :: Query
+down_l20261220_device_forgotten =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN forgotten;
 |]
 
 l20261215_conn_leases :: Query
@@ -299,6 +320,43 @@ getDeviceConnIds db =
       -- fence had no queue to confirm and stayed closed until the deletion ended: the holder sent nothing.
       "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL ORDER BY d.conn_id"
 
+-- | The connections to the confirmed devices of this user that are still members of the profile (not forgotten):
+-- the devices that are asked for connections.
+getUserMemberDeviceConnIds :: DB.Connection -> UserId -> IO [ConnId]
+getUserMemberDeviceConnIds db userId =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND d.forgotten = 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? ORDER BY d.conn_id"
+      (Only userId)
+
+-- | The device was forgotten or removed (see l20261220_device_forgotten).
+setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
+setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgotten = 1 WHERE conn_id = ?" (Only connId)
+
+deviceConnForgotten :: DB.Connection -> ConnId -> IO Bool
+deviceConnForgotten db connId =
+  not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND forgotten = 1" (Only connId) :: IO [Only Int])
+
+-- | The message is not delivered yet, and did not fail: the router did not accept it.
+sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
+sndMsgPending db connId internalId =
+  not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
+
+-- | The forced takeovers of this device that did not end (the agent stopped while it waited for its notices): the
+-- connection is not held, and its epoch is the last forced epoch, of this device.
+getUnfinishedForces :: DB.Connection -> IO [(ConnId, UserId)]
+getUnfinishedForces db =
+  DB.query_
+    db
+    [sql|
+      SELECT l.conn_id, c.user_id FROM conn_leases l
+      JOIN connections c ON c.conn_id = l.conn_id
+      JOIN lease_user_devices u ON u.user_id = c.user_id
+      WHERE l.holds = 0 AND c.deleted = 0 AND l.epoch_n > 0
+        AND l.epoch_n = l.fe_n AND l.epoch_dev = l.fe_dev AND l.epoch_dev = u.device_id
+    |]
+
 -- | The connections to the confirmed devices of this user. The devices are the devices of one user (profile):
 -- the connections of the other users of this agent have nothing to do with them.
 getUserDeviceConnIds :: DB.Connection -> UserId -> IO [ConnId]
@@ -424,6 +482,12 @@ data LeaseLogEvent
     LLForced
   | -- | this device holds and did not give the connection to a device that asked: why (once for the same reasons)
     LLRefused Text
+  | -- | this device stopped holding: another device took the connection with the epoch (its notice came)
+    LLForcedAway
+  | -- | this device started a forced takeover with the epoch: it holds when its notices have aged
+    LLForcing
+  | -- | this device stopped holding without giving the connection: it left the profile
+    LLAbandoned
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
@@ -435,6 +499,9 @@ leaseLogEventText = \case
   LLRejected -> "rejected"
   LLExported -> "exported"
   LLImported -> "imported"
+  LLForcedAway -> "forced-away"
+  LLForcing -> "forcing"
+  LLAbandoned -> "abandoned"
 
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
@@ -444,6 +511,9 @@ leaseLogEvent = \case
   "rejected" -> Just LLRejected
   "exported" -> Just LLExported
   "imported" -> Just LLImported
+  "forced-away" -> Just LLForcedAway
+  "forcing" -> Just LLForcing
+  "abandoned" -> Just LLAbandoned
   t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 

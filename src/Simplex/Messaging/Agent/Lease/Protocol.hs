@@ -56,16 +56,21 @@ data LeaseMsg
     LMReq {connId :: ByteString}
   | -- | the sender gives the connection away, with its snapshot
     LMGrant {connId :: ByteString, epoch :: Epoch, forcedEpoch :: Epoch, partNo :: Word16, parts :: Word16, part :: ByteString}
+  | -- | the sender took the connection without the device that had it, with this epoch (R-TAKEOVER): a device that
+    -- holds the connection with an older epoch stops holding it when it reads this
+    LMForced {connId :: ByteString, epoch :: Epoch}
   deriving (Eq, Show)
 
 instance Encoding LeaseMsg where
   smpEncode = \case
     LMReq connId -> smpEncode ('R', connId)
     LMGrant connId epoch fe partNo parts part -> smpEncode ('G', connId, epoch, fe, partNo, parts, Tail part)
+    LMForced connId epoch -> smpEncode ('F', connId, epoch)
   smpP =
     A.anyChar >>= \case
       'R' -> LMReq <$> smpP
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
+      'F' -> LMForced <$> smpP <*> smpP
       _ -> fail "bad LeaseMsg"
 
 instance Encoding DeviceMsg where
