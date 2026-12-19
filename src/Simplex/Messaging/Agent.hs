@@ -2785,6 +2785,10 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
           resp <- tryAllErrors $ do
+            -- A message of a connection that this device does not hold any more is not sent: another device took it
+            -- by force (its notice came after the message was encrypted here), or this device left. It was encrypted
+            -- with the keys that the peer replaced: the peer would drop it (E8: a stopped holder's outbox is empty).
+            unlessM (withStore' c (`connHeld` connId)) $ throwE $ CONN NOT_HELD "delivery: the connection is held by another device"
             -- R-FENCE: checked before every attempt to send, also a repeated one
             unlessM (lift $ leaseFenceOpen c fenceSend connId) $ lift (logFenceClosed c connId "send") >> throwE (leaseFenceError server)
             case msgType of
