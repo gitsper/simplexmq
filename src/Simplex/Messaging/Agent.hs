@@ -3280,8 +3280,10 @@ processLeaseMsg c deviceConn leaseMsg =
     -- Also a device that does not have the connection keeps the request for this time: a request reaches all devices
     -- once, and a connection that was on its way to this device when the request came was asked for again only by
     -- the timer of the other device (seconds for each device that the connection passed). The device gives the
-    -- connection when it gets it and has sent (leaseWanted). A device that got the connection in the meantime from
-    -- another device gets it once more: it has it then, nothing else changes.
+    -- connection when it gets it and has sent (leaseWanted).
+    -- Only a device that asked for the connection itself and waits for it keeps the request: a device that gave the
+    -- connection and got a second request of the same device after that kept it, and gave the connection away again
+    -- when it had it the next time, seconds later, to a device that did not want it any more.
     retryGrant connId =
       whenM (atomically $ stateTVar (leaseAsked c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
         void . lift . forkIO $ do
@@ -3289,7 +3291,7 @@ processLeaseMsg c deviceConn leaseMsg =
               loop n = when (n > 0) $ do
                 liftIO $ threadDelay 100000
                 r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
-                  ifM (not <$> withStore' c (`getConnHolds` connId)) (pure False) $ do
+                  ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
                     granted <- grantConnection c deviceConnId connId
                     when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
                     pure granted
