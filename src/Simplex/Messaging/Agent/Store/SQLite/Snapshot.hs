@@ -186,6 +186,17 @@ exportConnSnapshot :: DB.Connection -> ConnId -> IO (Either StoreError ConnSnaps
 exportConnSnapshot db connId = runExceptT $ do
   exists :: [Only Int64] <- liftIO $ DB.query db "SELECT 1 FROM connections WHERE conn_id = ?" (Only $ SQLBlob connId)
   when (null exists) $ throwE SEConnNotFound
+  -- A message that was sent stays until its receipt comes, or for 21 days, with the key that it was encrypted with
+  -- (about 2.5 kB with the post-quantum header). The key is read only to send the message: without a delivery
+  -- that waits it is not needed, and it was most of a snapshot (1.8 MB for 730 messages that were sent; a router
+  -- keeps 128 messages of a queue, a part of a grant is 12 kB).
+  liftIO $
+    DB.execute
+      db
+      "UPDATE snd_messages SET msg_encrypt_key = NULL, padded_msg_len = NULL \
+      \WHERE conn_id = ? AND msg_encrypt_key IS NOT NULL \
+      \AND NOT EXISTS (SELECT 1 FROM snd_message_deliveries d WHERE d.conn_id = snd_messages.conn_id AND d.internal_id = snd_messages.internal_id)"
+      (Only $ SQLBlob connId)
   tables <- forM snapshotTables $ \ts@TableSpec {tsTable, tsConnCol, tsDropCols} -> do
     columns <- liftIO $ specColumns db ts
     -- rows keep the order of their database-assigned IDs (deliveries and commands are processed in this order);
