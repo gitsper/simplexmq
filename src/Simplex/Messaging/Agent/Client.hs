@@ -375,9 +375,11 @@ data AgentClient = AgentClient
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
-    -- the number of threads that put a grant into a delivery queue and did not record its message yet: the
-    -- delivery waits for them before it looks for the grant of a message that was sent
+    -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
+    -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
+    -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
     leaseGrantsQueuing :: TVar Int,
+    leaseSentMsgs :: TVar (Set (ConnId, Int64)),
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -566,6 +568,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseWanted <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
+  leaseSentMsgs <- newTVarIO S.empty
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -620,6 +623,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseWanted,
         leaseGrantMsgs,
         leaseGrantsQueuing,
+        leaseSentMsgs,
         msgQ,
         smpServers,
         smpClients,

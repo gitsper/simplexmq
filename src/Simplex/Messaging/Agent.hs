@@ -2866,8 +2866,10 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                 AM_A_MSG_ -> do
                   -- the last part of a grant to another device of the user was sent: the grant is done
                   leased_ <- atomically $ do
-                    readTVar (leaseGrantsQueuing c) >>= \n -> when (n > 0) retry
-                    stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
+                    leased_ <- stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
+                    -- a grant that is being put into the queue now can be this message
+                    when (isNothing leased_) $ readTVar (leaseGrantsQueuing c) >>= \n -> when (n > 0) $ modifyTVar' (leaseSentMsgs c) $ S.insert (connId, mId)
+                    pure leased_
                   forM_ leased_ $ \(leased, epoch) -> withStore' c $ \db -> deleteLeaseGrant db leased epoch
                   notify $ SENT mId proxySrv_
                 AM_A_RCVD_ -> pure ()
@@ -3353,14 +3355,21 @@ sendLeaseGrants c = \case
       unless queued $ do
         -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
         atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
-        (`allFinally` atomically (modifyTVar' (leaseGrantsQueuing c) $ subtract 1)) $ do
+        (`allFinally` atomically queued') $ do
           mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
             fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
-          case reverse mIds of
-            mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
-            [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+          sent <- case reverse mIds of
+            mId : _ -> atomically $ do
+              sent <- S.member (deviceConnId, mId) <$> readTVar (leaseSentMsgs c)
+              unless sent $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+              pure sent
+            [] -> pure True
+          when sent $ withStore' c $ \db -> deleteLeaseGrant db connId epoch
   _ -> pure ()
   where
+    queued' = do
+      n <- stateTVar (leaseGrantsQueuing c) $ \n -> (n - 1, n - 1)
+      when (n <= 0) $ writeTVar (leaseSentMsgs c) S.empty
     splitParts s
       | B.length s <= grantPartSize = [s]
       | otherwise = let (p, rest) = B.splitAt grantPartSize s in p : splitParts rest
