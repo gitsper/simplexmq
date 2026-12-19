@@ -3320,7 +3320,10 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
         targetLive <- liftIO $ deviceConnLive db deviceConnId
         if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive
-          then pure False
+          then do
+            let why = T.unwords $ ["fence" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive]
+            when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n "")
+            pure False
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
             liftIO $ do

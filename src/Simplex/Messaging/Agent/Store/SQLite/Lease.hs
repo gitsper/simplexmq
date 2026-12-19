@@ -49,12 +49,14 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
 where
 
 import Control.Exception (onException)
+import Control.Monad (unless)
 import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.Set (Set)
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Word (Word16)
 import qualified Data.Set as S
@@ -410,12 +412,15 @@ data LeaseLogEvent
   | LLImported
   | -- | this device holds: it took the connection without the device that had it, with the epoch
     LLForced
+  | -- | this device holds and did not give the connection to a device that asked: why (once for the same reasons)
+    LLRefused Text
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
 leaseLogEventText = \case
   LLGranted -> "granted"
   LLForced -> "forced"
+  LLRefused why -> "refused:" <> why
   LLAccepted -> "accepted"
   LLRejected -> "rejected"
   LLExported -> "exported"
@@ -429,6 +434,7 @@ leaseLogEvent = \case
   "rejected" -> Just LLRejected
   "exported" -> Just LLExported
   "imported" -> Just LLImported
+  t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 
 data LeaseLogEntry = LeaseLogEntry {logTs :: UTCTime, logEvent :: LeaseLogEvent, logEpoch :: Epoch}
@@ -437,10 +443,15 @@ data LeaseLogEntry = LeaseLogEntry {logTs :: UTCTime, logEvent :: LeaseLogEvent,
 createLeaseLog :: DB.Connection -> ConnId -> LeaseLogEvent -> Epoch -> IO ()
 createLeaseLog db connId event (Epoch en ed) = do
   ts <- getCurrentTime
-  DB.execute
-    db
-    "INSERT INTO lease_log (log_ts, conn_id, log_event, epoch_n, epoch_dev) VALUES (?,?,?,?,?)"
-    (ts, connId, leaseLogEventText event, en, ed)
+  lastEvent <- DB.query db "SELECT log_event FROM lease_log WHERE conn_id = ? ORDER BY lease_log_id DESC LIMIT 1" (Only connId) :: IO [Only Text]
+  let again = case event of
+        LLRefused _ -> lastEvent == [Only (leaseLogEventText event)]
+        _ -> False
+  unless again $
+    DB.execute
+      db
+      "INSERT INTO lease_log (log_ts, conn_id, log_event, epoch_n, epoch_dev) VALUES (?,?,?,?,?)"
+      (ts, connId, leaseLogEventText event, en, ed)
 
 getLeaseLog :: DB.Connection -> ConnId -> IO [LeaseLogEntry]
 getLeaseLog db connId =
