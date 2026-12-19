@@ -2868,7 +2868,7 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                   leased_ <- atomically $ do
                     readTVar (leaseGrantsQueuing c) >>= \n -> when (n > 0) retry
                     stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
-                  forM_ leased_ $ \leased -> withStore' c $ \db -> deleteLeaseGrantTo db leased connId
+                  forM_ leased_ $ \(leased, epoch) -> withStore' c $ \db -> deleteLeaseGrant db leased epoch
                   notify $ SENT mId proxySrv_
                 AM_A_RCVD_ -> pure ()
                 AM_QCONT_ -> pure ()
@@ -3194,7 +3194,7 @@ reclaimGrants c deviceConnId = do
             createLeaseLog db connId LLForced epoch'
           pure True
         _ -> pure False
-    atomically $ modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) leased -> not (d == deviceConnId && leased == connId))
+    atomically $ modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) (leased, _) -> not (d == deviceConnId && leased == connId))
     when taken $ do
       void $ tryAllErrors $ subscribeConnection' c connId
       atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
@@ -3347,7 +3347,9 @@ sendLeaseGrants c = \case
       -- A grant stays in the store until its last part is sent (see the SENT of the delivery): when the device
       -- connection is deleted before that, the device did not get the grant and this device takes the connection
       -- back (reclaimGrants). A grant that is in the delivery queue is not put there again.
-      queued <- (\m -> connId `elem` [leased | ((d, _), leased) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
+      -- The grant, not the connection: the device can give the connection back and get it again before the
+      -- delivery of the first grant is recorded as sent here.
+      queued <- (\m -> (connId, epoch) `elem` [g | ((d, _), g) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
       unless queued $ do
         -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
         atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
@@ -3355,7 +3357,7 @@ sendLeaseGrants c = \case
           mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
             fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
           case reverse mIds of
-            mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) connId
+            mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
             [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
   _ -> pure ()
   where

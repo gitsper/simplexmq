@@ -253,6 +253,7 @@ import Simplex.FileTransfer.Types (DeletedSndChunkReplica (..), NewSndChunkRepli
 import Simplex.FileTransfer.Util (uniqueCombine)
 import Simplex.Messaging.Agent.Env.SQLite
 import Simplex.Messaging.Agent.Lease.Clock
+import Simplex.Messaging.Agent.Lease.Protocol (Epoch)
 import Simplex.Messaging.Agent.Lock
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Agent.RetryInterval
@@ -372,8 +373,8 @@ data AgentClient = AgentClient
     -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
     leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
-    -- grant (device connection, message), and the connection that is given. See sendLeaseGrants, reclaimGrants.
-    leaseGrantMsgs :: TVar (Map (ConnId, Int64) ConnId),
+    -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
+    leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
     -- the number of threads that put a grant into a delivery queue and did not record its message yet: the
     -- delivery waits for them before it looks for the grant of a message that was sent
     leaseGrantsQueuing :: TVar Int,
