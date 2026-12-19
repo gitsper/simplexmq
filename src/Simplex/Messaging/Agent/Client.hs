@@ -237,6 +237,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as S
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Text.Encoding
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
 import Data.Time.Clock.System (getSystemTime)
@@ -2094,6 +2095,14 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
   where
     why :: MonadIO m => Text -> m ()
     why = liftIO . atomically . writeTVar (leaseFenceWhy c)
+    -- which queue of a device has a message that the client did not acknowledge (the start of its ID and of the ID
+    -- of the message), or that the client is still processing what was received
+    unackedWhy rqs = do
+      let keys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
+      us <- filter ((`S.member` keys) . fst) . M.assocs <$> readTVarIO (deviceUnacked c)
+      pure $ if null us then "unacked (receiving)" else "unacked " <> T.intercalate "," [hex rId <> ":" <> hex (SMP.unMsgId mId) | ((_, EntityId rId), mId) <- us]
+    hex = T.pack . concatMap ((\w -> [hexDigit (w `div` 16), hexDigit (w `mod` 16)]) . fromEnum) . B.unpack . B.take 4
+    hexDigit n = "0123456789ABCDEF" !! n
     check cfg rqs ping =
       (sequence <$> deviceSessions c rqs) >>= \case
         Nothing -> do
@@ -2105,7 +2114,7 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
           if fenceOpen cfg now confs
-            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (why "unacked" $> False)
+            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (unackedWhy rqs >>= why >> pure False)
             else
               if ping
                 then do
