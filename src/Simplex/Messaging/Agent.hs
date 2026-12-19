@@ -2865,7 +2865,9 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                     _ -> logError "HELLO sent without receive queue"
                 AM_A_MSG_ -> do
                   -- the last part of a grant to another device of the user was sent: the grant is done
-                  leased_ <- atomically $ stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
+                  leased_ <- atomically $ do
+                    readTVar (leaseGrantsQueuing c) >>= \n -> when (n > 0) retry
+                    stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
                   forM_ leased_ $ \leased -> withStore' c $ \db -> deleteLeaseGrantTo db leased connId
                   notify $ SENT mId proxySrv_
                 AM_A_RCVD_ -> pure ()
@@ -3313,7 +3315,9 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         lease@ConnLease {holds, epoch = Epoch n _, fe} <- liftIO $ getConnLease db connId
         hasWork <- liftIO $ connHasWork db connId
         device <- liftIO $ getDeviceConn db connId
-        if not fenceOpen' || not holds || hasWork || isJust device || kept
+        -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
+        targetLive <- liftIO $ deviceConnLive db deviceConnId
+        if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive
           then pure False
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
@@ -3345,11 +3349,14 @@ sendLeaseGrants c = \case
       -- back (reclaimGrants). A grant that is in the delivery queue is not put there again.
       queued <- (\m -> connId `elem` [leased | ((d, _), leased) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
       unless queued $ do
-        mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
-          fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
-        case reverse mIds of
-          mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) connId
-          [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+        -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
+        atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
+        (`allFinally` atomically (modifyTVar' (leaseGrantsQueuing c) $ subtract 1)) $ do
+          mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
+            fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
+          case reverse mIds of
+            mId : _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) connId
+            [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
   _ -> pure ()
   where
     splitParts s

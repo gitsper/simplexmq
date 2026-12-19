@@ -374,6 +374,9 @@ data AgentClient = AgentClient
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) ConnId),
+    -- the number of threads that put a grant into a delivery queue and did not record its message yet: the
+    -- delivery waits for them before it looks for the grant of a message that was sent
+    leaseGrantsQueuing :: TVar Int,
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -561,6 +564,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseAsked <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
+  leaseGrantsQueuing <- newTVarIO 0
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -614,6 +618,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseAsked,
         leaseWanted,
         leaseGrantMsgs,
+        leaseGrantsQueuing,
         msgQ,
         smpServers,
         smpClients,
