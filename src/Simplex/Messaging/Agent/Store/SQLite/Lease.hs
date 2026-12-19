@@ -293,8 +293,11 @@ getDeviceConnIds db =
   map fromOnly
     <$> DB.query_
       db
-      -- a row of a connection that was deleted (with its user, for example) is not a device connection
-      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 ORDER BY d.conn_id"
+      -- A row of a connection that was deleted (with its user, for example) is not a device connection.
+      -- Also a connection that is being deleted (the device left or was removed; its last messages are delivered):
+      -- its receiving queue is deleted, no notice of a takeover can come by it, and with it among the devices the
+      -- fence had no queue to confirm and stayed closed until the deletion ended: the holder sent nothing.
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL ORDER BY d.conn_id"
 
 -- | The connections to the confirmed devices of this user. The devices are the devices of one user (profile):
 -- the connections of the other users of this agent have nothing to do with them.
@@ -303,7 +306,7 @@ getUserDeviceConnIds db userId =
   map fromOnly
     <$> DB.query
       db
-      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.user_id = ? ORDER BY d.conn_id"
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? ORDER BY d.conn_id"
       (Only userId)
 
 -- | The connections to the confirmed devices of the user of this connection.
@@ -314,7 +317,7 @@ getConnDeviceConnIds db connId =
       db
       [sql|
         SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
-        WHERE d.lease_version > 0 AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+        WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
         ORDER BY d.conn_id
       |]
       (Only connId)
