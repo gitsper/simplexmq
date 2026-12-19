@@ -115,7 +115,7 @@ module Simplex.Messaging.Agent
     sendDeviceMessage,
     requestConnection,
     takeConnectionForced,
-    connectionsNotHeld,
+    connectionLeases,
     releaseConnections,
     keepConnection,
     connectionHasWork,
@@ -753,10 +753,10 @@ requestConnection c userId = withAgentEnv c . requestConnection' c userId
 takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
 takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 
--- | The connections of the user that this device does not hold. The client learns of a connection that was given
--- or taken with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
-connectionsNotHeld :: AgentClient -> UserId -> AE [ConnId]
-connectionsNotHeld c userId = withAgentEnv c $ withStore' c (`getUserConnsNotHeld` userId)
+-- | The connections of the user that were given or taken, and whether this device holds them. The client learns
+-- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
+connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
+connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
 {-# INLINE takeConnectionForced #-}
 
 -- | Gives the connections that this device holds to another device of the user that did not ask for them
