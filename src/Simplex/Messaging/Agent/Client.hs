@@ -2122,9 +2122,11 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           if fenceOpen cfg now confs
             then
               quiet cfg rqs >>= \case
-                Nothing -> (\now' -> fenceOpen cfg now' confs) <$> getFenceTime
+                -- the window ends with the earliest of the confirmations it used: the sessions' and the empty
+                -- queues' (E8, #199 comment 519)
+                Right oks -> (\now' -> fenceOpen cfg now' confs && all (confirmedLive cfg now') oks) <$> getFenceTime
                 -- the step of the wait that failed, for the log
-                Just step -> unackedWhy rqs >>= \u -> why (u <> " [" <> step <> "]") >> pure False
+                Left step -> unackedWhy rqs >>= \u -> why (u <> " [" <> step <> "]") >> pure False
             else
               if ping
                 then do
@@ -2145,7 +2147,8 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
       empties <- readTVarIO $ deviceEmptyAt c
       let covered k = maybe False (confirmedLive cfg now) (M.lookup k empties)
           keys = S.filter (not . covered) allKeys
-      if S.null keys then pure Nothing else go keys (3 :: Int)
+          oks = [ok | k <- S.toList allKeys, covered k, Just ok <- [M.lookup k empties]]
+      if S.null keys then pure (Right oks) else maybe (Right oks) Left <$> go keys
       where
         -- After the wait for what was received, no queue may be unacknowledged; a message that was acknowledged in
         -- the meantime does not matter (E8, #199 comment 518): its lease message was processed before its
@@ -2153,24 +2156,31 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
         -- came after the confirmation cannot age within the window, which starts when the confirmation was sent.
         -- Before 2026-12-20 the count of acknowledgements had to stay the same, and under constant device traffic
         -- it never did (the rotation test of the chat with the agent of core/u).
-        go :: S.Set (SMPServer, SMP.RecipientId) -> Int -> IO (Maybe Text)
-        go _ 0 = pure $ Just "unacked after drain"
-        go keys n =
-          (join <$> timeout 3000000 (atomically $ snapshot keys)) >>= \case
-            Nothing -> pure $ Just "snapshot"
-            Just (_, target) ->
+        -- Each queue is waited for on its own (E8, #199 comment 518: the condition is per queue): a notice waits at the
+        -- router only behind a message of its own queue. Before 2026-12-20 all the queues had to be free at the same
+        -- time, and with 5 or 9 devices writing they almost never were (the traffic tests, run 132).
+        go :: S.Set (SMPServer, SMP.RecipientId) -> IO (Maybe Text)
+        go keys
+          | not fenceWaitRcv = ifM (atomically $ unacked keys) (pure $ Just "snapshot") (pure Nothing)
+          | otherwise =
               ifM
-                (maybe (pure True) drained target)
-                (ifM (atomically $ unacked keys) (go keys (n - 1)) (pure Nothing))
-                (pure $ Just "not drained")
+                (seenFree keys)
+                ( atomically rcvTarget >>= \target ->
+                    ifM
+                      (drained target)
+                      (ifM (seenFree keys) (pure Nothing) (pure $ Just "unacked after drain"))
+                      (pure $ Just "not drained")
+                )
+                (pure $ Just "snapshot")
         allKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
         unacked keys = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
-        -- the client acknowledges the messages of the devices: this waits for it, for a short time
-        snapshot keys =
-          ifM (unacked keys) (if fenceWaitRcv then retry else pure Nothing) $ do
-            acks <- readTVar $ deviceAckSeq c
-            target <- if fenceWaitRcv then Just <$> rcvTarget else pure Nothing
-            pure $ Just (acks, target)
+        -- every queue was seen with no message unacknowledged, each at some moment of the wait (3 seconds at most)
+        seenFree keys0 = isJust <$> timeout 3000000 (loop keys0)
+          where
+            loop ks
+              | S.null ks = pure ()
+              | otherwise =
+                  atomically (readTVar (deviceUnacked c) >>= \u -> let ks' = S.filter (`M.member` u) ks in when (ks' == ks) retry $> ks') >>= loop
         rcvTarget = do
           done <- readTVar $ rcvDone c
           queued <- lengthTBQueue $ msgQ c
