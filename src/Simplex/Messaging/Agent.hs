@@ -116,6 +116,8 @@ module Simplex.Messaging.Agent
     requestConnection,
     takeConnectionForced,
     forgetDeviceConnection,
+    setLeaseUserLeft,
+    getConnsGrantedTo,
     abandonConnections,
     connectionLeases,
     releaseConnections,
@@ -764,6 +766,17 @@ takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 -- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
 forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
 forgetDeviceConnection c connId = withAgentEnv c $ withStore' c (`setDeviceConnForgotten` connId)
+
+-- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
+-- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
+-- fenced).
+setLeaseUserLeft :: AgentClient -> UserId -> Bool -> AE ()
+setLeaseUserLeft c userId left = withAgentEnv c $ withStore' c $ \db -> setUserLeft db userId left
+
+-- | The connections that this device gave to the device of this connection and does not have: when that device
+-- leaves, what it did not give back or abandon is taken by force (a grant that came after it left was refused).
+getConnsGrantedTo :: AgentClient -> ConnId -> AE [ConnId]
+getConnsGrantedTo c deviceConnId = withAgentEnv c $ withStore' c (`getGrantedTo` deviceConnId)
 
 -- | This device leaves the profile and could not give these connections: it stops holding them without giving
 -- them (it must not send on them any more: another device takes them by force). The client passes what it still
@@ -3297,6 +3310,7 @@ finishForce c userId connId e = do
 
 abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
 abandonConnections' c userId connIds = do
+  withStore' c $ \db -> setUserLeft db userId True
   forcing <- map fst . filter ((== userId) . snd) <$> withStore' c getUnfinishedForces
   held <- fmap catMaybes . forM connIds $ \connId -> fmap (either (const Nothing) id) . tryAllErrors $ do
     stopped <- withConnLock c connId "abandonConnections" $ withStore' c $ \db -> do
@@ -3470,6 +3484,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
               deviceId <- getOrCreateDeviceId db userId newDeviceId
               let epoch' = Epoch (n + 1) deviceId
               setConnLease db connId (lease {holds = False, epoch = epoch'} :: ConnLease)
+              setConnGrantedTo db connId deviceConnId
               dropConnRatchet db connId
               createLeaseGrant db LeaseGrant {connId, toConnId = deviceConnId, epoch = epoch', fe, snapshot = smpEncode snapshot}
               createLeaseLog db connId LLGranted epoch'
@@ -3527,8 +3542,9 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
   when (map fst ps == [0 .. parts - 1]) $ do
     accepted <- withConnLock c connId "acceptGrant" $ withStore c $ \db -> runExceptT $ do
       ConnLease {epoch = knownEpoch, fs} <- liftIO $ getConnLease db connId
+      left <- liftIO $ userLeft db userId
       accepted <- case smpDecode $ B.concat $ map snd ps of
-        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && epoch > knownEpoch && fe >= fs -> do
+        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && epoch > knownEpoch && fe >= fs && not left -> do
           ExceptT $ importConnSnapshot db userId snapshot
           liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}
           liftIO $ createLeaseLog db connId LLAccepted epoch

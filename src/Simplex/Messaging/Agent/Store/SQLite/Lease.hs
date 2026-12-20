@@ -30,6 +30,10 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserMemberDeviceConnIds,
     setDeviceConnForgotten,
     deviceConnForgotten,
+    setUserLeft,
+    userLeft,
+    setConnGrantedTo,
+    getGrantedTo,
     sndMsgPending,
     getUnfinishedForces,
     getConnDeviceConnIds,
@@ -55,7 +59,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
 where
 
 import Control.Exception (onException)
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
@@ -86,7 +90,8 @@ schemaMigrations =
     ("l20261217_lease_epochs", l20261217_lease_epochs, Just down_l20261217_lease_epochs),
     ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log),
     ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices),
-    ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten)
+    ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten),
+    ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -120,6 +125,24 @@ l20261220_device_forgotten :: Query
 l20261220_device_forgotten =
   [sql|
 ALTER TABLE device_conns ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0;
+|]
+
+-- | The users whose device left (it was removed or forgotten on another device): it accepts no grants. The device that
+-- a connection was given to: when it leaves, a connection that it did not give back is taken by force.
+l20261221_lease_left :: Query
+l20261221_lease_left =
+  [sql|
+CREATE TABLE lease_users_left(
+  user_id INTEGER NOT NULL PRIMARY KEY
+) STRICT;
+ALTER TABLE conn_leases ADD COLUMN granted_to BLOB;
+|]
+
+down_l20261221_lease_left :: Query
+down_l20261221_lease_left =
+  [sql|
+ALTER TABLE conn_leases DROP COLUMN granted_to;
+DROP TABLE lease_users_left;
 |]
 
 down_l20261220_device_forgotten :: Query
@@ -333,6 +356,25 @@ getUserMemberDeviceConnIds db userId =
 -- | The device was forgotten or removed (see l20261220_device_forgotten).
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
 setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgotten = 1 WHERE conn_id = ?" (Only connId)
+
+setUserLeft :: DB.Connection -> Int64 -> Bool -> IO ()
+setUserLeft db userId left
+  | left = do
+      DB.execute db "INSERT INTO lease_users_left (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING" (Only userId)
+      -- the parts of grants that did not all come: they are never accepted now
+      devConns <- getUserDeviceConnIds db userId
+      forM_ devConns $ \dc -> DB.execute db "DELETE FROM lease_grant_parts WHERE from_conn_id = ?" (Only dc)
+  | otherwise = DB.execute db "DELETE FROM lease_users_left WHERE user_id = ?" (Only userId)
+
+userLeft :: DB.Connection -> Int64 -> IO Bool
+userLeft db userId = not . null <$> (DB.query db "SELECT 1 FROM lease_users_left WHERE user_id = ?" (Only userId) :: IO [Only Int])
+
+setConnGrantedTo :: DB.Connection -> ConnId -> ConnId -> IO ()
+setConnGrantedTo db connId deviceConnId = DB.execute db "UPDATE conn_leases SET granted_to = ? WHERE conn_id = ?" (deviceConnId, connId)
+
+-- | The connections that this device gave to the device and does not have.
+getGrantedTo :: DB.Connection -> ConnId -> IO [ConnId]
+getGrantedTo db deviceConnId = map fromOnly <$> DB.query db "SELECT conn_id FROM conn_leases WHERE granted_to = ? AND holds = 0" (Only deviceConnId)
 
 deviceConnForgotten :: DB.Connection -> ConnId -> IO Bool
 deviceConnForgotten db connId =

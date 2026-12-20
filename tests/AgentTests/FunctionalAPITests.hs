@@ -572,6 +572,7 @@ functionalAPITests ps = do
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
+    it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4006,6 +4007,42 @@ testFenceDeviceStream =
           t -> expectationFailure $ "unexpected event " <> show t
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
+-- | A device that left the profile (abandonConnections, on the notice of its removal) accepts no grant: its request was
+-- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
+-- devices it cannot be fenced). The device that gave the connection finds it among the connections given to that device,
+-- and takes it by force when it learns that the device left.
+testLeftRefusesGrant :: HasTestEnv => IO ()
+testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device left (it read its removal); the first device gives it the connection (its request was waiting)
+  [] <- abandonConnections a2 1 []
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, END)
+  liftIO $ threadDelay 2000000
+  ConnLease {holds = holds2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+  liftIO $ holds2 `shouldBe` False
+  log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+  liftIO $ map logEvent log2 `shouldBe` [LLRejected]
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
+  -- the first device gave it to the device that left: it takes it by force
+  granted <- getConnsGrantedTo a1 d2
+  liftIO $ granted `shouldBe` [bId]
+  -- a device of the profile again accepts grants
+  setLeaseUserLeft a2 1 False
+  [] <- getConnsGrantedTo a1 d1
+  pure ()
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
 
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =
