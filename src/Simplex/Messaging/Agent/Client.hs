@@ -2147,19 +2147,21 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           keys = S.filter (not . covered) allKeys
       if S.null keys then pure Nothing else go keys (3 :: Int)
       where
+        -- After the wait for what was received, no queue may be unacknowledged; a message that was acknowledged in
+        -- the meantime does not matter (E8, #199 comment 518): its lease message was processed before its
+        -- acknowledgement (processSMP), every send checks again that the connection is held, and a notice that
+        -- came after the confirmation cannot age within the window, which starts when the confirmation was sent.
+        -- Before 2026-12-20 the count of acknowledgements had to stay the same, and under constant device traffic
+        -- it never did (the rotation test of the chat with the agent of core/u).
         go :: S.Set (SMPServer, SMP.RecipientId) -> Int -> IO (Maybe Text)
-        go _ 0 = pure $ Just "acks moved"
+        go _ 0 = pure $ Just "unacked after drain"
         go keys n =
           (join <$> timeout 3000000 (atomically $ snapshot keys)) >>= \case
             Nothing -> pure $ Just "snapshot"
-            Just (acks, target) ->
+            Just (_, target) ->
               ifM
                 (maybe (pure True) drained target)
-                ( atomically (ifM (unacked keys) (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
-                    Just True -> pure Nothing
-                    Just False -> go keys (n - 1)
-                    Nothing -> pure $ Just "unacked after drain"
-                )
+                (ifM (atomically $ unacked keys) (go keys (n - 1)) (pure Nothing))
                 (pure $ Just "not drained")
         allKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
         unacked keys = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
