@@ -4206,6 +4206,9 @@ getNextSMPServer :: AgentClient -> UserId -> [SMPServer] -> AM SMPServerWithAuth
 getNextSMPServer c userId = getNextServer c userId storageSrvs
 {-# INLINE getNextSMPServer #-}
 
+markRcv :: MonadIO m => AgentClient -> Text -> m a -> m a
+markRcv c at a = atomically (writeTVar (rcvAt c) at) >> a
+
 subscriber :: AgentClient -> AM' ()
 -- | Passes the LEASE events to the client, in their order (see leaseQ).
 leaseNotifier :: AgentClient -> AM' ()
@@ -4215,7 +4218,7 @@ subscriber c@AgentClient {msgQ, subQ, rcvBusy, rcvDone} = run $ forever $ do
   t <- atomically $ readTBQueue msgQ <* writeTVar rcvBusy True
   -- the lease fence waits until what was received is processed
   agentOperationBracket c AORcvNetwork waitUntilActive (processSMPTransmissions c t)
-    `E.finally` atomically (writeTVar rcvBusy False >> modifyTVar' rcvDone (+ 1))
+    `E.finally` atomically (writeTVar rcvBusy False >> modifyTVar' rcvDone (+ 1) >> writeTVar (rcvAt c) "idle")
   where
     run a = a `catchOwn` \e -> notify $ CRITICAL True $ "Agent subscriber stopped: " <> show e
     notify err = atomically $ writeTBQueue subQ ("", "", AEvt SAEConn $ ERR err)
@@ -4418,7 +4421,9 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
     runProcessSMP rq conn cData msg = do
       pending <- newTVarIO []
       processSMP rq conn cData msg pending
+      atomically $ writeTVar (rcvAt c) "subQ"
       mapM_ (atomically . writeTBQueue subQ) . reverse =<< readTVarIO pending
+      atomically $ writeTVar (rcvAt c) "processed"
     processSMP :: forall c. RcvQueue -> Connection c -> ConnData -> BrokerMsg -> TVar [ATransmission] -> AM ()
     processSMP
       rq@RcvQueue {rcvId = rId, queueMode, e2ePrivKey, e2eDhSecret, status, smpClientVersion = agreedClientVerion}
@@ -4426,7 +4431,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
       cData@ConnData {connId, connAgentVersion = agreedAgentVersion, ratchetSyncState = rss}
       smpMsg
       pendingMsgs =
-        withConnLock c connId "processSMP" $ case smpMsg of
+        markRcv c ("lock " <> diagId connId) $ withConnLock c connId "processSMP" $ markRcv c ("in " <> diagId connId) $ case smpMsg of
           -- a message to a connection held by another device stays at the router for the holder:
           -- it is not processed and not acknowledged
           SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ whenM rcvFenceOpen $ do
