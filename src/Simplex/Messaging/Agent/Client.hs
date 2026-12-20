@@ -117,6 +117,7 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    clearFenceWindows,
     leaseFenceError,
     confirmLeaseFence,
     agentClientStore,
@@ -385,6 +386,9 @@ data AgentClient = AgentClient
     leaseSentMsgs :: TVar (Set (ConnId, Int64)),
     -- why the fence was closed when it was checked last (for the lease log)
     leaseFenceWhy :: TVar Text,
+    -- | R-FENCE: the confirmations that the last full check of a set of device queues used, with the sessions: the
+    -- fence stays open until the earliest of them ends, without waiting again (E8, #199 comments 519, 520)
+    leaseFenceOk :: TMap (Set (SMPServer, SMP.RecipientId)) ([SessionId], [(FenceTime, FenceTime)]),
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -580,6 +584,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
+  leaseFenceOk <- TM.emptyIO
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -638,6 +643,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
+        leaseFenceOk,
         msgQ,
         smpServers,
         smpClients,
@@ -869,6 +875,7 @@ smpClientDisconnected c@AgentClient {active, smpClients, smpProxiedRelays} tSess
     -- made subscriptions active, and the old client would be processing diconnection later.
     removeClientAndSubs :: IO ([RcvQueueSub], [ConnId], Maybe ServiceSub)
     removeClientAndSubs = atomically $ do
+      clearFenceWindows c
       removeSessVar v tSess smpClients
       ifM (readTVar active) removeSubs (pure ([], [], Nothing))
       where
@@ -1737,7 +1744,7 @@ subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
       -- R-FENCE: the queues of the leased connections are subscribed while the fence is open,
       -- after the queues of the device connections. Otherwise they stay pending and are subscribed later.
       let (dqs, lqs) = maybe ([], L.toList qs) (\ids -> L.partition ((`elem` ids) . qConnId) qs) deviceConnIds_
-      drs <- maybe (pure []) (fmap L.toList . subscribe) $ L.nonEmpty dqs
+      drs <- maybe (pure []) (\dqs' -> atomically (clearFenceWindows c) >> L.toList <$> subscribe dqs') $ L.nonEmpty dqs
       lrs <- case L.nonEmpty lqs of
         Nothing -> pure []
         Just lqs' ->
@@ -1798,7 +1805,11 @@ resubscribeSessQueues c tSess qs = do
     deviceConnIds_ -> do
       -- R-FENCE: as in subscribeQueues_, the queues that are not subscribed stay pending
       let (dqs, lqs) = maybe ([], qs_) (\ids -> partition ((`elem` ids) . qConnId) qs_) deviceConnIds_
+      unless (null dqs) $ atomically (clearFenceWindows c)
       subscribeChunks $ toChunks batchSize dqs
+      -- The fence is checked in full before the locks are taken: the thread that processes the messages takes the
+      -- locks of the connections, and the check waits for it. Under the locks only its window is checked.
+      unless (null lqs) $ forM_ deviceConnIds_ $ void . deviceFenceOpen c fenceSend
       -- Under the locks of the connections, and only for the connections that this device still has: the list of
       -- the queues was read before this, and a connection can be given to another device since then. Its
       -- subscription here, after the subscription of that device, would take the messages from the device that
@@ -2048,24 +2059,28 @@ data FenceCheck = FenceCheck
     -- | wait until all that was received before is processed (not in the thread that processes it)
     fenceWaitRcv :: Bool,
     -- | the device connection whose message is being processed
-    fenceExcept :: Maybe ConnId
+    fenceExcept :: Maybe ConnId,
+    -- | only the window of the last full check, without waiting: under the locks of connections, as the thread that
+    -- processes the messages may need these locks to process what the full check waits for
+    fenceWindowOnly :: Bool
   }
 
 -- before every attempt to send to the peer
 fenceSend :: FenceCheck
-fenceSend = FenceCheck {fencePing = True, fenceWaitRcv = True, fenceExcept = Nothing}
+fenceSend = FenceCheck {fencePing = True, fenceWaitRcv = True, fenceExcept = Nothing, fenceWindowOnly = False}
 
--- before subscribing the queues of a leased connection
+-- before subscribing the queues of leased connections, under their locks: the caller checks the fence with fenceSend
+-- before it takes the locks
 fenceSubscribe :: FenceCheck
-fenceSubscribe = fenceSend
+fenceSubscribe = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = True}
 
 -- before reading a message of a leased connection, in the thread that processes the messages
 fenceReceive :: FenceCheck
-fenceReceive = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing}
+fenceReceive = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = False}
 
 -- before giving a connection to the device that asked for it, in the thread that processes its request
 fenceRelease :: ConnId -> FenceCheck
-fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, fenceExcept = Just deviceConnId}
+fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, fenceExcept = Just deviceConnId, fenceWindowOnly = False}
 
 -- | A device that holds connections may send to the peers, subscribe and read their queues, and give the
 -- connections away only while it knows that no other device took them by force. It knows that while
@@ -2093,7 +2108,7 @@ leaseDeviceConns :: AgentClient -> AM' (Maybe [ConnId])
 leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c getDeviceConns)
 
 deviceFenceOpen :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
-deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnIds = do
+deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
   cfg <- asks $ leaseFence . config
   deviceQueues c deviceConnIds >>= \case
     Just rqs -> liftIO $ check cfg rqs fencePing
@@ -2116,11 +2131,31 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> False
         Just smps -> do
           now <- getFenceTime
+          let fenceKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs]
+              sessIds = map (sessionId . thParams) smps
+          -- the window of the last full check is not over: the fence is open (every check checks it again)
+          TM.lookupIO fenceKeys (leaseFenceOk c) >>= \case
+            Just (sIds, used) | sIds == sessIds && not (null used) && all (confirmedLive cfg now) used -> pure True
+            _
+              | fenceWindowOnly -> why "no window" $> False
+              | otherwise -> fullCheck cfg rqs ping smps now fenceKeys sessIds
+    fullCheck cfg rqs ping smps now fenceKeys sessIds = do
           -- the confirmations are read before the wait for what was received: all that the routers sent
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
           if fenceOpen cfg now confs
-            then ifM (quiet cfg rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (unackedWhy rqs >>= why >> pure False)
+            then
+              quiet cfg rqs >>= \case
+                -- the window ends with the earliest of the confirmations it used: the sessions' and the empty
+                -- queues' (E8, #199 comment 519)
+                Just oks -> do
+                  now' <- getFenceTime
+                  let open = fenceOpen cfg now' confs && all (confirmedLive cfg now') oks
+                  -- only a check of all the queues, after the wait for what was received, opens it for the others
+                  when (open && fenceWaitRcv && isNothing fenceExcept) $
+                    atomically $ TM.insert fenceKeys (sessIds, catMaybes confs <> oks) (leaseFenceOk c)
+                  pure open
+                Nothing -> unackedWhy rqs >>= why >> pure False
             else
               if ping
                 then do
@@ -2139,23 +2174,24 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
     quiet cfg rqs = do
       now <- liftIO getFenceTime
       empties <- readTVarIO $ deviceEmptyAt c
-      let covered k = maybe False (confirmedLive cfg now) (M.lookup k empties)
-          keys = S.filter (not . covered) allKeys
-      if S.null keys then pure True else go keys (3 :: Int)
+      let used = M.fromList [(k, ok) | k <- S.toList allKeys, Just ok <- [M.lookup k empties], confirmedLive cfg now ok]
+          keys = S.filter (`M.notMember` used) allKeys
+          oks = M.elems used
+      if S.null keys then pure (Just oks) else go keys oks (3 :: Int)
       where
-        go _ 0 = pure False
-        go keys n =
+        go _ _ 0 = pure Nothing
+        go keys oks n =
           (join <$> timeout 3000000 (atomically $ snapshot keys)) >>= \case
-            Nothing -> pure False
+            Nothing -> pure Nothing
             Just (acks, target) ->
               ifM
                 (maybe (pure True) drained target)
                 ( atomically (ifM (unacked keys) (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
-                    Just True -> pure True
-                    Just False -> go keys (n - 1)
-                    Nothing -> pure False
+                    Just True -> pure (Just oks)
+                    Just False -> go keys oks (n - 1)
+                    Nothing -> pure Nothing
                 )
-                (pure False)
+                (pure Nothing)
         allKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
         unacked keys = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
         -- the client acknowledges the messages of the devices: this waits for it, for a short time
@@ -2170,6 +2206,11 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           busy <- readTVar $ rcvBusy c
           pure $ done + fromIntegral queued + (if busy then 1 else 0)
         drained target = isJust <$> timeout 5000000 (atomically $ readTVar (rcvDone c) >>= \done -> when (done < target) retry)
+
+-- | A subscription of a device queue ended or was made again, or a session ended: the fence is checked in full again
+-- (E8, #199 comment 520).
+clearFenceWindows :: AgentClient -> STM ()
+clearFenceWindows c = writeTVar (leaseFenceOk c) M.empty
 
 -- | The receive queues of the device connections. Nothing when a device connection has none: it cannot be confirmed.
 deviceQueues :: AgentClient -> [ConnId] -> AM' (Maybe [RcvQueueSub])

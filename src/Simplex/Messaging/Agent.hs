@@ -3608,6 +3608,9 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
     when accepted $ liftIO getCurrentTime >>= \ts -> atomically $ modifyTVar' (leaseWanted c) $ M.adjust (const $ Just ts) connId
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
+      -- R-FENCE is checked in full before the lock is taken, and under the lock only its window is checked: the
+      -- thread that processes the messages takes the locks of the connections, and the full check waits for it
+      void $ leaseFenceOpen c fenceSend connId
       -- Under the lock of the connection, and only while this device has it: a grant of this connection to another
       -- device waits for the answer of the router. Without it this subscription could reach the router after the
       -- subscription of the device that got the connection next, and that device would get no messages.
@@ -4644,14 +4647,14 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
               handleNotifyAck :: AM ACKd -> AM ACKd
               handleNotifyAck m = m `catchAllOwnErrors` \e -> notify (ERR e) >> ack
           SMP.END ->
-            atomically (ifM (activeClientSession c tSess sessId) (removeSubscription c tSess connId rq $> True) (pure False))
+            atomically (clearFenceWindows c >> ifM (activeClientSession c tSess sessId) (removeSubscription c tSess connId rq $> True) (pure False))
               >>= notifyEnd
             where
               notifyEnd removed
                 | removed = notify END >> logServer "<--" c srv rId "END"
                 | otherwise = logServer "<--" c srv rId "END from disconnected client - ignored"
           SMP.ENDS n idsHash ->
-            atomically (ifM (activeClientSession c tSess sessId) (SS.deleteServiceSub tSess (currentSubs c) $> True) (pure False))
+            atomically (clearFenceWindows c >> ifM (activeClientSession c tSess sessId) (SS.deleteServiceSub tSess (currentSubs c) $> True) (pure False))
               >>= notifyEnd
             where
               notifyEnd removed
@@ -4661,7 +4664,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                     logServer "<--" c srv rId "ENDS"
                 | otherwise = logServer "<--" c srv rId "ENDS from disconnected client - ignored"
           -- TODO [certs rcv] Possibly, we need to add some flag to connection that it was deleted
-          SMP.DELD -> atomically (removeSubscription c tSess connId rq) >> notify DELD
+          SMP.DELD -> atomically (clearFenceWindows c >> removeSubscription c tSess connId rq) >> notify DELD
           SMP.ERR e -> notify $ ERR $ SMP (B.unpack $ strEncode srv) e
           r -> unexpected r
         where
