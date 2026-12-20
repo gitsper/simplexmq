@@ -2120,7 +2120,11 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
           if fenceOpen cfg now confs
-            then ifM (quiet cfg rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (unackedWhy rqs >>= why >> pure False)
+            then
+              quiet cfg rqs >>= \case
+                Nothing -> (\now' -> fenceOpen cfg now' confs) <$> getFenceTime
+                -- the step of the wait that failed, for the log
+                Just step -> unackedWhy rqs >>= \u -> why (u <> " [" <> step <> "]") >> pure False
             else
               if ping
                 then do
@@ -2141,21 +2145,22 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
       empties <- readTVarIO $ deviceEmptyAt c
       let covered k = maybe False (confirmedLive cfg now) (M.lookup k empties)
           keys = S.filter (not . covered) allKeys
-      if S.null keys then pure True else go keys (3 :: Int)
+      if S.null keys then pure Nothing else go keys (3 :: Int)
       where
-        go _ 0 = pure False
+        go :: S.Set (SMPServer, SMP.RecipientId) -> Int -> IO (Maybe Text)
+        go _ 0 = pure $ Just "acks moved"
         go keys n =
           (join <$> timeout 3000000 (atomically $ snapshot keys)) >>= \case
-            Nothing -> pure False
+            Nothing -> pure $ Just "snapshot"
             Just (acks, target) ->
               ifM
                 (maybe (pure True) drained target)
                 ( atomically (ifM (unacked keys) (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
-                    Just True -> pure True
+                    Just True -> pure Nothing
                     Just False -> go keys (n - 1)
-                    Nothing -> pure False
+                    Nothing -> pure $ Just "unacked after drain"
                 )
-                (pure False)
+                (pure $ Just "not drained")
         allKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
         unacked keys = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
         -- the client acknowledges the messages of the devices: this waits for it, for a short time
