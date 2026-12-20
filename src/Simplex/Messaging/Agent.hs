@@ -2142,6 +2142,8 @@ subscribeConnections_ c conns = do
 
 subscribeAllConnections' :: AgentClient -> Bool -> Maybe UserId -> AM ()
 subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
+  -- before the subscriptions: they come before the messages that the router delivers now
+  redeliverDeviceMsgs c
   userSrvs <- withStore' c (`getSubscriptionServers` onlyNeeded)
   unless (null userSrvs) $ do
     batchSize <- asks $ subsBatchSize . config
@@ -3029,7 +3031,9 @@ ackMessage' c cmdId_ connId msgId rcptInfo_ = withConnLockNotify c connId "ackMe
       -- the stored message was delivered via a specific queue, the rest failed to decrypt and were already acknowledged
       withStore' c (\db -> setMsgUserAck db connId $ InternalId msgId) >>= \case
         Right (rq, srvMsgId) -> do
-          t_ <- ackQueueMessage c rq srvMsgId
+          -- a message from another device was acknowledged to the router when it was stored (processSMP): another
+          -- acknowledgement would get NO_MSG, or its answer would be taken for the next message (the fence)
+          t_ <- ifM (withStore' c (`connIsDevice` connId)) (pure Nothing) (ackQueueMessage c rq srvMsgId)
           afterAck
           t_ <$ del
         Left (SEMsgNotFound _) -> Nothing <$ del
@@ -3196,6 +3200,9 @@ processLeaseMsg _ _ _ = pure ()
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' _ = pure ()
 
+redeliverDeviceMsgs :: AgentClient -> AM ()
+redeliverDeviceMsgs _ = pure ()
+
 releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
 releaseConnections' _ _ _ = pure []
 #else
@@ -3359,6 +3366,25 @@ processForcedNotice c connId e = do
         createLeaseLog db connId LLForcedAway e
     pure stops
   when stopped $ stopHolding c connId
+
+-- | The messages from other devices that the client did not acknowledge: the agent acknowledged them to the router
+-- when it stored them (processSMP), so the router does not deliver them again. In order, before the queues are
+-- subscribed (a message that the router has comes after these). The client processed some of them already, when it
+-- stopped before its acknowledgement: as with a message that the router delivers again.
+redeliverDeviceMsgs :: AgentClient -> AM ()
+redeliverDeviceMsgs c = do
+  deviceConnIds <- withStore' c getDeviceConnIds
+  forM_ deviceConnIds $ \connId -> void . tryAllErrors . withConnLock c connId "redeliverDeviceMsgs" $ do
+    msgIds <- withStore' c (`getUnackedRcvMsgIds` connId)
+    forM_ msgIds $ \msgId -> void . tryAllErrors $ do
+      RcvMsg {msgMeta, msgBody} <- withStore c $ \db -> getRcvMsg db connId (InternalId msgId)
+      case parse smpP (AGENT $ A_MESSAGE "redeliver device msg") msgBody of
+        Right (AgentMessage _ (A_MSG body)) ->
+          deviceMsgBody c connId body >>= \case
+            Right body' -> atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ MSG msgMeta {redelivered = True} SMP.noMsgFlags body')
+            -- a lease message is processed before it is acknowledged: it is not stored unacknowledged
+            Left _ -> pure ()
+        _ -> pure ()
 
 resumeLeaseGrants' :: AgentClient -> AM ()
 resumeLeaseGrants' c = do
@@ -4456,7 +4482,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                               A_MSG body -> do
                                 logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
                                 deviceMsgBody c connId body >>= \case
-                                  Right body' -> notify (MSG msgMeta msgFlags body') $> ACKPending
+                                  Right body' -> notify (MSG msgMeta msgFlags body') >> ackDevice
                                   Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel msgId
                               A_RCVD rcpts -> qDuplex conn'' "RCVD" $ messagesRcvd rcpts msgMeta
                               A_QCONT addr -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QCONT" (continueSending srvMsgId addr)
@@ -4502,7 +4528,14 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                           AgentMessage _ (A_MSG body) -> do
                                             logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
                                             deviceMsgBody c connId body >>= \case
-                                              Right body' -> notify (MSG msgMeta {redelivered = True} msgFlags body') $> ACKPending
+                                              -- from another device: the client got it when it came first or, after a
+                                              -- restart, from the store (redeliverDeviceMsgs); the router has it only
+                                              -- because its acknowledgement failed
+                                              Right body' ->
+                                                ifM
+                                                  (withStore' c (`connIsDevice` connId))
+                                                  ack
+                                                  (notify (MSG msgMeta {redelivered = True} msgFlags body') $> ACKPending)
                                               -- a lease message is acknowledged after it is processed: this one was not processed
                                               Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel internalId
                                           AgentMessage _ (A_RCVD rcpts) -> qDuplex conn' "RCVD" $ messagesRcvd rcpts msgMeta {redelivered = True}
@@ -4572,6 +4605,13 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                   Nothing -> pure conn'
               ack :: AM ACKd
               ack = enqueueCmd (ICAck rId srvMsgId) $> ACKd
+              -- A message from another device of the user is acknowledged to the router when it is stored, not when
+              -- the client acknowledges it: the next message of the queue comes at once, and the fence of the holder
+              -- (R-FENCE) waits only for what the agent did not read. The lease messages in it are processed before
+              -- this, as before. The client gets what it did not acknowledge from the store when the agent starts
+              -- (redeliverDeviceMsgs), and its acknowledgement does not go to the router (ackMessage').
+              ackDevice :: AM ACKd
+              ackDevice = ifM (withStore' c (`connIsDevice` connId)) ack (pure ACKPending)
               ackDel :: InternalId -> AM ACKd
               ackDel aId = enqueueCmd (ICAckDel rId srvMsgId aId) $> ACKd
               handleNotifyAck :: AM ACKd -> AM ACKd

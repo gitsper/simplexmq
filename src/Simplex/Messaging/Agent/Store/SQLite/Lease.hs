@@ -31,6 +31,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDeviceConnForgotten,
     deviceConnForgotten,
     setUserLeft,
+    getUnackedRcvMsgIds,
     userLeft,
     setConnGrantedTo,
     getGrantedTo,
@@ -356,6 +357,11 @@ getUserMemberDeviceConnIds db userId =
 -- | The device was forgotten or removed (see l20261220_device_forgotten).
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
 setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgotten = 1 WHERE conn_id = ?" (Only connId)
+
+-- | The messages of the connection that the client did not acknowledge, in order.
+getUnackedRcvMsgIds :: DB.Connection -> ConnId -> IO [Int64]
+getUnackedRcvMsgIds db connId =
+  map fromOnly <$> DB.query db "SELECT internal_id FROM rcv_messages WHERE conn_id = ? AND user_ack = 0 ORDER BY internal_id" (Only connId)
 
 setUserLeft :: DB.Connection -> Int64 -> Bool -> IO ()
 setUserLeft db userId left

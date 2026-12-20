@@ -573,6 +573,7 @@ functionalAPITests ps = do
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
+    it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4012,6 +4013,56 @@ testFenceDeviceStream =
 -- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
 -- devices it cannot be fenced). The device that gave the connection finds it among the connections given to that device,
 -- and takes it by force when it learns that the device left.
+testDeviceMsgAckedEarly :: HasTestEnv => IO ()
+testDeviceMsgAckedEarly =
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+    withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+      a1 <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      (aId, bId, d1, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        setDeviceConnection a1 d2
+        setDeviceConnection a2 d1
+        exchangeGreetings a1 bId b aId
+        pure (aId, bId, d1, d2)
+      -- the other device writes three messages; the client of this device acknowledges none of them
+      runRight_ $ forM_ ([1 .. 3] :: [Int]) $ \i -> void $ sendDeviceMessage a2 d1 SMP.noMsgFlags ("device " <> bshow i)
+      got <- timeout 10000000 $ deviceMsgs a1 d2 3
+      map snd <$> got `shouldBe` Just ["device 1", "device 2", "device 3"]
+      -- the fence does not wait for the client: this device sends
+      runRight_ . void $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "to the peer"
+      sent <- timeout 10000000 $ untilEvt a1 $ \case ("", c, AEvt SAEConn (A.SENT _ _)) -> c == bId; _ -> False
+      sent `shouldBe` Just ()
+      get b >>= \case
+        ("", c, Msg' mId _ "to the peer") | c == aId -> runRight_ $ ackMessage b aId mId Nothing
+        t -> expectationFailure $ "unexpected event " <> show t
+      -- the agent stops before the client acknowledged them: the router does not have them, the agent gives them again
+      threadDelay 1000000
+      disposeAgentClient a1
+      a1' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      runRight_ $ subscribeAllConnections a1' False Nothing
+      again <- timeout 10000000 $ deviceMsgs a1' d2 3
+      map snd <$> again `shouldBe` Just ["device 1", "device 2", "device 3"]
+      runRight_ $ forM_ (maybe [] (map fst) again) $ \mId -> ackMessage a1' d2 mId Nothing
+      -- acknowledged: not given after the next restart
+      disposeAgentClient a1'
+      a1'' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      runRight_ $ subscribeAllConnections a1'' False Nothing
+      runRight_ . void $ sendDeviceMessage a2 d1 SMP.noMsgFlags "device 4"
+      next <- timeout 10000000 $ deviceMsgs a1'' d2 1
+      map snd <$> next `shouldBe` Just ["device 4"]
+      disposeAgentClient a1''
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    deviceMsgs :: AgentClient -> ConnId -> Int -> IO [(AgentMsgId, MsgBody)]
+    deviceMsgs c d n
+      | n <= 0 = pure []
+      | otherwise = pGet c >>= \case
+          ("", c', AEvt SAEConn (Msg' mId _ body)) | c' == d -> ((mId, body) :) <$> deviceMsgs c d (n - 1)
+          _ -> deviceMsgs c d n
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
+
 testLeftRefusesGrant :: HasTestEnv => IO ()
 testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b
@@ -4024,7 +4075,7 @@ testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   [bId'] <- releaseConnections a1 d2 [bId]
   liftIO $ bId' `shouldBe` bId
   getL a1 d2 ##> ("", bId, LEASE False)
-  getL a1 d2 ##> ("", bId, END)
+  -- no END here: the second device does not subscribe the queues
   liftIO $ threadDelay 2000000
   ConnLease {holds = holds2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
   liftIO $ holds2 `shouldBe` False
