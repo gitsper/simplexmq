@@ -61,6 +61,13 @@ module Simplex.Messaging.Agent.Store.AgentStore
     removeRcvServiceAssocs,
     getConnIds,
     getConn,
+    connHeld,
+    getNotHeldConns,
+    connIsDevice,
+    getDeviceConns,
+    getUserDeviceConns,
+    getConnDeviceConns,
+    deleteOrphanLeases,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -356,6 +363,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getNotHeldConnIds, getUserDeviceConnIds)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2622,6 +2630,62 @@ removeUserRcvServiceAssocs db userId =
 
 getConnIds :: DB.Connection -> IO [ConnId]
 getConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM connections WHERE deleted = 0"
+
+-- | Whether this device holds the connection: sending and receiving on it belong to the holder.
+connHeld :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+connHeld _ _ = pure True
+#else
+connHeld = getConnHolds
+#endif
+
+-- | The connections held by other devices: they are not subscribed here.
+getNotHeldConns :: DB.Connection -> IO (S.Set ConnId)
+#if defined(dbPostgres)
+getNotHeldConns _ = pure S.empty
+#else
+getNotHeldConns = getNotHeldConnIds
+#endif
+
+-- | Whether this is a connection to another device of the user.
+connIsDevice :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+connIsDevice _ _ = pure False
+#else
+connIsDevice db connId = isJust <$> getDeviceConn db connId
+#endif
+
+-- | The connections to the other devices of the user.
+getDeviceConns :: DB.Connection -> IO [ConnId]
+#if defined(dbPostgres)
+getDeviceConns _ = pure []
+#else
+getDeviceConns = getDeviceConnIds
+#endif
+
+-- | The connections to the other devices of this user.
+getUserDeviceConns :: DB.Connection -> UserId -> IO [ConnId]
+#if defined(dbPostgres)
+getUserDeviceConns _ _ = pure []
+#else
+getUserDeviceConns = getUserDeviceConnIds
+#endif
+
+-- | The connections to the other devices of the user of this connection.
+getConnDeviceConns :: DB.Connection -> ConnId -> IO [ConnId]
+#if defined(dbPostgres)
+getConnDeviceConns _ _ = pure []
+#else
+getConnDeviceConns = getConnDeviceConnIds
+#endif
+
+-- | Removes the lease records of the connections that were deleted.
+deleteOrphanLeases :: DB.Connection -> IO ()
+#if defined(dbPostgres)
+deleteOrphanLeases _ = pure ()
+#else
+deleteOrphanLeases = deleteOrphanConnLeases
+#endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)
 getConn = getAnyConn False False

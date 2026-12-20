@@ -79,7 +79,7 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import Data.Either (isRight, partitionEithers)
 import Data.Int (Int64)
-import Data.List (find, isInfixOf, isPrefixOf, isSuffixOf)
+import Data.List (find, isInfixOf, isPrefixOf, isSuffixOf, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map as M
 import Data.Maybe (isJust, isNothing)
@@ -146,6 +146,10 @@ import Simplex.Messaging.Agent.Store.AgentStore (createCommand, createNtfSubscri
 import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
+#else
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..))
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, setConnHolds)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -555,6 +559,24 @@ functionalAPITests ps = do
         testBatchedPendingMessages 10 5
   describe "Batch send messages" $ do
     it "should send multiple messages to the same connection" $ withSmpServer ps testSendMessagesB
+#if !defined(dbPostgres)
+    it "should refuse to send to a connection held by another device" $ withSmpServer ps testSendNotHeld
+    it "should move a connection to another device" $ withSmpServer ps testMoveConnection
+    it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
+    it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
+    it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
+    it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
+    it "should keep the connections given to another device when the profile is deleted here" $ withSmpServer ps testDeleteUserAfterRelease
+    it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
+    it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
+    it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
+    it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
+    it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
+    it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
+    it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
+    it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
+    it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
+#endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
     describe "connect using async agent commands" $
@@ -3577,6 +3599,615 @@ testSendMessagesB = withAgentClients2 $ \a b -> runRight_ $ do
   receiveMsg b aId 3 "msg 2"
   receiveMsg b aId 4 "msg 3"
 
+#if !defined(dbPostgres)
+testSendNotHeld :: HasTestEnv => IO ()
+testSendNotHeld = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  let msg cId body = Right (cId, PQEncOn, SMP.noMsgFlags, vrValue body)
+      setHolds h = liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId h
+  setHolds False
+  [Left (CONN NOT_HELD _), Left (CONN NOT_HELD _)] <- sendMessagesB a ([msg bId "msg 1", msg "" "msg 2"] :: [Either AgentErrorType MsgReq])
+  -- the refused messages took no message IDs
+  setHolds True
+  [SentB 2] <- sendMessagesB a ([msg bId "msg 3"] :: [Either AgentErrorType MsgReq])
+  get a ##> ("", bId, SENT 2)
+  receiveMsg b aId 2 "msg 3"
+
+#endif
+#if !defined(dbPostgres)
+testMoveConnection :: HasTestEnv => IO ()
+testMoveConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  exchangeGreetings a1 bId b aId
+  snapshot <- exportConnection a1 bId
+  -- the device that gave the connection away cannot use it or give it again
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  Left (CONN NOT_HELD _) <- tryError $ subscribeConnection a1 bId
+  Left (CONN NOT_HELD _) <- tryError $ exportConnection a1 bId
+  Left (CONN NOT_HELD _) <- tryError $ synchronizeRatchet a1 bId PQSupportOn True
+  Left (CONN NOT_HELD _) <- tryError $ switchConnection a1 NRMInteractive bId
+  Left (CONN NOT_HELD _) <- tryError $ ackMessage a1 bId 3 Nothing
+  -- a message sent before the new holder subscribes is delivered to the old device, which leaves it at the router
+  (4, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "during the move"
+  get b ##> ("", aId, SENT 4)
+  importConnection a2 1 snapshot
+  get a1 ##> ("", bId, END)
+  receiveMsg a2 bId 4 "during the move"
+  exchangeGreetingsMsgId 5 a2 bId b aId
+  -- the new holder cannot be overwritten by an old snapshot
+  Left (CONN DUPLICATE _) <- tryError $ importConnection a2 1 snapshot
+  -- the device that gave the connection away deletes it: the queues stay at the routers for the new holder
+  deleteConnection a1 bId
+  exchangeGreetingsMsgId 7 a2 bId b aId
+  -- the connection goes back to the first device
+  snapshot' <- exportConnection a2 bId
+  importConnection a1 1 snapshot'
+  get a2 ##> ("", bId, END)
+  exchangeGreetingsMsgId 9 a1 bId b aId
+
+#endif
+#if !defined(dbPostgres)
+-- The holder is lost with the ratchet. A device that has the queues, but no ratchet, takes the connection
+-- and agrees a new ratchet with the peer, that only sees a ratchet re-synchronization.
+testTakeConnectionNoRatchet :: HasTestEnv => IO ()
+testTakeConnectionNoRatchet = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  exchangeGreetings a bId b aId
+  -- the snapshot is the lost holder
+  _ <- exportConnection a bId
+  liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId True
+  subscribeConnection a bId
+  ConnectionStats {ratchetSyncState} <- synchronizeRatchet a bId PQSupportOn True
+  liftIO $ ratchetSyncState `shouldBe` RSStarted
+  get b =##> ratchetSyncP aId RSAgreed
+  get a =##> ratchetSyncP bId RSAgreed
+  get b =##> ratchetSyncP aId RSOk
+  get a =##> ratchetSyncP bId RSOk
+  sendRecv a bId b aId "after the takeover"
+  sendRecv b aId a bId "reply"
+  where
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      get from ##> ("", fromConn, SENT mId)
+      rId <- get to >>= \case
+        ("", c, Msg' rId _ body') | c == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+#endif
+#if !defined(dbPostgres)
+-- | Both devices confirm each other (the user confirmed the code on both): each sends its confirmation
+-- (LMConfirmed), and each records the other's before it asks for a connection.
+confirmDevices :: AgentClient -> ConnId -> AgentClient -> ConnId -> ExceptT AgentErrorType IO ()
+confirmDevices a1 d2 a2 d1 = do
+  A.prepareDeviceConnection a1 d2
+  A.prepareDeviceConnection a2 d1
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  liftIO $ threadDelay 300000
+
+testDeviceMessages :: HasTestEnv => IO ()
+testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  Left (A.CMD PROHIBITED _) <- tryError $ sendDeviceMessage a bId SMP.noMsgFlags "not sent"
+  setDeviceConnection a bId
+  -- the confirmation (LMConfirmed): the other device does not know yet that this is a device connection, it gets
+  -- the envelope
+  get a ##> ("", bId, SENT 2)
+  receiveMsg b aId 2 "LK"
+  (3, PQEncOn) <- sendDeviceMessage a bId SMP.noMsgFlags "hello"
+  get a ##> ("", bId, SENT 3)
+  receiveMsg b aId 3 "Chello"
+  setDeviceConnection b aId
+  get b ##> ("", aId, SENT 4)
+  -- the first device may not have received the confirmation yet: the numbers of its messages depend on it
+  (m1, PQEncOn) <- sendDeviceMessage a bId SMP.noMsgFlags "hello again"
+  get a ##> ("", bId, SENT m1)
+  ("", _, Msg' r_b _ "hello again") <- get b
+  ackMessage b aId r_b Nothing
+  (m2, PQEncOn) <- sendDeviceMessage b aId SMP.noMsgFlags "hello too"
+  get b ##> ("", aId, SENT m2)
+  ("", _, Msg' r_a _ "hello too") <- get a
+  ackMessage a bId r_a Nothing
+  -- a lease message is for the agent, not for the client: the next event is the next message
+  (m3, PQEncOn) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq "no such connection"
+  get b ##> ("", aId, SENT m3)
+  (m4, PQEncOn) <- sendDeviceMessage b aId SMP.noMsgFlags "after"
+  get b ##> ("", aId, SENT m4)
+  ("", _, Msg' r_a _ "after") <- get a
+  ackMessage a bId r_a Nothing
+  -- a connection to another device is not given away
+  Left (A.CMD PROHIBITED _) <- tryError $ exportConnection a bId
+  pure ()
+
+#endif
+#if !defined(dbPostgres)
+testReleaseConnections :: HasTestEnv => IO ()
+testReleaseConnections = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the first device stops: it gives what it has to the second device
+  [bId'] <- releaseConnections a1 d2 [bId, "no such connection"]
+  liftIO $ bId' `shouldBe` bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  sendRecv a2 d1 bId b "" aId "from the second device"
+  sendRecv b "" aId a2 d1 bId "to the second device"
+  -- a connection that this device does not have is not given, and a connection to a device is not given
+  [] <- releaseConnections a1 d2 [bId, d2]
+  -- the first device asks for it back when the user comes back
+  requestConnection a1 1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  sendRecv a1 d2 bId b "" aId "from the first device"
+  -- while the first device keeps the connection (a call), it is not given: not when asked, not when it stops
+  liftIO $ keepConnection a1 bId True
+  [] <- releaseConnections a1 d2 [bId]
+  requestConnection a2 1 bId
+  liftIO $ threadDelay 1000000
+  sendRecv a1 d2 bId b "" aId "kept"
+  liftIO $ keepConnection a1 bId False
+  requestConnection a2 1 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  sendRecv a2 d1 bId b "" aId "given after the call"
+  -- a device that asked for the connection and got it keeps it until it sent: the request of the other device
+  -- is granted after that, without another request
+  requestConnection a1 1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  requestConnection a2 1 bId
+  liftIO $ threadDelay 1500000
+  sendRecv a1 d2 bId b "" aId "sent before it is given"
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  sendRecv a2 d1 bId b "" aId "given after the send"
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+testDeleteUserAfterRelease :: HasTestEnv => IO ()
+testDeleteUserAfterRelease = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  getL a2 d1 ##> ("", bId, LEASE True)
+  -- the grant is sent: the first device has nothing more to send to the second device
+  waitNoWork a1 d2 (50 :: Int)
+  -- the user deletes the profile on the first device, with its queues at the routers
+  deleteUser a1 1 True
+  liftIO $ threadDelay 2000000
+  -- the connection that the second device has now still works
+  sendRecv a2 d1 bId b "" aId "after the first device left"
+  sendRecv b "" aId a2 d1 bId "to the device that stays"
+  where
+    waitNoWork c connId n = do
+      work <- connectionHasWork c connId
+      when work $
+        if n <= 0
+          then liftIO $ expectationFailure "the grant was not sent"
+          else liftIO (threadDelay 100000) >> waitNoWork c connId (n - 1)
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        ("", cId, END) | cId /= deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+testRequestConnection :: HasTestEnv => IO ()
+testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device asks for the connection that it never had
+  requestConnection a2 1 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  sendRecv a2 d1 bId b "" aId "from the second device"
+  sendRecv b "" aId a2 d1 bId "to the second device"
+  -- a request to the device that does not hold the connection is ignored, and the holder does not ask
+  requestConnection a2 1 bId
+  -- and back
+  requestConnection a1 1 bId
+  getL a2 d1 ##> ("", bId, LEASE False)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  getL a2 d1 ##> ("", bId, END)
+  sendRecv a1 d2 bId b "" aId "from the first device"
+  sendRecv b "" aId a1 d2 bId "to the first device"
+  -- the epochs: each grant allocated a new one
+  ConnLease {holds = holds1, epoch = epoch1} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  ConnLease {holds = holds2, epoch = epoch2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+  liftIO $ do
+    (holds1, holds2) `shouldBe` (True, False)
+    epochN epoch1 `shouldBe` 2
+    epoch1 `shouldBe` epoch2
+  -- the logs of the two devices, merged by time: one holder at a time, and every grant is accepted before the next
+  log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+  liftIO $ do
+    map logEvent log1 `shouldBe` [LLGranted, LLAccepted]
+    map logEvent log2 `shouldBe` [LLAccepted, LLGranted]
+    let merged = sortOn (logTs . snd) $ map ("a1" :: String,) log1 <> map ("a2",) log2
+    map (\(d, LeaseLogEntry {logEvent, logEpoch}) -> (d, logEvent, epochN logEpoch)) merged
+      `shouldBe` [("a1", LLGranted, 1), ("a2", LLAccepted, 1), ("a2", LLGranted, 2), ("a1", LLAccepted, 2)]
+  where
+    -- the next event, other than the delivery of the agent's own lease messages to the other device
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+-- The devices belong to one user (profile) of the agent. The second device is a device of user 1 of the first:
+-- it does not get a connection of user 2, and user 2 sends and receives whatever happens to the devices of user 1,
+-- also after user 1 is deleted without its queues (its device records must not close the fence of user 2).
+testDevicesPerUser :: HasTestEnv => IO ()
+testDevicesPerUser = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  user2 <- createUser a1 False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
+  (aId, bId) <- makeConnectionForUsers a1 user2 b 1
+  exchangeGreetings a1 bId b aId
+  -- the device of user 1 asks for the connection of user 2: it is not given
+  (mId, PQEncOn) <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+  get a2 ##> ("", d1, SENT mId)
+  (mId', PQEncOn) <- sendDeviceMessage a2 d1 SMP.noMsgFlags "after the request"
+  get a2 ##> ("", d1, SENT mId')
+  ("", _, Msg' rId _ "after the request") <- get a1
+  ackMessage a1 d2 rId Nothing
+  sendRecv a1 bId b aId "user 2 has the connection"
+  -- a request of user 2 does not go to the device of user 1
+  requestConnection a1 user2 bId
+  sendRecv b aId a1 bId "to user 2"
+  -- user 1 is deleted without its queues
+  deleteUser a1 1 False
+  sendRecv a1 bId b aId "after user 1 was deleted"
+  sendRecv b aId a1 bId "and back"
+  where
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      get from =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- get to >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
+
+-- A device connection is prepared when it is made: the devices exchange messages in the envelope.
+-- A device takes part in the leases only after the user confirmed it.
+testPreparedDevice :: HasTestEnv => IO ()
+testPreparedDevice = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  A.prepareDeviceConnection a1 d2
+  A.prepareDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  (mId, PQEncOn) <- sendDeviceMessage a2 d1 SMP.noMsgFlags "hello"
+  get a2 ##> ("", d1, SENT mId)
+  ("", _, Msg' rId _ "hello") <- get a1
+  ackMessage a1 d2 rId Nothing
+  -- there is no confirmed device to ask
+  requestConnection a2 1 bId
+  -- the second device confirmed the first, the first did not confirm the second: its request is ignored
+  setDeviceConnection a2 d1
+  requestConnection a2 1 bId
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  liftIO $ threadDelay 500000
+  liftIO $ noMessages a1 "the request of a device that is not confirmed must be ignored"
+  (mId', _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "still the holder"
+  get a1 ##> ("", bId, A.SENT mId' Nothing)
+  get b =##> \case ("", c, Msg' _ _ "still the holder") -> c == aId; _ -> False
+  -- confirmed on both devices: the next request is granted
+  setDeviceConnection a1 d2
+  get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
+  liftIO $ threadDelay 300000
+  requestConnection a2 1 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+
+-- A device that the other device did not confirm yet does not take a connection by force: the other device drops
+-- its notice (it ignores the lease messages of a device that it did not confirm) and would go on sending (E8, #199
+-- comment 521).
+testUnconfirmedNoForce :: HasTestEnv => IO ()
+testUnconfirmedNoForce = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  A.prepareDeviceConnection a1 d2
+  A.prepareDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device confirmed the first, the first did not confirm the second
+  setDeviceConnection a2 d1
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  Left (A.CMD PROHIBITED _) <- tryError $ takeConnectionForced a2 1 bId
+  -- confirmed on both: it can
+  setDeviceConnection a1 d2
+  get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
+  liftIO $ threadDelay 300000
+  -- (the second device has no such connection: there is nothing to take)
+  False <- takeConnectionForced a2 1 bId
+  pure ()
+
+-- The connection between the devices is on the first router and the connection to the peer on the second.
+-- While the first router is down, the holder cannot know that the other device did not take the connection:
+-- it does not send to the peer and does not read what the peer sent.
+testLeaseFence :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testLeaseFence ps@(t, ASType qsType _) =
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 2 agentCfg initAgentServers {smp = userServers [testSMPServer2]} testDB2 $ \b ->
+        withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+          (aId, bId, d2) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            liftIO $ setProtocolServers a1 1 [noAuthSrvCfg testSMPServer2]
+            (aId, bId) <- makeConnection a1 b
+            exchangeGreetings a1 bId b aId
+            pure (aId, bId, d2)
+          nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
+          -- the last confirmation expires
+          threadDelay 2500000
+          (mId, mId') <- runRight $ do
+            (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+            (mId', _) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "not read"
+            get b =##> \case ("", c, A.SENT m _) -> c == aId && m == mId'; _ -> False
+            pure (mId, mId')
+          threadDelay 1500000
+          noMessages b "the holder with the closed fence must not send"
+          noMessages a1 "the holder with the closed fence must not read"
+          -- the router is back: the holder confirms the device connection, then sends and reads
+          withSmpServerStoreLogOn ps testPort $ \_ -> do
+            getInAnyOrder
+              a1
+              [ \case ("", "", AEvt SAENone (UP _ cs)) -> cs == [d2]; _ -> False,
+                \case ("", "", AEvt SAENone (UP _ cs)) -> cs == [bId]; _ -> False,
+                \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == bId && m == mId; _ -> False,
+                \case ("", c, AEvt SAEConn (Msg' _ _ "not read")) -> c == bId; _ -> False
+              ]
+            get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+
+-- | The user forgets a device that still runs and holds a connection (E8, the check of e9a30): this device takes the
+-- connection by force. The forgotten device gets the notice of the takeover and stops holding before this device
+-- holds, which happens only after the notice was accepted and the fence interval passed (R-TAKEOVER). Then this
+-- device agrees new keys with the peer and they talk; the forgotten device cannot send, and its requests are ignored.
+-- Before 2026-12-20 the takeover sent no notice and did not wait: both devices held, and the peer dropped the
+-- messages of one of them.
+-- | Another device writes to the holder all the time, and the client acknowledges each message a while after it
+-- came: a message of the device is unacknowledged most of the time. The holder sends to the peer: the router
+-- answered the acknowledgements that the queue was empty, and a message that came after an answer came to the
+-- router after it (R-FENCE, deviceEmptyAt). Before 2026-12-20 the holder sent only in the moments when no message of a
+-- device was unacknowledged (the rotation test of the chat: 25 seconds without sending or reading).
+testFenceDeviceStream :: HasTestEnv => IO ()
+testFenceDeviceStream =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        (aId, bId, d1, d2) <- runRight $ do
+          (aId, bId) <- makeConnection a1 b
+          (d1, d2) <- makeConnection a1 a2
+          confirmDevices a1 d2 a2 d1
+          exchangeGreetings a1 bId b aId
+          pure (aId, bId, d1, d2)
+        -- a message from the other device every 1.5 s, acknowledged 1.3 s after it came
+        sender <- async $ forM_ ([1 .. 16] :: [Int]) $ \i -> runRight_ (void $ sendDeviceMessage a2 d1 SMP.noMsgFlags ("device " <> bshow i)) >> threadDelay 1500000
+        let handle sent = pGet a1 >>= \case
+              ("", c, AEvt SAEConn (Msg' mId _ _)) | c == d2 -> threadDelay 1300000 >> runRight_ (ackMessage a1 d2 mId Nothing) >> pure sent
+              ("", c, AEvt SAEConn (A.SENT _ _)) | c == bId -> pure (sent + 1)
+              _ -> pure sent
+            until_ n sent = when (sent < n) $ handle sent >>= until_ n
+        -- the stream runs: the messages of the other device come, one is unacknowledged most of the time
+        _ <- timeout 4000000 $ until_ (1 :: Int) 0
+        runRight_ $ forM_ ([1 .. 4] :: [Int]) $ \i -> void $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags ("to the peer " <> bshow i)
+        r <- timeout 12000000 $ until_ 4 0
+        cancel sender
+        r `shouldBe` Just ()
+        forM_ ([1 .. 4] :: [Int]) $ \i -> get b >>= \case
+          ("", c, Msg' mId _ body) | c == aId -> (body `shouldBe` ("to the peer " <> bshow i)) >> runRight_ (ackMessage b aId mId Nothing)
+          t -> expectationFailure $ "unexpected event " <> show t
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
+-- | A device that left the profile (abandonConnections, on the notice of its removal) accepts no grant: its request was
+-- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
+-- devices it cannot be fenced). The device that gave the connection finds it among the connections given to that device,
+-- and takes it by force when it learns that the device left.
+-- | The removal is a lease message: the agent of the removed device stops holding all connections of the user when it
+-- reads it, before it is acknowledged, whatever its client does (E8, #199 comment 513: a slow client went on writing
+-- after the other device took the connections). The client learns what was abandoned (DEV_REMOVED).
+testRemovedStopsAtOnce :: HasTestEnv => IO ()
+testRemovedStopsAtOnce = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  sendDeviceRemoved a2 d1
+  untilRemoved a1 d2 bId
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ holds `shouldBe` False
+  -- a device that left accepts no grants
+  [] <- abandonConnections a1 1 []
+  pure ()
+  where
+    untilRemoved :: AgentClient -> ConnId -> ConnId -> ExceptT AgentErrorType IO ()
+    untilRemoved c d connId = liftIO (timeout 10000000 loop) >>= maybe (liftIO $ expectationFailure "no DEV_REMOVED in 10 seconds") pure
+      where
+        loop = liftIO (pGet c) >>= \case
+          ("", c', AEvt SAEConn (DEV_REMOVED cs)) | c' == d -> liftIO $ cs `shouldBe` [connId]
+          _ -> loop
+
+testDeviceMsgAckedEarly :: HasTestEnv => IO ()
+testDeviceMsgAckedEarly =
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+    withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+      a1 <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      (aId, bId, d1, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        pure (aId, bId, d1, d2)
+      -- the other device writes three messages; the client of this device acknowledges none of them
+      runRight_ $ forM_ ([1 .. 3] :: [Int]) $ \i -> void $ sendDeviceMessage a2 d1 SMP.noMsgFlags ("device " <> bshow i)
+      got <- timeout 10000000 $ deviceMsgs a1 d2 3
+      map snd <$> got `shouldBe` Just ["device 1", "device 2", "device 3"]
+      -- the fence does not wait for the client: this device sends
+      runRight_ . void $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "to the peer"
+      sent <- timeout 10000000 $ untilEvt a1 $ \case ("", c, AEvt SAEConn (A.SENT _ _)) -> c == bId; _ -> False
+      sent `shouldBe` Just ()
+      get b >>= \case
+        ("", c, Msg' mId _ "to the peer") | c == aId -> runRight_ $ ackMessage b aId mId Nothing
+        t -> expectationFailure $ "unexpected event " <> show t
+      -- the agent stops before the client acknowledged them: the router does not have them, the agent gives them again
+      threadDelay 1000000
+      disposeAgentClient a1
+      a1' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      runRight_ $ subscribeAllConnections a1' False Nothing
+      again <- timeout 10000000 $ deviceMsgs a1' d2 3
+      map snd <$> again `shouldBe` Just ["device 1", "device 2", "device 3"]
+      runRight_ $ forM_ (maybe [] (map fst) again) $ \mId -> ackMessage a1' d2 mId Nothing
+      -- acknowledged: not given after the next restart
+      disposeAgentClient a1'
+      a1'' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+      runRight_ $ subscribeAllConnections a1'' False Nothing
+      runRight_ . void $ sendDeviceMessage a2 d1 SMP.noMsgFlags "device 4"
+      next <- timeout 10000000 $ deviceMsgs a1'' d2 1
+      map snd <$> next `shouldBe` Just ["device 4"]
+      disposeAgentClient a1''
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    deviceMsgs :: AgentClient -> ConnId -> Int -> IO [(AgentMsgId, MsgBody)]
+    deviceMsgs c d n
+      | n <= 0 = pure []
+      | otherwise = pGet c >>= \case
+          ("", c', AEvt SAEConn (Msg' mId _ body)) | c' == d -> ((mId, body) :) <$> deviceMsgs c d (n - 1)
+          _ -> deviceMsgs c d n
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
+
+testLeftRefusesGrant :: HasTestEnv => IO ()
+testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device left (it read its removal); the first device gives it the connection (its request was waiting)
+  [] <- abandonConnections a2 1 []
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  -- no END here: the second device does not subscribe the queues
+  liftIO $ threadDelay 2000000
+  -- the grant was rejected: the snapshot was not imported, the second device does not have the connection
+  log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+  liftIO $ map logEvent log2 `shouldBe` [LLRejected]
+  Left (CONN NOT_FOUND _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
+  -- the first device gave it to the device that left: it takes it by force
+  granted <- getConnsGrantedTo a1 d2
+  liftIO $ granted `shouldBe` [bId]
+  -- a device of the profile again accepts grants
+  setLeaseUserLeft a2 1 False
+  [] <- getConnsGrantedTo a1 d1
+  pure ()
+  where
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+
+testForcedTakeover :: HasTestEnv => IO ()
+testForcedTakeover =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight_ $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        -- the second device has the connection
+        requestConnection a2 1 bId
+        getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+        getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+        -- the user forgets the second device on the first one, which takes the connection by force
+        forgetDeviceConnection a1 d2
+        t0 <- liftIO getCurrentTime
+        True <- takeConnectionForced a1 1 bId
+        -- the forgotten device reads the notice and stops
+        getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+        Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
+        -- the first device holds after the wait (interval 2 s, grace 0.5 s, clock tolerance 2 s)
+        getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+        t1 <- liftIO getCurrentTime
+        liftIO $ diffUTCTime t1 t0 >= 4.5 `shouldBe` True
+        -- the keys are agreed again with the peer
+        getUntil b $ ratchetSyncP' aId RSOk
+        getUntil a1 $ ratchetSyncP' bId RSOk
+        (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "after the takeover"
+        getUntil a1 $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == bId && m == mId; _ -> False
+        getUntil b $ \case ("", c, AEvt SAEConn (Msg' _ _ "after the takeover")) -> c == aId; _ -> False
+        -- the forgotten device gets nothing when it asks
+        requestConnection a2 1 bId
+        liftIO $ threadDelay 2000000
+        ConnLease {holds = holds2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+        ConnLease {holds = holds1} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+        liftIO $ (holds1, holds2) `shouldBe` (True, False)
+        log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+        log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        liftIO $ do
+          map logEvent log1 `shouldBe` [LLGranted, LLForcing, LLForced]
+          map logEvent log2 `shouldBe` [LLAccepted, LLForcedAway]
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    -- the next event that matches, within 30 seconds; the others are skipped
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+      where
+        loop = pGet c >>= \t -> unless (p t) loop
+
+#endif
 testSendMessagesB2 :: HasTestEnv => IO ()
 testSendMessagesB2 = withAgentClients3 $ \a b c -> runRight_ $ do
   (abId, bId) <- makeConnection a b
