@@ -117,6 +117,7 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    clearFenceWindows,
     leaseFenceError,
     confirmLeaseFence,
     agentClientStore,
@@ -874,6 +875,7 @@ smpClientDisconnected c@AgentClient {active, smpClients, smpProxiedRelays} tSess
     -- made subscriptions active, and the old client would be processing diconnection later.
     removeClientAndSubs :: IO ([RcvQueueSub], [ConnId], Maybe ServiceSub)
     removeClientAndSubs = atomically $ do
+      clearFenceWindows c
       removeSessVar v tSess smpClients
       ifM (readTVar active) removeSubs (pure ([], [], Nothing))
       where
@@ -1827,7 +1829,7 @@ resubscribeSessQueues c tSess qs = do
       when active $ subscribeChunks rest
 
 subscribeSessQueues_ :: AgentClient -> Bool -> (SMPTransportSession, NonEmpty RcvQueueSub) -> AM' (BatchResponses RcvQueueSub AgentErrorType (Maybe ServiceId), Bool)
-subscribeSessQueues_ c withEvents qs = sendClientBatch_ "SUB" False subscribe_ c NRMBackground qs
+subscribeSessQueues_ c withEvents qs = atomically (clearFenceWindows c) >> sendClientBatch_ "SUB" False subscribe_ c NRMBackground qs
   where
     subscribe_ :: SMPClient -> NonEmpty RcvQueueSub -> IO (BatchResponses RcvQueueSub SMPClientError (Maybe ServiceId), Bool)
     subscribe_ smp qs' = do
@@ -2205,6 +2207,11 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           busy <- readTVar $ rcvBusy c
           pure $ done + fromIntegral queued + (if busy then 1 else 0)
         drained target = isJust <$> timeout 5000000 (atomically $ readTVar (rcvDone c) >>= \done -> when (done < target) retry)
+
+-- | A subscription of a queue ended or was made again, or a session ended: the fence is checked in full again
+-- (E8, #199 comment 520).
+clearFenceWindows :: AgentClient -> STM ()
+clearFenceWindows c = writeTVar (leaseFenceOk c) M.empty
 
 -- | The receive queues of the device connections. Nothing when a device connection has none: it cannot be confirmed.
 deviceQueues :: AgentClient -> [ConnId] -> AM' (Maybe [RcvQueueSub])
