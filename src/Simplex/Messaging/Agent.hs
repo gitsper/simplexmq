@@ -3158,9 +3158,13 @@ prepareDeviceConnection' c connId = withConnLock c connId "prepareDeviceConnecti
   withStore' c (`prepareDeviceConn` connId)
 
 setDeviceConnection' :: AgentClient -> ConnId -> AM ()
-setDeviceConnection' c connId = withConnLock c connId "setDeviceConnection" $ do
-  SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
-  withStore' c $ \db -> setDeviceConn db connId currentLeaseVersion
+setDeviceConnection' c connId = do
+  withConnLock c connId "setDeviceConnection" $ do
+    SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
+    withStore' c $ \db -> setDeviceConn db connId currentLeaseVersion
+  -- the other device asks for connections and takes them by force only after this (E8, #199 comment 521); not under
+  -- the lock of the connection, which sending takes
+  void $ sendMessage' c connId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
 
 sendDeviceMessage' :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AM (AgentMsgId, PQEncryption)
 sendDeviceMessage' c connId msgFlags msg =
@@ -3220,7 +3224,11 @@ requestConnection' c userId connId = do
     held <- getConnHolds db connId
     -- not to the devices that were removed (forgotten): they get no connections
     (exists && held,) <$> getUserMemberDeviceConnIds db userId
-  unless held $ do
+  -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): a request that
+  -- a device drops can end with a forced takeover that it does not read. The client asks again when a device
+  -- message comes (the confirmation comes before the first one after it).
+  confirmed <- withStore' c (`userDevicesConfirmed` userId)
+  unless (held || not confirmed) $ do
     unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
@@ -3259,6 +3267,9 @@ reclaimGrants c deviceConnId = do
 
 takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
 takeConnectionForced' c userId connId = do
+  -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): its notice would be
+  -- dropped there
+  unlessM (withStore' c (`userDevicesConfirmed` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a device did not confirm this one yet"
   g <- asks random
   newDeviceId <- atomically $ C.randomBytes 16 g
   started <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
@@ -3429,6 +3440,8 @@ releaseConnections' c deviceConnId connIds =
 -- The lock of the leased connection is taken inside this lock, never the other way.
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg c deviceConn leaseMsg =
+  -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
+  if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
   -- the lease messages of a device that the user did not confirm are ignored
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
     LMReq connId ->
@@ -3450,6 +3463,7 @@ processLeaseMsg c deviceConn leaseMsg =
       connIds <- withStore' c (`getUserConnIdsAll` userId)
       abandoned <- abandonConnections' c userId connIds
       atomically $ writeTQueue (leaseQ c) ("", deviceConnId, AEvt SAEConn $ DEV_REMOVED abandoned)
+    LMConfirmed -> pure ()
   where
     -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
     -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
