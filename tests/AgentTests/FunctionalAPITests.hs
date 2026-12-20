@@ -571,6 +571,7 @@ functionalAPITests ps = do
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
+    it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -3970,6 +3971,42 @@ testLeaseFence ps@(t, ASType qsType _) =
 -- device agrees new keys with the peer and they talk; the forgotten device cannot send, and its requests are ignored.
 -- Before 2026-12-20 the takeover sent no notice and did not wait: both devices held, and the peer dropped the
 -- messages of one of them.
+-- | Another device writes to the holder all the time, and the client acknowledges each message a while after it
+-- came: a message of the device is unacknowledged most of the time. The holder sends to the peer: the router
+-- answered the acknowledgements that the queue was empty, and a message that came after an answer came to the
+-- router after it (R-FENCE, deviceEmptyAt). Before 2026-12-20 the holder sent only in the moments when no message of a
+-- device was unacknowledged (the rotation test of the chat: 25 seconds without sending or reading).
+testFenceDeviceStream :: HasTestEnv => IO ()
+testFenceDeviceStream =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        (aId, bId, d1, d2) <- runRight $ do
+          (aId, bId) <- makeConnection a1 b
+          (d1, d2) <- makeConnection a1 a2
+          setDeviceConnection a1 d2
+          setDeviceConnection a2 d1
+          exchangeGreetings a1 bId b aId
+          pure (aId, bId, d1, d2)
+        -- a message from the other device every 1.5 s, acknowledged 1.3 s after it came
+        sender <- async $ forM_ ([1 .. 16] :: [Int]) $ \i -> runRight_ (void $ sendDeviceMessage a2 d1 SMP.noMsgFlags ("device " <> bshow i)) >> threadDelay 1500000
+        let handle sent = pGet a1 >>= \case
+              ("", c, AEvt SAEConn (Msg' mId _ _)) | c == d2 -> threadDelay 1300000 >> runRight_ (ackMessage a1 d2 mId Nothing) >> pure sent
+              ("", c, AEvt SAEConn (A.SENT _ _)) | c == bId -> pure (sent + 1)
+              _ -> pure sent
+            until_ n sent = when (sent < n) $ handle sent >>= until_ n
+        -- the stream runs: the messages of the other device come, one is unacknowledged most of the time
+        _ <- timeout 4000000 $ until_ (1 :: Int) 0
+        runRight_ $ forM_ ([1 .. 4] :: [Int]) $ \i -> void $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags ("to the peer " <> bshow i)
+        r <- timeout 12000000 $ until_ 4 0
+        cancel sender
+        r `shouldBe` Just ()
+        forM_ ([1 .. 4] :: [Int]) $ \i -> get b >>= \case
+          ("", c, Msg' mId _ body) | c == aId -> (body `shouldBe` ("to the peer " <> bshow i)) >> runRight_ (ackMessage b aId mId Nothing)
+          t -> expectationFailure $ "unexpected event " <> show t
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =
   withAgent 1 aCfg initAgentServers testDB $ \a1 ->

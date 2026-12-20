@@ -3601,8 +3601,13 @@ synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchroni
 ackQueueMessage :: AgentClient -> RcvQueue -> SMP.MsgId -> AM (Maybe ATransmission)
 ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvId, rcvSwchStatus} srvMsgId = do
   incSMPServerStat c userId server ackAttempts
+  sentAt <- liftIO getFenceTime
   tryAllErrors (sendAck c rq srvMsgId) >>= \case
-    Right drained -> deviceAcked >> sendMsgNtf ackMsgs (drained && rcvSwchStatus == Just RSReceivedQEND)
+    Right drained -> do
+      -- the router answered OK: the queue was empty (R-FENCE, deviceEmptyAt), only for the queues of the devices
+      when drained $ liftIO getFenceTime >>= \answeredAt -> atomically $ whenM (TM.member (server, rcvId) (deviceUnacked c)) $ TM.insert (server, rcvId) (sentAt, answeredAt) (deviceEmptyAt c)
+      deviceAcked
+      sendMsgNtf ackMsgs (drained && rcvSwchStatus == Just RSReceivedQEND)
     Left (SMP _ SMP.NO_MSG) -> deviceAcked >> sendMsgNtf ackNoMsgErrs False
     Left e -> do
       unless (temporaryOrHostError e) $ incSMPServerStat c userId server ackOtherErrs

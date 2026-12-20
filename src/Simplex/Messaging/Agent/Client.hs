@@ -441,7 +441,11 @@ data AgentClient = AgentClient
     rcvDone :: TVar Int,
     -- the messages from the other devices that are not acknowledged, and how many were acknowledged
     deviceUnacked :: TMap (SMPServer, SMP.RecipientId) SMP.MsgId,
-    deviceAckSeq :: TVar Int
+    deviceAckSeq :: TVar Int,
+    -- | R-FENCE: the last acknowledgement of a message of a device that the router answered with OK, the queue was
+    -- empty (the time before it was sent, and of the answer): a message on the queue after it came to the router
+    -- after it, as a confirmation of the session.
+    deviceEmptyAt :: TMap (SMPServer, SMP.RecipientId) (FenceTime, FenceTime)
   }
 
 data SMPConnectedClient = SMPConnectedClient
@@ -619,6 +623,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   rcvDone <- newTVarIO 0
   deviceUnacked <- TM.emptyIO
   deviceAckSeq <- newTVarIO 0
+  deviceEmptyAt <- TM.emptyIO
   return
     AgentClient
       { acThread,
@@ -680,7 +685,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         rcvBusy,
         rcvDone,
         deviceUnacked,
-        deviceAckSeq
+        deviceAckSeq,
+        deviceEmptyAt
       }
 
 slowNetworkConfig :: NetworkConfig -> NetworkConfig
@@ -2114,7 +2120,7 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
           if fenceOpen cfg now confs
-            then ifM (quiet rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (unackedWhy rqs >>= why >> pure False)
+            then ifM (quiet cfg rqs) ((\now' -> fenceOpen cfg now' confs) <$> getFenceTime) (unackedWhy rqs >>= why >> pure False)
             else
               if ping
                 then do
@@ -2125,26 +2131,36 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
     -- of a takeover, only after that), and what was received before is processed.
     -- The router can deliver the next message in its response to the acknowledgement, while this waits:
     -- then it waits again.
-    quiet rqs = go (3 :: Int)
+    -- A queue that the router confirmed empty in the fence interval (its answer to an acknowledgement) is not waited
+    -- for: what came on it after came to the router after the answer, as for a confirmed session, and a device that
+    -- takes a connection by force holds it only when its notice aged by more than the interval. Without it a holder
+    -- that gets messages from the devices all the time could not send or read (a message of some device was always
+    -- unacknowledged: the rotation test of the chat, 25 seconds).
+    quiet cfg rqs = do
+      now <- liftIO getFenceTime
+      empties <- readTVarIO $ deviceEmptyAt c
+      let covered k = maybe False (confirmedLive cfg now) (M.lookup k empties)
+          keys = S.filter (not . covered) allKeys
+      if S.null keys then pure True else go keys (3 :: Int)
       where
-        go 0 = pure False
-        go n =
-          (join <$> timeout 3000000 (atomically snapshot)) >>= \case
+        go _ 0 = pure False
+        go keys n =
+          (join <$> timeout 3000000 (atomically $ snapshot keys)) >>= \case
             Nothing -> pure False
             Just (acks, target) ->
               ifM
                 (maybe (pure True) drained target)
-                ( atomically (ifM unacked (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
+                ( atomically (ifM (unacked keys) (pure Nothing) (Just . (== acks) <$> readTVar (deviceAckSeq c))) >>= \case
                     Just True -> pure True
-                    Just False -> go (n - 1)
+                    Just False -> go keys (n - 1)
                     Nothing -> pure False
                 )
                 (pure False)
-        keys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
-        unacked = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
+        allKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs, Just (qConnId rq) /= fenceExcept]
+        unacked keys = any (`S.member` keys) . M.keys <$> readTVar (deviceUnacked c)
         -- the client acknowledges the messages of the devices: this waits for it, for a short time
-        snapshot =
-          ifM unacked (if fenceWaitRcv then retry else pure Nothing) $ do
+        snapshot keys =
+          ifM (unacked keys) (if fenceWaitRcv then retry else pure Nothing) $ do
             acks <- readTVar $ deviceAckSeq c
             target <- if fenceWaitRcv then Just <$> rcvTarget else pure Nothing
             pure $ Just (acks, target)
