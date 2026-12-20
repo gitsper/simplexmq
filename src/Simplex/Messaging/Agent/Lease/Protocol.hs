@@ -59,6 +59,9 @@ data LeaseMsg
   | -- | the sender took the connection without the device that had it, with this epoch (R-TAKEOVER): a device that
     -- holds the connection with an older epoch stops holding it when it reads this
     LMForced {connId :: ByteString, epoch :: Epoch}
+  | -- | the sender removed the receiving device from the profile: the receiving device stops holding all connections
+    -- of the user when it reads this, before it is acknowledged, and gives none
+    LMRemoved
   deriving (Eq, Show)
 
 instance Encoding LeaseMsg where
@@ -66,11 +69,13 @@ instance Encoding LeaseMsg where
     LMReq connId -> smpEncode ('R', connId)
     LMGrant connId epoch fe partNo parts part -> smpEncode ('G', connId, epoch, fe, partNo, parts, Tail part)
     LMForced connId epoch -> smpEncode ('F', connId, epoch)
+    LMRemoved -> smpEncode 'X'
   smpP =
     A.anyChar >>= \case
       'R' -> LMReq <$> smpP
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
       'F' -> LMForced <$> smpP <*> smpP
+      'X' -> pure LMRemoved
       _ -> fail "bad LeaseMsg"
 
 instance Encoding DeviceMsg where

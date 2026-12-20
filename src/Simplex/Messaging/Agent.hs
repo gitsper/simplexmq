@@ -117,6 +117,7 @@ module Simplex.Messaging.Agent
     takeConnectionForced,
     forgetDeviceConnection,
     setLeaseUserLeft,
+    sendDeviceRemoved,
     getConnsGrantedTo,
     abandonConnections,
     connectionLeases,
@@ -770,6 +771,11 @@ forgetDeviceConnection c connId = withAgentEnv c $ withStore' c (`setDeviceConnF
 -- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
 -- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
 -- fenced).
+-- | This device removes the device of this connection from the profile (or forgets it): the removal goes as a lease
+-- message, so that its agent processes it before it acknowledges it, whatever its client does (E8, #199 comment 513).
+sendDeviceRemoved :: AgentClient -> ConnId -> AE ()
+sendDeviceRemoved c deviceConnId = withAgentEnv c . void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMRemoved
+
 setLeaseUserLeft :: AgentClient -> UserId -> Bool -> AE ()
 setLeaseUserLeft c userId left = withAgentEnv c $ withStore' c $ \db -> setUserLeft db userId left
 
@@ -3437,6 +3443,13 @@ processLeaseMsg c deviceConn leaseMsg =
     LMForced {connId, epoch} ->
       -- also from a device that was removed: it may still run and have taken the connection
       whenM (sameUser connId) $ processForcedNotice c connId epoch
+    -- The device removed this one from the profile (or forgot it): before this message is acknowledged, this device
+    -- stops holding all connections of the user and gives none, and its forced takeovers that did not end stop
+    -- (abandonConnections). The client then gives away what waits, tells the devices what it left, and leaves.
+    LMRemoved -> do
+      connIds <- withStore' c (`getUserConnIdsAll` userId)
+      abandoned <- abandonConnections' c userId connIds
+      atomically $ writeTQueue (leaseQ c) ("", deviceConnId, AEvt SAEConn $ DEV_REMOVED abandoned)
   where
     -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
     -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time

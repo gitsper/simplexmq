@@ -31,6 +31,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDeviceConnForgotten,
     deviceConnForgotten,
     setUserLeft,
+    getUserConnIdsAll,
     getUnackedRcvMsgIds,
     userLeft,
     setConnGrantedTo,
@@ -362,6 +363,12 @@ setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgot
 getUnackedRcvMsgIds :: DB.Connection -> ConnId -> IO [Int64]
 getUnackedRcvMsgIds db connId =
   map fromOnly <$> DB.query db "SELECT internal_id FROM rcv_messages WHERE conn_id = ? AND user_ack = 0 ORDER BY internal_id" (Only connId)
+
+-- | All connections of the user but the connections to the devices (one of them is locked when this is used, in the
+-- processing of a lease message).
+getUserConnIdsAll :: DB.Connection -> UserId -> IO [ConnId]
+getUserConnIdsAll db userId =
+  map fromOnly <$> DB.query db "SELECT conn_id FROM connections WHERE user_id = ? AND deleted = 0 AND conn_id NOT IN (SELECT conn_id FROM device_conns)" (Only userId)
 
 setUserLeft :: DB.Connection -> Int64 -> Bool -> IO ()
 setUserLeft db userId left

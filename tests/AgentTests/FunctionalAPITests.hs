@@ -574,6 +574,7 @@ functionalAPITests ps = do
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
+    it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4013,6 +4014,32 @@ testFenceDeviceStream =
 -- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
 -- devices it cannot be fenced). The device that gave the connection finds it among the connections given to that device,
 -- and takes it by force when it learns that the device left.
+-- | The removal is a lease message: the agent of the removed device stops holding all connections of the user when it
+-- reads it, before it is acknowledged, whatever its client does (E8, #199 comment 513: a slow client went on writing
+-- after the other device took the connections). The client learns what was abandoned (DEV_REMOVED).
+testRemovedStopsAtOnce :: HasTestEnv => IO ()
+testRemovedStopsAtOnce = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  setDeviceConnection a1 d2
+  setDeviceConnection a2 d1
+  exchangeGreetings a1 bId b aId
+  sendDeviceRemoved a2 d1
+  untilRemoved a1 d2 bId
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ holds `shouldBe` False
+  -- a device that left accepts no grants
+  [] <- abandonConnections a1 1 []
+  pure ()
+  where
+    untilRemoved :: AgentClient -> ConnId -> ConnId -> ExceptT AgentErrorType IO ()
+    untilRemoved c d connId = liftIO (timeout 10000000 loop) >>= maybe (liftIO $ expectationFailure "no DEV_REMOVED in 10 seconds") pure
+      where
+        loop = liftIO (pGet c) >>= \case
+          ("", c', AEvt SAEConn (DEV_REMOVED cs)) | c' == d -> liftIO $ cs `shouldBe` [connId]
+          _ -> loop
+
 testDeviceMsgAckedEarly :: HasTestEnv => IO ()
 testDeviceMsgAckedEarly =
   withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
@@ -4077,11 +4104,10 @@ testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   getL a1 d2 ##> ("", bId, LEASE False)
   -- no END here: the second device does not subscribe the queues
   liftIO $ threadDelay 2000000
-  ConnLease {holds = holds2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
-  liftIO $ holds2 `shouldBe` False
+  -- the grant was rejected: the snapshot was not imported, the second device does not have the connection
   log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
   liftIO $ map logEvent log2 `shouldBe` [LLRejected]
-  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
+  Left (CONN NOT_FOUND _) <- tryError $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "not sent"
   -- the first device gave it to the device that left: it takes it by force
   granted <- getConnsGrantedTo a1 d2
   liftIO $ granted `shouldBe` [bId]

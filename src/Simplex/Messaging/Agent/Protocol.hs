@@ -433,6 +433,9 @@ data AEvent (e :: AEntity) where
   RSYNC :: RatchetSyncState -> Maybe AgentCryptoError -> ConnectionStats -> AEvent AEConn
   -- | this device now holds the connection (True), or gave it to another device of the user (False)
   LEASE :: Bool -> AEvent AEConn
+  -- | the device of this connection removed this device from the profile: this device stopped holding these
+  -- connections of the user when it read it (and all others of the user that it held)
+  DEV_REMOVED :: [ConnId] -> AEvent AEConn
   SENT :: AgentMsgId -> Maybe SMPServer -> AEvent AEConn
   MWARN :: AgentMsgId -> AgentErrorType -> AEvent AEConn
   MERR :: AgentMsgId -> AgentErrorType -> AEvent AEConn
@@ -519,6 +522,7 @@ data AEventTag (e :: AEntity) where
   SWITCH_ :: AEventTag AEConn
   RSYNC_ :: AEventTag AEConn
   LEASE_ :: AEventTag AEConn
+  DEV_REMOVED_ :: AEventTag AEConn
   SENT_ :: AEventTag AEConn
   MWARN_ :: AEventTag AEConn
   MERR_ :: AEventTag AEConn
@@ -587,6 +591,7 @@ aEventTag = \case
   SWITCH {} -> SWITCH_
   RSYNC {} -> RSYNC_
   LEASE {} -> LEASE_
+  DEV_REMOVED {} -> DEV_REMOVED_
   SENT {} -> SENT_
   MWARN {} -> MWARN_
   MERR {} -> MERR_
