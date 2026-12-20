@@ -4623,8 +4623,18 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
               -- (R-FENCE) waits only for what the agent did not read. The lease messages in it are processed before
               -- this, as before. The client gets what it did not acknowledge from the store when the agent starts
               -- (redeliverDeviceMsgs), and its acknowledgement does not go to the router (ackMessage').
+              -- Not through the queue of commands: its worker also runs the other commands of the connection, and the
+              -- fence of the holder waits for this acknowledgement (with the agent of core/u, 2026-12-20: seconds).
+              -- In its own thread, under the lock of the connection (after this processing); when it fails it goes
+              -- to the queue of commands, and when that is lost too the router delivers the message again, and it is
+              -- acknowledged then (the duplicate of a device message).
               ackDevice :: AM ACKd
-              ackDevice = ifM (withStore' c (`connIsDevice` connId)) ack (pure ACKPending)
+              ackDevice = ifM (withStore' c (`connIsDevice` connId)) (ackSoon $> ACKd) (pure ACKPending)
+              ackSoon :: AM ()
+              ackSoon = void . lift . forkIO $
+                tryAllErrors' (withConnLock c connId "ackDevice" $ ackQueueMessage c rq srvMsgId) >>= \case
+                  Right t_ -> forM_ t_ $ atomically . writeTBQueue subQ
+                  Left _ -> void . tryAllErrors' $ enqueueCmd (ICAck rId srvMsgId)
               ackDel :: InternalId -> AM ACKd
               ackDel aId = enqueueCmd (ICAckDel rId srvMsgId aId) $> ACKd
               handleNotifyAck :: AM ACKd -> AM ACKd
