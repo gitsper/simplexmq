@@ -31,6 +31,8 @@ module Simplex.Messaging.Agent.Client
     newAgentClient,
     withConnLock,
     withConnLocks,
+    diagLog,
+    diagId,
     withInvLock,
     withLockMap,
     withLocksMap,
@@ -239,7 +241,7 @@ import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding
-import Data.Time (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.System (getSystemTime)
 import Data.Word (Word16, Word32)
 import qualified Data.X509.Validation as XV
@@ -439,6 +441,7 @@ data AgentClient = AgentClient
     -- the lease fence: whether a batch of received transmissions is being processed and how many were processed,
     rcvBusy :: TVar Bool,
     rcvDone :: TVar Int,
+    rcvAt :: TVar Text,
     -- the messages from the other devices that are not acknowledged, and how many were acknowledged
     deviceUnacked :: TMap (SMPServer, SMP.RecipientId) SMP.MsgId,
     deviceAckSeq :: TVar Int,
@@ -621,6 +624,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   srvStatsStartedAt <- newTVarIO currentTs
   rcvBusy <- newTVarIO False
   rcvDone <- newTVarIO 0
+  rcvAt <- newTVarIO "idle"
   deviceUnacked <- TM.emptyIO
   deviceAckSeq <- newTVarIO 0
   deviceEmptyAt <- TM.emptyIO
@@ -684,6 +688,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         srvStatsStartedAt,
         rcvBusy,
         rcvDone,
+        rcvAt,
         deviceUnacked,
         deviceAckSeq,
         deviceEmptyAt
@@ -1170,7 +1175,31 @@ withConnLock c connId name = ExceptT . withConnLock' c connId name . runExceptT
 
 withConnLock' :: AgentClient -> ConnId -> Text -> AM' a -> AM' a
 withConnLock' _ "" _ = id
-withConnLock' AgentClient {connLocks} connId name = withLockMap connLocks connId name
+withConnLock' c@AgentClient {connLocks} connId name = \a -> do
+  l <- liftIO $ getMapLock connLocks connId
+  E.bracket (liftIO $ acquire l) (liftIO . release l) (const a)
+  where
+    acquire l = do
+      t0 <- getCurrentTime
+      holder_ <- atomically $ (Nothing <$ putTMVar l name) `orElse` (Just <$> readTMVar l)
+      forM_ holder_ $ \holder -> do
+        atomically $ putTMVar l name
+        w <- (`diffUTCTime` t0) <$> getCurrentTime
+        when (w > 0.2) $ diagLog c $ "lock wait " <> tshow w <> " " <> name <> " conn " <> diagId connId <> " behind " <> holder
+      getCurrentTime
+    release l t0 = do
+      void . atomically $ takeTMVar l
+      h <- (`diffUTCTime` t0) <$> getCurrentTime
+      when (h > 0.5) $ diagLog c $ "lock held " <> tshow h <> " " <> name <> " conn " <> diagId connId
+
+diagId :: ByteString -> Text
+diagId = decodeLatin1 . B64.encode
+
+-- | E9 diagnostics, appended to e9-diag.log in the current directory.
+diagLog :: MonadIO m => AgentClient -> Text -> m ()
+diagLog AgentClient {clientId} s = liftIO $ do
+  ts <- getCurrentTime
+  B.appendFile "e9-diag.log" $ encodeUtf8 $ tshow ts <> " (" <> tshow clientId <> ") " <> s <> "\n"
 {-# INLINE withConnLock' #-}
 
 withInvLock :: AgentClient -> ByteString -> Text -> AM a -> AM a
@@ -1182,7 +1211,7 @@ withInvLock' AgentClient {invLocks} = withLockMap invLocks
 {-# INLINE withInvLock' #-}
 
 withConnLocks :: AgentClient -> Set ConnId -> Text -> AM' a -> AM' a
-withConnLocks AgentClient {connLocks} = withLocksMap connLocks
+withConnLocks c connIds name a = foldr (\connId -> withConnLock' c connId name) a (S.toList connIds)
 {-# INLINE withConnLocks #-}
 
 withLockMap :: (Ord k, MonadUnliftIO m) => TMap k Lock -> k -> Text -> m a -> m a
@@ -2169,7 +2198,15 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           queued <- lengthTBQueue $ msgQ c
           busy <- readTVar $ rcvBusy c
           pure $ done + fromIntegral queued + (if busy then 1 else 0)
-        drained target = isJust <$> timeout 5000000 (atomically $ readTVar (rcvDone c) >>= \done -> when (done < target) retry)
+        drained target = do
+          t0 <- getCurrentTime
+          r <- isJust <$> timeout 5000000 (atomically $ readTVar (rcvDone c) >>= \done -> when (done < target) retry)
+          unless r $ do
+            (done, at, q, sq) <- atomically $ (,,,) <$> readTVar (rcvDone c) <*> readTVar (rcvAt c) <*> lengthTBQueue (msgQ c) <*> lengthTBQueue (subQ c)
+            diagLog c $ "not drained: target " <> tshow target <> " done " <> tshow done <> " msgQ " <> tshow q <> " subQ " <> tshow sq <> " rcv at " <> at
+          w <- (`diffUTCTime` t0) <$> getCurrentTime
+          when (r && w > 1) $ diagLog c $ "drained after " <> tshow w
+          pure r
 
 -- | The receive queues of the device connections. Nothing when a device connection has none: it cannot be confirmed.
 deviceQueues :: AgentClient -> [ConnId] -> AM' (Maybe [RcvQueueSub])
