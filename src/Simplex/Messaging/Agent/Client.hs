@@ -385,6 +385,9 @@ data AgentClient = AgentClient
     leaseSentMsgs :: TVar (Set (ConnId, Int64)),
     -- why the fence was closed when it was checked last (for the lease log)
     leaseFenceWhy :: TVar Text,
+    -- | R-FENCE: the confirmations that the last full check of a set of device queues used, with the sessions: the
+    -- fence stays open until the earliest of them ends, without waiting again (E8, #199 comment 519)
+    leaseFenceOk :: TMap (Set (SMPServer, SMP.RecipientId)) ([SessionId], [(FenceTime, FenceTime)]),
     msgQ :: TBQueue (ServerTransmissionBatch SMPVersion ErrorType BrokerMsg),
     smpServers :: TMap UserId (UserServers 'PSMP),
     smpClients :: TMap SMPTransportSession SMPClientVar,
@@ -580,6 +583,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
+  leaseFenceOk <- TM.emptyIO
   msgQ <- newTBQueueIO qSize
   smpServers <- newTVarIO $ M.map mkUserServers smp
   smpClients <- TM.emptyIO
@@ -638,6 +642,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
+        leaseFenceOk,
         msgQ,
         smpServers,
         smpClients,
@@ -2116,6 +2121,13 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
           why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> False
         Just smps -> do
           now <- getFenceTime
+          let fenceKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs]
+              sessIds = map (sessionId . thParams) smps
+          -- the window of the last full check is not over: the fence is open (every send checks it again)
+          TM.lookupIO fenceKeys (leaseFenceOk c) >>= \case
+            Just (sIds, used) | sIds == sessIds && not (null used) && all (confirmedLive cfg now) used -> pure True
+            _ -> fullCheck cfg rqs ping smps now fenceKeys sessIds
+    fullCheck cfg rqs ping smps now fenceKeys sessIds = do
           -- the confirmations are read before the wait for what was received: all that the routers sent
           -- before their answers is in the queue by then
           confs <- atomically $ mapM clientLastConfirmed smps
@@ -2124,7 +2136,13 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept} deviceConnId
               quiet cfg rqs >>= \case
                 -- the window ends with the earliest of the confirmations it used: the sessions' and the empty
                 -- queues' (E8, #199 comment 519)
-                Right oks -> (\now' -> fenceOpen cfg now' confs && all (confirmedLive cfg now') oks) <$> getFenceTime
+                Right oks -> do
+                  now' <- getFenceTime
+                  let open = fenceOpen cfg now' confs && all (confirmedLive cfg now') oks
+                  -- only a check of all the queues, after the wait for what was received, opens it for the others
+                  when (open && fenceWaitRcv && isNothing fenceExcept) $
+                    atomically $ TM.insert fenceKeys (sessIds, catMaybes confs <> oks) (leaseFenceOk c)
+                  pure open
                 -- the step of the wait that failed, for the log
                 Left step -> unackedWhy rqs >>= \u -> why (u <> " [" <> step <> "]") >> pure False
             else
