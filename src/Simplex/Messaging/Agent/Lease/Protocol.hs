@@ -62,6 +62,10 @@ data LeaseMsg
   | -- | the sender removed the receiving device from the profile: the receiving device stops holding all connections
     -- of the user when it reads this, before it is acknowledged, and gives none
     LMRemoved
+  | -- | the sender confirmed the receiving device (the user confirmed it on both): until a device has this from
+    -- every device that it confirmed, it does not ask for connections or take one by force (E8, #199 comment 521,
+    -- (b'): a notice of a device that the other device did not confirm yet is dropped there)
+    LMConfirmed
   deriving (Eq, Show)
 
 instance Encoding LeaseMsg where
@@ -70,12 +74,14 @@ instance Encoding LeaseMsg where
     LMGrant connId epoch fe partNo parts part -> smpEncode ('G', connId, epoch, fe, partNo, parts, Tail part)
     LMForced connId epoch -> smpEncode ('F', connId, epoch)
     LMRemoved -> smpEncode 'X'
+    LMConfirmed -> smpEncode 'K'
   smpP =
     A.anyChar >>= \case
       'R' -> LMReq <$> smpP
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
       'F' -> LMForced <$> smpP <*> smpP
       'X' -> pure LMRemoved
+      'K' -> pure LMConfirmed
       _ -> fail "bad LeaseMsg"
 
 instance Encoding DeviceMsg where

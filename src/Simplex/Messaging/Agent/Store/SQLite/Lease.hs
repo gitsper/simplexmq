@@ -28,6 +28,8 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getDeviceConnIds,
     getUserDeviceConnIds,
     getUserMemberDeviceConnIds,
+    setDevicePeerConfirmed,
+    userDevicesConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
     setUserLeft,
@@ -93,7 +95,8 @@ schemaMigrations =
     ("l20261218_lease_log", l20261218_lease_log, Just down_l20261218_lease_log),
     ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices),
     ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten),
-    ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left)
+    ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left),
+    ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -138,6 +141,20 @@ CREATE TABLE lease_users_left(
   user_id INTEGER NOT NULL PRIMARY KEY
 ) STRICT;
 ALTER TABLE conn_leases ADD COLUMN granted_to BLOB;
+|]
+
+-- | The other device confirmed this one (LMConfirmed). The devices that were confirmed before have it.
+l20261222_device_peer_confirmed :: Query
+l20261222_device_peer_confirmed =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN peer_confirmed INTEGER NOT NULL DEFAULT 0;
+UPDATE device_conns SET peer_confirmed = 1 WHERE lease_version > 0;
+|]
+
+down_l20261222_device_peer_confirmed :: Query
+down_l20261222_device_peer_confirmed =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN peer_confirmed;
 |]
 
 down_l20261221_lease_left :: Query
@@ -354,6 +371,23 @@ getUserMemberDeviceConnIds db userId =
       db
       "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND d.forgotten = 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? ORDER BY d.conn_id"
       (Only userId)
+
+-- | The other device confirmed this one (see l20261222_device_peer_confirmed): it records this also when this device
+-- did not confirm it yet.
+setDevicePeerConfirmed :: DB.Connection -> ConnId -> IO ()
+setDevicePeerConfirmed db connId =
+  DB.execute db "INSERT INTO device_conns (conn_id, lease_version, peer_confirmed) VALUES (?, 0, 1) ON CONFLICT (conn_id) DO UPDATE SET peer_confirmed = 1" (Only connId)
+
+-- | Every device of the user that this device confirmed (and did not forget) confirmed this device too.
+userDevicesConfirmed :: DB.Connection -> UserId -> IO Bool
+userDevicesConfirmed db userId =
+  null
+    <$> ( DB.query
+            db
+            "SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND d.forgotten = 0 AND d.peer_confirmed = 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? LIMIT 1"
+            (Only userId) ::
+            IO [Only Int]
+        )
 
 -- | The device was forgotten or removed (see l20261220_device_forgotten).
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
