@@ -2248,14 +2248,21 @@ pingSessions = void . mapConcurrently confirm . nubBy sameSession
   where
     confirm smp = do
       t0 <- getFenceTime
+      ts <- getCurrentTime
       runExceptT (pingSMP smp NRMBackground) >>= \case
         -- the confirmation is recorded after the messages received with the answer are in the queue
         Right () -> void $ timeout 2000000 $ atomically $ clientLastConfirmed smp >>= \conf -> unless (maybe False ((>= t0) . fst) conf) retry
-        -- The router did not answer: the connection can be dead without being closed (the network of the device
-        -- changed, or it slept). The client gives such a connection up after 15 minutes or more, and the fence
-        -- stays closed until then: it is closed here, and the agent connects and subscribes again.
+        -- The router did not answer, and nothing else came from it: the connection can be dead without being closed
+        -- (the network of the device changed, or it slept). The client gives such a connection up after 15 minutes
+        -- or more, and the fence stays closed until then: it is closed here, and the agent connects and subscribes
+        -- again. A client that is busy with what it received (a device that starts with many messages waiting) is
+        -- not closed: its answer waits behind them, and a session closed then sent a message twice (the schedules
+        -- of the chat, seed 2, runs 153 to 157).
         Left e
-          | temporaryClientError e -> logWarn ("lease fence: closing the session that did not answer PING: " <> tshow e) >> closeProtocolClient smp
+          | temporaryClientError e ->
+              whenM (atomically $ clientSilentSince smp ts) $ do
+                logWarn $ "lease fence: closing the session that did not answer PING: " <> tshow e
+                closeProtocolClient smp
           | otherwise -> pure ()
     sameSession smp smp' = sessionId (thParams smp) == sessionId (thParams smp')
 
