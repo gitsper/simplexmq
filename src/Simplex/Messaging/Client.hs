@@ -38,6 +38,7 @@ module Simplex.Messaging.Client
     closeProtocolClient,
     protocolClientServer,
     clientLastConfirmed,
+    clientSilentSince,
     pingSMP,
     protocolClientServer',
     transportHost',
@@ -535,6 +536,12 @@ defaultSMPClientConfig =
 -- | When the last answered command of this client was sent and when the answer came.
 clientLastConfirmed :: ProtocolClient v err msg -> STM (Maybe (FenceTime, FenceTime))
 clientLastConfirmed = readTVar . lastConfirmed . client_
+
+-- | Nothing came from the server since the time, and nothing that came before waits to be processed: a client that
+-- is busy with what it received is not silent.
+clientSilentSince :: ProtocolClient v err msg -> UTCTime -> STM Bool
+clientSilentSince ProtocolClient {client_ = PClient {rcvQ, lastReceived}} t =
+  (&&) <$> ((< t) <$> readTVar lastReceived) <*> isEmptyTBQueue rcvQ
 
 data Request err msg = Request
   { corrId :: CorrId,
