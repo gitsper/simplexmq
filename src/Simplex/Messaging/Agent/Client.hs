@@ -2255,7 +2255,7 @@ pingSessions = void . mapConcurrently confirm . nubBy sameSession
         -- changed, or it slept). The client gives such a connection up after 15 minutes or more, and the fence
         -- stays closed until then: it is closed here, and the agent connects and subscribes again.
         Left e
-          | temporaryClientError e -> closeProtocolClient smp
+          | temporaryClientError e -> logWarn ("lease fence: closing the session that did not answer PING: " <> tshow e) >> closeProtocolClient smp
           | otherwise -> pure ()
     sameSession smp smp' = sessionId (thParams smp) == sessionId (thParams smp')
 
