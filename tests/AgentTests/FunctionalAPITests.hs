@@ -69,6 +69,8 @@ import AgentTests.ConnectionRequestTests (connReqData, queueAddr, testE2ERatchet
 import AgentTests.EqInstances ()
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Monad
+import qualified Network.Socket as N
+import qualified Network.Socket.ByteString as NB
 import Control.Monad.Except
 import Control.Monad.Reader
 import Crypto.Error (throwCryptoError)
@@ -573,6 +575,7 @@ functionalAPITests ps = do
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
+    it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
@@ -4048,6 +4051,69 @@ testFenceDeviceStream =
           t -> expectationFailure $ "unexpected event " <> show t
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
+-- | The connection of the holder to the router of a device connection stops answering without being closed (a
+-- phone that changes its network, a laptop after sleep): the fence cannot confirm the session. The holder must
+-- connect again at once, and send; it waited for the client to give the connection up, which takes 15 minutes
+-- or more (Kacper's phone, 2026-12-22, Vikunja #219: "refused:send fence (not confirmed)" until the app started again).
+testFenceDeadSession :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testFenceDeadSession ps@(t, ASType qsType _) =
+  withSmpServer ps . withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withFreezingProxy proxyPort testPort $ \freeze ->
+      withAgent 1 aCfg initAgentServers {smp = userServers [proxySrv]} testDB $ \a1 ->
+        withAgent 2 agentCfg initAgentServers {smp = userServers [testSMPServer2]} testDB2 $ \b ->
+          withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+            (aId, bId) <- runRight $ do
+              -- the queue of the first device for the second one is reached via the proxy
+              (d1, d2) <- makeConnection a1 a2
+              confirmDevices a1 d2 a2 d1
+              liftIO $ setProtocolServers a1 1 [noAuthSrvCfg testSMPServer2]
+              (aId, bId) <- makeConnection a1 b
+              exchangeGreetings a1 bId b aId
+              pure (aId, bId)
+            freeze
+            -- the last confirmation expires
+            threadDelay 2500000
+            mId <- runRight $ fst <$> A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "after the network changed"
+            let untilSent = pGet a1 >>= \case
+                  ("", c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> pure ()
+                  _ -> untilSent
+            timeout 25000000 untilSent >>= (`shouldBe` Just ())
+            let untilMsg = get b >>= \case
+                  ("", c, Msg' _ _ "after the network changed") | c == aId -> pure ()
+                  _ -> untilMsg
+            timeout 5000000 untilMsg >>= (`shouldBe` Just ())
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    proxyPort = testServerPort 7
+    proxySrv = SMPServer testHost proxyPort testKeyHash
+
+-- | A TCP proxy that, when told, stops passing the bytes of the connections made until then, in both directions and
+-- without closing them. The connections made after that work.
+withFreezingProxy :: N.ServiceName -> N.ServiceName -> (IO () -> IO a) -> IO a
+withFreezingProxy port target action = do
+  frozen <- newTVarIO (0 :: Int)
+  seqNo <- newTVarIO (0 :: Int)
+  let hints = N.defaultHints {N.addrSocketType = N.Stream}
+  addr : _ <- N.getAddrInfo (Just hints) (Just "localhost") (Just port)
+  bracket (N.openSocket addr) N.close $ \sock -> do
+    N.setSocketOption sock N.ReuseAddr 1
+    N.bind sock (N.addrAddress addr)
+    N.listen sock 16
+    let pipe n from to = do
+          bs <- NB.recv from 16384
+          unless (B.null bs) $ do
+            stopped <- (n <=) <$> readTVarIO frozen
+            unless stopped $ NB.sendAll to bs
+            pipe n from to
+        serve = forever $ do
+          (client, _) <- N.accept sock
+          n <- atomically $ stateTVar seqNo $ \i -> (i + 1, i + 1)
+          taddr : _ <- N.getAddrInfo (Just hints) (Just "localhost") (Just target)
+          server <- N.openSocket taddr
+          N.connect server (N.addrAddress taddr)
+          void $ forkIO $ void (tryAny $ pipe n client server `race_` pipe n server client) `finally` (N.close client >> N.close server)
+    withAsync serve $ \_ -> action (atomically $ readTVar seqNo >>= writeTVar frozen)
 
 -- | A device that left the profile (abandonConnections, on the notice of its removal) accepts no grant: its request was
 -- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
