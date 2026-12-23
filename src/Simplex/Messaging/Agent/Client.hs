@@ -2259,11 +2259,14 @@ pingSessions = void . mapConcurrently confirm . nubBy sameSession
         -- not closed: its answer waits behind them, and a session closed then sent a message twice (the schedules
         -- of the chat, seed 2, runs 153 to 157).
         Left e
-          | temporaryClientError e ->
-              whenM (atomically $ clientSilentSince smp ts) $ do
+          | temporaryClientError e -> do
+              silent <- atomically $ clientSilentSince smp ts
+              now <- getCurrentTime
+              appendFile "/project/dist-newstyle/fence-diag.log" $ "ping failed: " <> show e <> ", silent " <> show silent <> ", sent " <> show ts <> ", now " <> show now <> "\n"
+              when silent $ do
                 logWarn $ "lease fence: closing the session that did not answer PING: " <> tshow e
                 closeProtocolClient smp
-          | otherwise -> pure ()
+          | otherwise -> appendFile "/project/dist-newstyle/fence-diag.log" ("ping failed (not temporary): " <> show e <> "\n")
     sameSession smp smp' = sessionId (thParams smp) == sessionId (thParams smp')
 
 -- | Confirms the sessions of the device connections that were not confirmed for half of the interval.
