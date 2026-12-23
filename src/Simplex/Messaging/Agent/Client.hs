@@ -2256,8 +2256,7 @@ pingSessions = void . mapConcurrently confirm . nubBy sameSession
         -- (the network of the device changed, or it slept). The client gives such a connection up after 15 minutes
         -- or more, and the fence stays closed until then: it is closed here, and the agent connects and subscribes
         -- again. A client that is busy with what it received (a device that starts with many messages waiting) is
-        -- not closed: its answer waits behind them, and a session closed then sent a message twice (the schedules
-        -- of the chat, seed 2, runs 153 to 157).
+        -- not closed: its answer waits behind them, and its connection is alive.
         Left e
           | temporaryClientError e ->
               whenM (atomically $ clientSilentSince smp ts) $ do
