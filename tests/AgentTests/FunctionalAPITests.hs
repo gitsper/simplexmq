@@ -150,8 +150,9 @@ import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
-import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..))
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, setConnHolds)
+import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -568,6 +569,7 @@ functionalAPITests ps = do
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
+    it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100
     it "should keep the connections given to another device when the profile is deleted here" $ withSmpServer ps testDeleteUserAfterRelease
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
@@ -3876,6 +3878,72 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
+
+-- A message that was sent stays in the store until its receipt comes (or for 21 days), and it is part of the snapshot
+-- that a grant carries. The test prints what the snapshot grows by for each such message, gives the connection, and
+-- checks that a receipt that comes to the new holder is matched with the message that the other device sent.
+testGrantSize :: HasTestEnv => Int -> IO ()
+testGrantSize n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  (size0, tables0) <- liftIO $ snapshotSize a1 bId
+  -- the contact sends no receipts; it acknowledges the last message after the connection was given
+  forM_ ([1 .. n - 1] :: [Int]) $ \i -> do
+    _ <- send a1 d2 bId $ msg i
+    rId <- receive b "" aId $ msg i
+    ackMessage b aId rId Nothing
+  lastId <- send a1 d2 bId $ msg n
+  lastRId <- receive b "" aId $ msg n
+  (size, tables) <- liftIO $ snapshotSize a1 bId
+  let perMsg = fromIntegral (size - size0) / fromIntegral n :: Double
+  liftIO $ do
+    putStrLn $ "DIAG grant size: snapshot of " <> show size0 <> " bytes, " <> show size <> " bytes after " <> show n <> " messages without receipts: " <> show perMsg <> " bytes a message, " <> show ((size + grantPartSize - 1) `div` grantPartSize) <> " parts"
+    putStrLn $ "DIAG grant size before (table, rows, bytes): " <> show tables0
+    putStrLn $ "DIAG grant size after (table, rows, bytes): " <> show tables
+  requestConnection a2 1 bId
+  getL a1 d2 ##> ("", bId, LEASE False)
+  getL a2 d1 ##> ("", bId, LEASE True)
+  getL a1 d2 ##> ("", bId, END)
+  -- the receipt of a message that the first device sent comes to the second device
+  ackMessage b aId lastRId $ Just ""
+  rcptId <-
+    getL a2 d1 >>= \case
+      ("", cId, Rcvd' rcptId mId) | cId == bId && mId == lastId -> pure rcptId
+      r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+  ackMessage a2 bId rcptId Nothing
+  (_, tables') <- liftIO $ snapshotSize a2 bId
+  liftIO $ (subtract 1 <$> sndRows tables) `shouldBe` sndRows tables'
+  _ <- send a2 d1 bId "from the second device"
+  rId <- receive b "" aId "from the second device"
+  ackMessage b aId rId Nothing
+  _ <- send b "" aId "to the second device"
+  rId' <- receive a2 d1 bId "to the second device"
+  ackMessage a2 bId rId' Nothing
+  liftIO $ perMsg `shouldSatisfy` (< 400)
+  where
+    msg :: Int -> ByteString
+    msg i = "message " <> bshow i
+    sndRows tables = lookup "snd_messages" [(t, rows) | (t, rows, _) <- tables]
+    snapshotSize :: AgentClient -> ConnId -> IO (Int, [(T.Text, Int, Int)])
+    snapshotSize c connId =
+      withTransaction (store $ agentEnv c) (`exportConnSnapshot` connId) >>= \case
+        Right s@(ConnSnapshot _ _ _ _ ts) -> pure (B.length $ smpEncode s, [(t, length rs, B.length $ smpEncode st) | st@(SnapTable t _ rs) <- ts])
+        Left e -> expectationFailure ("snapshot: " <> show e) >> pure (0, [])
+    -- the next event, other than the events of the connection to the other device
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, _) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    send from fromDev conn body = do
+      (mId, _) <- A.sendMessage from conn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == conn && mId' == mId; _ -> False
+      pure mId
+    receive to toDev conn body =
+      getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == conn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
 
 -- The devices belong to one user (profile) of the agent. The second device is a device of user 1 of the first:
 -- it does not get a connection of user 2, and user 2 sends and receives whatever happens to the devices of user 1,
