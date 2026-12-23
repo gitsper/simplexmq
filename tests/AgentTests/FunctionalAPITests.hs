@@ -577,6 +577,7 @@ functionalAPITests ps = do
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
+    it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
 #endif
@@ -4222,6 +4223,53 @@ testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
       get c >>= \case
         ("", cId, A.SENT _ _) | cId == deviceConn -> getL c deviceConn
         r -> pure r
+
+testReclaimGrant :: HasTestEnv => IO ()
+testReclaimGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- The second device left: it deleted its queue at the router, so the grant cannot be delivered. A device that
+  -- only stopped would not do: the router accepts the grant for it, and a grant that was sent is not taken back.
+  deleteConnection a2 d1
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  grantNotSent a1 d2 bId
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  -- the first device deletes the connection to the device that left: it has the connection again
+  deleteConnection a1 d2
+  ConnLease {holds, epoch} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ (holds, epochN epoch) `shouldBe` (True, 2)
+  getL a1 d2 ##> ("", bId, LEASE True)
+  log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  liftIO $ map logEvent log1 `shouldBe` [LLGranted, LLForced]
+  -- with the ratchet of the grant: the peer reads what it sends, and it reads the peer
+  sendRecv a1 d2 bId b "" aId "after the grant came back"
+  sendRecv b "" aId a1 d2 bId "to the first device"
+  where
+    -- the connection is given and the router refused the grant: the two events come from different threads
+    grantNotSent :: AgentClient -> ConnId -> ConnId -> ExceptT AgentErrorType IO ()
+    grantNotSent c d connId = liftIO (timeout 10000000 $ loop False False) >>= maybe (liftIO $ expectationFailure "the grant was not refused in 10 seconds") pure
+      where
+        loop True True = pure ()
+        loop given refused =
+          get c >>= \case
+            ("", cId, LEASE False) | cId == connId -> loop True refused
+            ("", cId, MERR _ (SMP _ AUTH)) | cId == d -> loop given True
+            r -> expectationFailure $ "unexpected event: " <> show r
+    -- a grant in more than one part is refused once for each part
+    getL c deviceConn =
+      get c >>= \case
+        ("", cId, MERR _ (SMP _ AUTH)) | cId == deviceConn -> getL c deviceConn
+        r -> pure r
+    sendRecv from fromDev fromConn to toDev toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL to toDev >>= \case
+        ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
+        r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
+      ackMessage to toConn rId Nothing
 
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =
