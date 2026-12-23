@@ -11,8 +11,10 @@ import AgentTests.SQLiteTests
 import Control.Exception (bracket)
 import Control.Monad
 import Data.ByteString.Char8 (ByteString)
+import Data.Int (Int64)
 import Data.List (elemIndex)
 import Data.Text (Text)
+import Data.Time.Clock (UTCTime)
 import Database.SQLite.Simple (Only (..), SQLData (..))
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Agent.Store
@@ -29,6 +31,7 @@ snapshotTests :: Spec
 snapshotTests = do
   it "should cover every table that refers to a connection" testTablesCovered
   it "should move a connection to another database" testExportImport
+  it "should move the messages that wait for receipts without the values that only sending reads" testDeliveredMsgs
   it "should refuse a snapshot with different columns" testColumnsMismatch
   it "should drop the ratchet and keep the connection" testDropRatchet
 
@@ -63,8 +66,8 @@ populate st = withTransaction st $ \db -> do
   DB.execute db "INSERT INTO commands (conn_id, host, port, corr_id, command_tag, command) VALUES (?, 'smp.simplex.im', '5223', ?, ?, ?)" (connId, SQLBlob "1", SQLBlob "TAG", SQLBlob "cmd")
 
 -- the snapshot without the IDs that are local to a database
-normalized :: ConnSnapshot -> ([ByteString], [SnapTable])
-normalized ConnSnapshot {sndBodies, tables} = (map snd sndBodies, map blank tables)
+normalized :: ConnSnapshot -> ([ByteString], [SnapTable], [(Int64, Int64, UTCTime, ByteString)])
+normalized ConnSnapshot {sndBodies, tables, sndDelivered} = (map snd sndBodies, map blank tables, sndDelivered)
   where
     blank t@SnapTable {table, columns, rows}
       | table == "snd_messages", Just i <- elemIndex "snd_message_body_id" columns =
@@ -101,6 +104,37 @@ testExportImport = withStores $ \a b -> do
   [Only (n :: Int)] <- withTransaction b (`DB.query_` "SELECT count(*) FROM snd_message_bodies")
   n `shouldBe` 2
   withTransaction b (`exportConnSnapshot` "no such connection") `shouldReturn` Left SEConnNotFound
+
+-- A message that was delivered and has no receipt is moved in the short form (version 2), and the importing database
+-- has the same values in the columns that a receipt and the expiration read.
+testDeliveredMsgs :: IO ()
+testDeliveredMsgs = withStores $ \a b -> do
+  populate a
+  let connId = "conn1" :: ConnId
+  Right ConnSnapshot {version = v1, sndDelivered = ds1} <- withTransaction a (`exportConnSnapshot` connId)
+  (v1, length ds1) `shouldBe` (1, 0)
+  -- as deleteSndMsgDelivery leaves a message that waits for its receipt
+  withTransaction a $ \db -> do
+    DB.execute db "DELETE FROM snd_message_deliveries WHERE conn_id = ?" (Only connId)
+    DB.execute db "UPDATE messages SET msg_body = x'' WHERE conn_id = ? AND internal_id = 2" (Only connId)
+    DB.execute db "UPDATE snd_messages SET snd_message_body_id = NULL WHERE conn_id = ?" (Only connId)
+  rows <- withTransaction a (`sndRows` connId)
+  length rows `shouldBe` 1
+  Right s@ConnSnapshot {version = v2, sndDelivered = ds2, tables = ts} <- withTransaction a (`exportConnSnapshot` connId)
+  (v2, [(msgId, sndId, hash) | (msgId, sndId, _, hash) <- ds2]) `shouldBe` (2, [(2, 1, "snd_hash_1")])
+  [(table, length rs) | SnapTable {table, rows = rs} <- ts, table `elem` ["messages", "snd_messages"]] `shouldBe` [("messages", 1), ("snd_messages", 0)]
+  smpDecode (smpEncode s) `shouldBe` Right s
+  Right () <- withTransaction b $ \db -> importConnSnapshot db 1 s
+  withTransaction b (`sndRows` connId) `shouldReturn` rows
+  Right s' <- withTransaction b (`exportConnSnapshot` connId)
+  normalized s' `shouldBe` normalized s
+  where
+    sndRows :: DB.Connection -> ConnId -> IO [[SQLData]]
+    sndRows db connId =
+      DB.query
+        db
+        "SELECT m.internal_id, m.internal_ts, m.internal_rcv_id, m.internal_snd_id, m.msg_type, m.msg_body, s.internal_snd_id, s.internal_id, s.internal_hash, s.rcpt_internal_id, s.rcpt_status, s.msg_encrypt_key, s.padded_msg_len, s.snd_message_body_id FROM snd_messages s JOIN messages m ON m.conn_id = s.conn_id AND m.internal_id = s.internal_id WHERE s.conn_id = ? ORDER BY s.internal_snd_id"
+        (Only connId)
 
 testColumnsMismatch :: IO ()
 testColumnsMismatch = withStores $ \a b -> do

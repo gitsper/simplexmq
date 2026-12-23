@@ -569,7 +569,8 @@ functionalAPITests ps = do
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
-    it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100
+    it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
+    it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
     it "should keep the connections given to another device when the profile is deleted here" $ withSmpServer ps testDeleteUserAfterRelease
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
@@ -3882,13 +3883,16 @@ testRequestConnection = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
 -- A message that was sent stays in the store until its receipt comes (or for 21 days), and it is part of the snapshot
 -- that a grant carries. The test prints what the snapshot grows by for each such message, gives the connection, and
 -- checks that a receipt that comes to the new holder is matched with the message that the other device sent.
-testGrantSize :: HasTestEnv => Int -> IO ()
-testGrantSize n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+-- The first n messages are sent. The other messages are not sent: their rows are written to the store of the first
+-- device as copies of the rows of the last message that was sent, with IDs that the connection does not reach.
+-- The router of the tests keeps 4 messages of a queue: a grant of more parts waits for the device that reads it.
+testGrantSize :: HasTestEnv => Int -> Int -> IO ()
+testGrantSize n notSent = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b
   (d1, d2) <- makeConnection a1 a2
   confirmDevices a1 d2 a2 d1
   exchangeGreetings a1 bId b aId
-  (size0, tables0) <- liftIO $ snapshotSize a1 bId
+  (size0, tables0, delivered0) <- liftIO $ snapshotSize a1 bId
   -- the contact sends no receipts; it acknowledges the last message after the connection was given
   forM_ ([1 .. n - 1] :: [Int]) $ \i -> do
     _ <- send a1 d2 bId $ msg i
@@ -3896,16 +3900,29 @@ testGrantSize n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
     ackMessage b aId rId Nothing
   lastId <- send a1 d2 bId $ msg n
   lastRId <- receive b "" aId $ msg n
-  (size, tables) <- liftIO $ snapshotSize a1 bId
-  let perMsg = fromIntegral (size - size0) / fromIntegral n :: Double
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db ->
+    forM_ ([1 .. notSent] :: [Int]) $ \i -> do
+      let msgId = 1000000 + fromIntegral i :: Int64
+      DB.execute
+        db
+        "INSERT INTO messages (conn_id, internal_id, internal_ts, internal_snd_id, msg_type, msg_flags, msg_body, pq_encryption) SELECT conn_id, ?, internal_ts, ?, msg_type, msg_flags, msg_body, pq_encryption FROM messages WHERE conn_id = ? AND internal_id = ?"
+        (msgId, msgId, bId, lastId)
+      DB.execute
+        db
+        "INSERT INTO snd_messages (conn_id, internal_snd_id, internal_id, internal_hash, previous_msg_hash) SELECT conn_id, ?, ?, internal_hash, previous_msg_hash FROM snd_messages WHERE conn_id = ? AND internal_id = ?"
+        (msgId, msgId, bId, lastId)
+  (size, tables, delivered) <- liftIO $ snapshotSize a1 bId
+  let perMsg = fromIntegral (size - size0) / fromIntegral (n + notSent) :: Double
   liftIO $ do
-    putStrLn $ "DIAG grant size: snapshot of " <> show size0 <> " bytes, " <> show size <> " bytes after " <> show n <> " messages without receipts: " <> show perMsg <> " bytes a message, " <> show ((size + grantPartSize - 1) `div` grantPartSize) <> " parts"
-    putStrLn $ "DIAG grant size before (table, rows, bytes): " <> show tables0
-    putStrLn $ "DIAG grant size after (table, rows, bytes): " <> show tables
+    putStrLn $ "DIAG grant size: snapshot of " <> show size0 <> " bytes, " <> show size <> " bytes after " <> show (n + notSent) <> " messages without receipts: " <> show perMsg <> " bytes a message, " <> show ((size + grantPartSize - 1) `div` grantPartSize) <> " parts"
+    putStrLn $ "DIAG grant size before (table, rows, bytes): " <> show tables0 <> ", in the short form " <> show delivered0
+    putStrLn $ "DIAG grant size after (table, rows, bytes): " <> show tables <> ", in the short form " <> show delivered
+  t0 <- liftIO getCurrentTime
   requestConnection a2 1 bId
-  getL a1 d2 ##> ("", bId, LEASE False)
-  getL a2 d1 ##> ("", bId, LEASE True)
-  getL a1 d2 ##> ("", bId, END)
+  -- the events of the first device are read while the second device waits: its queue of events is short
+  liftIO $ concurrently_ (leaseEvts a1 d2 bId [LEASE False, END]) (leaseEvts a2 d1 bId [LEASE True])
+  t1 <- liftIO getCurrentTime
+  liftIO $ putStrLn $ "DIAG grant size: given in " <> show (diffUTCTime t1 t0)
   -- the receipt of a message that the first device sent comes to the second device
   ackMessage b aId lastRId $ Just ""
   rcptId <-
@@ -3913,29 +3930,33 @@ testGrantSize n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
       ("", cId, Rcvd' rcptId mId) | cId == bId && mId == lastId -> pure rcptId
       r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
   ackMessage a2 bId rcptId Nothing
-  (_, tables') <- liftIO $ snapshotSize a2 bId
-  liftIO $ (subtract 1 <$> sndRows tables) `shouldBe` sndRows tables'
+  (_, tables', delivered') <- liftIO $ snapshotSize a2 bId
+  liftIO $ (subtract 1 . (+ delivered) <$> sndRows tables) `shouldBe` ((+ delivered') <$> sndRows tables')
   _ <- send a2 d1 bId "from the second device"
   rId <- receive b "" aId "from the second device"
   ackMessage b aId rId Nothing
   _ <- send b "" aId "to the second device"
   rId' <- receive a2 d1 bId "to the second device"
   ackMessage a2 bId rId' Nothing
-  liftIO $ perMsg `shouldSatisfy` (< 400)
+  liftIO $ perMsg `shouldSatisfy` (< 70)
   where
     msg :: Int -> ByteString
     msg i = "message " <> bshow i
     sndRows tables = lookup "snd_messages" [(t, rows) | (t, rows, _) <- tables]
-    snapshotSize :: AgentClient -> ConnId -> IO (Int, [(T.Text, Int, Int)])
+    snapshotSize :: AgentClient -> ConnId -> IO (Int, [(T.Text, Int, Int)], Int)
     snapshotSize c connId =
       withTransaction (store $ agentEnv c) (`exportConnSnapshot` connId) >>= \case
-        Right s@(ConnSnapshot _ _ _ _ ts) -> pure (B.length $ smpEncode s, [(t, length rs, B.length $ smpEncode st) | st@(SnapTable t _ rs) <- ts])
-        Left e -> expectationFailure ("snapshot: " <> show e) >> pure (0, [])
+        Right s@(ConnSnapshot _ _ _ _ ts delivered) -> pure (B.length $ smpEncode s, [(t, length rs, B.length $ smpEncode st) | st@(SnapTable t _ rs) <- ts], length delivered)
+        Left e -> expectationFailure ("snapshot: " <> show e) >> pure (0, [], 0)
     -- the next event, other than the events of the connection to the other device
+    getL :: MonadIO m => AgentClient -> ConnId -> m (AEntityTransmission 'AEConn)
     getL c deviceConn =
       get c >>= \case
         ("", cId, _) | cId == deviceConn -> getL c deviceConn
         r -> pure r
+    leaseEvts :: AgentClient -> ConnId -> ConnId -> [AEvent 'AEConn] -> IO ()
+    leaseEvts c deviceConn conn evts =
+      forM_ evts $ \evt -> timeout 180_000000 (getL c deviceConn) >>= (`shouldBe` Just ("", conn, evt))
     send from fromDev conn body = do
       (mId, _) <- A.sendMessage from conn PQEncOn SMP.noMsgFlags body
       getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == conn && mId' == mId; _ -> False
