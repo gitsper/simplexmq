@@ -335,6 +335,7 @@ import Simplex.Messaging.Util
 import Simplex.Messaging.Version
 import System.Mem.Weak (Weak, deRefWeak)
 import System.Random (randomR)
+import System.IO (hPutStrLn, stderr)
 import UnliftIO (mapConcurrently, timeout)
 import UnliftIO.Async (async)
 import UnliftIO.Concurrent (forkIO, mkWeakThreadId)
@@ -867,6 +868,7 @@ smpConnectClient c@AgentClient {smpClients, msgQ, proxySessTs, presetDomains} nm
 
 smpClientDisconnected :: AgentClient -> SMPTransportSession -> Env -> SMPClientVar -> TMap SMPServer ProxiedRelayVar -> SMPClient -> IO ()
 smpClientDisconnected c@AgentClient {active, smpClients, smpProxiedRelays} tSess@(userId, srv, cId) env v prs client = do
+  getCurrentTime >>= \now -> hPutStrLn stderr $ "DIAG smp client disconnected at " <> show now <> ", agent " <> show (clientId c)
   removeClientAndSubs >>= serverDown
   logInfo . decodeUtf8 $ "Agent disconnected from " <> showServer srv
   where
@@ -2259,11 +2261,14 @@ pingSessions = void . mapConcurrently confirm . nubBy sameSession
         -- not closed: its answer waits behind them, and a session closed then sent a message twice (the schedules
         -- of the chat, seed 2, runs 153 to 157).
         Left e
-          | temporaryClientError e ->
-              whenM (atomically $ clientSilentSince smp ts) $ do
+          | temporaryClientError e -> do
+              silent <- atomically $ clientSilentSince smp ts
+              now <- getCurrentTime
+              hPutStrLn stderr $ "DIAG fence ping failed: " <> show e <> ", silent " <> show silent <> ", sent " <> show ts <> ", now " <> show now
+              when silent $ do
                 logWarn $ "lease fence: closing the session that did not answer PING: " <> tshow e
                 closeProtocolClient smp
-          | otherwise -> pure ()
+          | otherwise -> hPutStrLn stderr ("DIAG fence ping failed (not temporary): " <> show e)
     sameSession smp smp' = sessionId (thParams smp) == sessionId (thParams smp')
 
 -- | Confirms the sessions of the device connections that were not confirmed for half of the interval.
