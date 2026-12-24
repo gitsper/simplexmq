@@ -3296,9 +3296,11 @@ startForce c userId connId e =
 finishForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
 finishForce c userId connId e = do
   -- every device of the user, the forgotten ones too (they may still run and hold the connection)
+  -- the devices that confirmed this one, read before the notices are sent: only they process the notice
+  confirmed <- withStore' c (`getUserDeviceConnsConfirmed` userId)
   deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
   notifyForced deviceConnIds
-  taken <- finish deviceConnIds
+  taken <- finish $ filter (`elem` deviceConnIds) confirmed
   when taken $ do
     -- with a temporary error the queues are subscribed later
     void $ tryAllErrors $ subscribeConnection' c connId
@@ -3331,24 +3333,33 @@ finishForce c userId connId e = do
     forcing ConnLease {holds, epoch, fe} = not holds && epoch == e && fe == e
     -- The takeover ends only when the notice of every device that this device knows aged (E8, F6; E9m):
     -- - a device that became a device of the user during the wait gets the notice too, and the wait starts again
-    --   for it;
+    --   for it. A device gets it (again) when it confirmed this device: before that it drops the notice, and a
+    --   notice that was sent to it then does not count (E8, F7, gap A; `notified` has only the devices that had
+    --   confirmed this one when their notice was sent);
     -- - not while a connection that was prepared for a device (prepareDeviceConnection: the invitation for a device
     --   that the user adds, which this device knows of but cannot notify) is neither confirmed on both devices nor
     --   deleted or forgotten: that device could get the connection from the device that had it, which may not have
     --   read its notice;
-    -- - not while the fence is closed: a message of a device waits to be processed or acknowledged (it can say that a
-    --   device was added, or that this device was removed), or the session of a queue of a device is not confirmed.
+    -- - not while the fence is closed: a message of a device waits to be read by the agent, or the session of a queue
+    --   of a device is not confirmed;
+    -- - not while the client did not acknowledge a message of a device (it can say that a device was added, or that
+    --   this device was removed). The fence does not cover that: a message of a device is acknowledged to the router
+    --   when it is stored, and the client processes it later. Checked after the fence: what the agent read while
+    --   the fence was checked is in the store by then.
     -- Until then the takeover waits, with a check every second, as long as it is the takeover of the connection (and
     -- is started again when the agent starts, resumeLeaseGrants): the connection is not held and the client gets no
     -- event; it gets LEASE True when the takeover ends.
     finish notified = do
-      deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
-      case filter (`notElem` notified) deviceConnIds of
+      confirmed <- withStore' c (`getUserDeviceConnsConfirmed` userId)
+      case filter (`notElem` notified) confirmed of
         [] ->
           ifM
             (withStore' c (`userDevicesPending` userId))
             again
-            $ ifM (lift $ leaseFenceOpen c fenceSend connId) (take_ >>= maybe again pure) again
+            $ ifM
+              (lift $ leaseFenceOpen c fenceSend connId)
+              (ifM (withStore' c deviceMsgsUnacked) again (take_ >>= maybe again pure))
+              again
         added -> notifyForced added >> finish (notified <> added)
       where
         again =
@@ -3356,11 +3367,13 @@ finishForce c userId connId e = do
             (forcing <$> withStore' c (`getConnLease` connId))
             (liftIO (threadDelay 1000000) >> finish notified)
             (pure False)
-    -- Nothing: a connection for a device was prepared in the meantime
+    -- a message of a device of the user that the client did not acknowledge
+    deviceMsgsUnacked db = getUserDeviceConns db userId >>= fmap (any (not . null)) . mapM (getUnackedRcvMsgIds db)
+    -- Nothing: a connection for a device was prepared, or a message of a device came, in the meantime
     take_ =
       withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
         lease <- getConnLease db connId
-        stillPending <- userDevicesPending db userId
+        stillPending <- (||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db
         if not (forcing lease)
           then pure $ Just False
           else

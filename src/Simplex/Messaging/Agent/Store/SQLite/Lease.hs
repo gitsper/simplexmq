@@ -31,6 +31,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDevicePeerConfirmed,
     userDevicesConfirmed,
     userDevicesPending,
+    getUserDeviceConnsConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
     setUserLeft,
@@ -403,6 +404,17 @@ userDevicesPending db userId =
             (Only userId) ::
             IO [Only Int]
         )
+
+-- | The connections to the devices of the user that this device confirmed and that confirmed this device: only such
+-- a device processes a lease message of this device (a device drops the lease messages of a device that it did not
+-- confirm), so only for these a notice of a forced takeover counts as sent (E8, F7, gap A). The forgotten ones too.
+getUserDeviceConnsConfirmed :: DB.Connection -> UserId -> IO [ConnId]
+getUserDeviceConnsConfirmed db userId =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND d.peer_confirmed = 1 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? ORDER BY d.conn_id"
+      (Only userId)
 
 -- | The device was forgotten or removed (see l20261220_device_forgotten).
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()

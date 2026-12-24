@@ -583,6 +583,7 @@ functionalAPITests ps = do
     it "should not end a forced takeover while a connection prepared for a device is not deleted" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedDropped
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
+    it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
@@ -4636,30 +4637,46 @@ testForcedTakeover =
         loop = pGet c >>= \t -> unless (p t) loop
 
 -- | What holds a forced takeover: the test makes it before the takeover starts (the first device, the peer, the
--- second device, the connections of the two devices to each other, and a second connection of the first device and
--- the peer), and gets the action that ends it.
-type ForcedBlock = AgentClient -> AgentClient -> AgentClient -> (ConnId, ConnId) -> (ConnId, ConnId) -> ExceptT AgentErrorType IO (ExceptT AgentErrorType IO ())
+-- second device, the connection of the first device to the peer, the connections of the two devices to each other,
+-- and a second connection of the first device and the peer), and gets what the test does when the takeover started,
+-- the action that ends what holds it, and a check after the takeover ended.
+type ForcedStep = ExceptT AgentErrorType IO ()
+
+type ForcedBlock = AgentClient -> AgentClient -> AgentClient -> ConnId -> (ConnId, ConnId) -> (ConnId, ConnId) -> ExceptT AgentErrorType IO (ForcedStep, ForcedStep, ForcedStep)
 
 -- the invitation for a device that the user adds: the takeover ends when it is deleted
 forcedPreparedDropped :: ForcedBlock
-forcedPreparedDropped a1 _ _ _ _ = do
+forcedPreparedDropped a1 _ _ _ _ _ = do
   (invId, _) <- createConnection a1 1 True SCMInvitation Nothing SMSubscribe
   A.prepareDeviceConnection a1 invId
-  pure $ deleteConnection a1 invId
+  pure (pure (), deleteConnection a1 invId, pure ())
 
 -- a connection that is prepared for a device (the peer of the test is the device here): the takeover ends when both
 -- confirmed it, and the notice to this device aged too
 forcedPreparedConfirmed :: ForcedBlock
-forcedPreparedConfirmed a1 b _ _ (d3, d3') = do
+forcedPreparedConfirmed a1 b _ _ _ (d3, d3') = do
   A.prepareDeviceConnection a1 d3
-  pure $ setDeviceConnection a1 d3 >> setDeviceConnection b d3'
+  pure (pure (), setDeviceConnection a1 d3 >> setDeviceConnection b d3', pure ())
+
+-- E8, F7, gap A: this device confirms the device while the takeover waits, and the device confirms this one later.
+-- A notice that is sent in between is dropped there. The takeover ends only after the device got the notice when it
+-- could process it: it has the epoch of the takeover as the start of the chain that it accepts (fs).
+forcedConfirmedLate :: ForcedBlock
+forcedConfirmedLate a1 b _ bId _ (d3, d3') = do
+  A.prepareDeviceConnection a1 d3
+  pure (setDeviceConnection a1 d3, setDeviceConnection b d3', notified)
+  where
+    notified = do
+      ConnLease {epoch = e, holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+      ConnLease {fs} <- liftIO $ withTransaction (store $ agentEnv b) (`getConnLease` bId)
+      liftIO $ (holds, fs) `shouldBe` (True, e)
 
 -- a message of a device that the client did not acknowledge: the takeover ends when it does
 forcedDeviceMsgUnread :: ForcedBlock
-forcedDeviceMsgUnread a1 _ a2 (d1, d2) _ = do
+forcedDeviceMsgUnread a1 _ a2 _ (d1, d2) _ = do
   void $ sendDeviceMessage a2 d1 SMP.noMsgFlags "not read"
   rId <- liftIO (timeout 30000000 received) >>= maybe (liftIO (expectationFailure "no message of the device in 30 seconds") >> pure 0) pure
-  pure $ ackMessage a1 d2 rId Nothing
+  pure (pure (), ackMessage a1 d2 rId Nothing, pure ())
   where
     received =
       pGet a1 >>= \case
@@ -4683,10 +4700,11 @@ testForcedTakeoverWaits block =
         requestConnection a2 1 bId
         getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
         getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
-        unblock <- block a1 b a2 (d1, d2) (d3, d3')
+        (started, unblock, ended) <- block a1 b a2 bId (d1, d2) (d3, d3')
         forgetDeviceConnection a1 d2
         True <- takeConnectionForced a1 1 bId
         getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+        started
         -- twice the wait of the takeover: it did not end
         liftIO $ threadDelay 9000000
         held a1 bId False
@@ -4696,6 +4714,7 @@ testForcedTakeoverWaits block =
         getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
         held a1 bId True
         held a2 bId False
+        ended
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     held c connId expected = do
