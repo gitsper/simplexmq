@@ -34,19 +34,27 @@ import qualified Data.ByteString.Char8 as B
 import Data.Int (Int64)
 import Data.List (elemIndex, sort, (\\))
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Data.Time.Clock (UTCTime)
+import Data.Time.Clock.System (SystemTime (..), systemToUTCTime, utcToSystemTime)
 import Data.Word (Word16)
 import Database.SQLite.Simple (Only (..), Query (..), SQLData (..))
-import Simplex.Messaging.Agent.Protocol (ConnId, UserId)
+import Simplex.Messaging.Agent.Protocol (AgentMessageType (..), ConnId, UserId)
 import Simplex.Messaging.Agent.Store (StoreError (..))
+import Simplex.Messaging.Agent.Store.AgentStore ()
 import qualified Simplex.Messaging.Agent.Store.SQLite.DB as DB
 import Simplex.Messaging.Encoding
 import Text.Read (readMaybe)
 
+-- Version 2 adds sndDelivered and rcvHashes. A snapshot with neither is made as version 1, that the devices with the
+-- earlier code accept; they refuse version 2 (it does not parse for them: the grant is rejected). A connection that
+-- received a message in the last 21 days has hashes, so nearly every snapshot is version 2: the devices of a user
+-- are updated together (Kacper, 2026-12-23, Vikunja #212).
 snapshotVersion :: Word16
-snapshotVersion = 1
+snapshotVersion = 2
 
 -- | A table whose rows belong to a connection.
 data TableSpec = TableSpec
@@ -105,7 +113,13 @@ data ConnSnapshot = ConnSnapshot
     servers :: [[SnapValue]],
     -- | (snd_message_body_id, agent_msg) referred to by snd_messages; IDs are re-assigned on import
     sndBodies :: [(Int64, ByteString)],
-    tables :: [SnapTable]
+    tables :: [SnapTable],
+    -- | (internal_id, internal_snd_id, internal_ts, internal_hash) of the messages that were delivered and wait for
+    -- their receipts: they are not in the tables. The other columns of their rows are read only to send a message.
+    sndDelivered :: [(Int64, Int64, UTCTime, ByteString)],
+    -- | (created_at in seconds, hash) of the received messages (encrypted_rcv_message_hashes): they are not in the
+    -- tables. The hash is read to know a message that the router delivers again, the time to delete the row.
+    rcvHashes :: [(Int64, ByteString)]
   }
   deriving (Eq, Show)
 
@@ -146,17 +160,26 @@ instance Encoding SnapTable where
   smpP = SnapTable <$> textP <*> listP textP <*> listP (listP smpP)
 
 instance Encoding ConnSnapshot where
-  smpEncode ConnSnapshot {version, connId, servers, sndBodies, tables} =
+  smpEncode ConnSnapshot {version, connId, servers, sndBodies, tables, sndDelivered, rcvHashes} =
     smpEncode (version, connId)
       <> encodeList (encodeList smpEncode) servers
       <> encodeList (\(i, b) -> smpEncode (i, Large b)) sndBodies
       <> encodeList smpEncode tables
+      <> (if version >= 2 then encodeList delivered sndDelivered <> encodeList smpEncode rcvHashes else "")
+    where
+      delivered (msgId, sndId, ts, hash) =
+        let MkSystemTime sec ns = utcToSystemTime ts
+         in smpEncode (msgId, sndId, sec, ns, hash)
   smpP = do
     (version, connId) <- smpP
     servers <- listP (listP smpP)
     sndBodies <- listP $ (\(i, Large b) -> (i, b)) <$> smpP
     tables <- listP smpP
-    pure ConnSnapshot {version, connId, servers, sndBodies, tables}
+    sndDelivered <- if version >= 2 then listP deliveredP else pure []
+    rcvHashes <- if version >= 2 then listP smpP else pure []
+    pure ConnSnapshot {version, connId, servers, sndBodies, tables, sndDelivered, rcvHashes}
+    where
+      deliveredP = (\(msgId, sndId, sec, ns, hash) -> (msgId, sndId, systemToUTCTime $ MkSystemTime sec ns, hash)) <$> smpP
 
 q :: Text -> Query
 q = Query
@@ -181,6 +204,12 @@ checkSize t = mapM_ $ \(SnapValue v) -> case v of
     maxLarge = 65535
     tooLarge = Left $ SEInternal $ "snapshot: value too large in " <> encodeUtf8 t
 
+-- The rows of encrypted_rcv_message_hashes that are moved as (created_at in seconds, hash): the time is the text
+-- that SQLite wrote (the default of the column, datetime('now')), so that the import writes the same text again,
+-- and the hash fits one byte of length. Any other row is moved as a row of the table.
+compactRcvHash :: Text
+compactRcvHash = "typeof(hash) = 'blob' AND length(hash) < 256 AND created_at = datetime(CAST(strftime('%s', created_at) AS INTEGER), 'unixepoch')"
+
 -- | Reads every row of the connection. Must run in one transaction.
 exportConnSnapshot :: DB.Connection -> ConnId -> IO (Either StoreError ConnSnapshot)
 exportConnSnapshot db connId = runExceptT $ do
@@ -197,6 +226,38 @@ exportConnSnapshot db connId = runExceptT $ do
       \WHERE conn_id = ? AND msg_encrypt_key IS NOT NULL \
       \AND NOT EXISTS (SELECT 1 FROM snd_message_deliveries d WHERE d.conn_id = snd_messages.conn_id AND d.internal_id = snd_messages.internal_id)"
       (Only $ SQLBlob connId)
+  -- A message that was delivered stays until its receipt comes, or for 21 days, without its body: two rows of about
+  -- 220 bytes, and a conversation has thousands of them when the contact sends no receipts. A receipt and the expiration
+  -- read four of their values (getSndMsgViaRcpt, deleteSndMsgsExpired): only these are moved (61 bytes).
+  sndDelivered :: [(Int64, Int64, UTCTime, ByteString)] <-
+    liftIO $
+      DB.query
+        db
+        "SELECT m.internal_id, s.internal_snd_id, m.internal_ts, s.internal_hash \
+        \FROM snd_messages s \
+        \JOIN messages m ON m.conn_id = s.conn_id AND m.internal_id = s.internal_id \
+        \WHERE s.conn_id = ? AND m.msg_type = ? AND m.internal_snd_id = s.internal_snd_id AND m.internal_rcv_id IS NULL \
+        \AND length(m.msg_body) = 0 AND length(s.internal_hash) < 256 \
+        \AND s.rcpt_internal_id IS NULL AND s.rcpt_status IS NULL \
+        \AND s.msg_encrypt_key IS NULL AND s.padded_msg_len IS NULL AND s.snd_message_body_id IS NULL \
+        \AND NOT EXISTS (SELECT 1 FROM snd_message_deliveries d WHERE d.conn_id = s.conn_id AND d.internal_id = s.internal_id) \
+        \ORDER BY m.internal_id"
+        (SQLBlob connId, AM_A_MSG_)
+  let deliveredIds = S.fromList $ map (\(msgId, _, _, _) -> msgId) sndDelivered
+      notDelivered t columns
+        | t `elem` ["messages", "snd_messages"], Just i <- elemIndex "internal_id" columns =
+            filter $ \row -> case drop i row of
+              SQLInteger msgId : _ -> msgId `S.notMember` deliveredIds
+              _ -> True
+        | otherwise = id
+  -- A received message leaves its hash for 21 days (also a receipt): a row of 106 bytes, of which the hash and the
+  -- time it was written are read (checkRcvMsgHashExists, deleteRcvMsgHashesExpired): only these are moved (41 bytes).
+  rcvHashes :: [(Int64, ByteString)] <-
+    liftIO $
+      DB.query
+        db
+        (q $ "SELECT CAST(strftime('%s', created_at) AS INTEGER), hash FROM encrypted_rcv_message_hashes WHERE conn_id = ? AND " <> compactRcvHash <> " ORDER BY encrypted_rcv_message_hash_id")
+        (Only $ SQLBlob connId)
   tables <- forM snapshotTables $ \ts@TableSpec {tsTable, tsConnCol, tsDropCols} -> do
     columns <- liftIO $ specColumns db ts
     -- rows keep the order of their database-assigned IDs (deliveries and commands are processed in this order);
@@ -204,9 +265,13 @@ exportConnSnapshot db connId = runExceptT $ do
     let order
           | null tsDropCols = commaSep $ map (T.pack . show) [1 .. length columns]
           | otherwise = commaSep tsDropCols
+        -- the rows that are not moved in the short form (also when the condition is NULL)
+        notCompact
+          | tsTable == "encrypted_rcv_message_hashes" = " AND (" <> compactRcvHash <> ") IS NOT 1"
+          | otherwise = ""
     rs :: [[SQLData]] <-
-      liftIO $ DB.query db (q $ "SELECT " <> commaSep columns <> " FROM " <> tsTable <> " WHERE " <> tsConnCol <> " = ? ORDER BY " <> order) (Only $ SQLBlob connId)
-    let rows = map (map SnapValue) rs
+      liftIO $ DB.query db (q $ "SELECT " <> commaSep columns <> " FROM " <> tsTable <> " WHERE " <> tsConnCol <> " = ?" <> notCompact <> " ORDER BY " <> order) (Only $ SQLBlob connId)
+    let rows = map (map SnapValue) $ notDelivered tsTable columns rs
     except $ mapM_ (checkSize tsTable) rows
     pure SnapTable {table = tsTable, columns, rows}
   srvs :: [[SQLData]] <-
@@ -228,12 +293,13 @@ exportConnSnapshot db connId = runExceptT $ do
         \) ORDER BY snd_message_body_id"
         (Only $ SQLBlob connId)
   forM_ sndBodies $ \(_, b) -> except $ checkSize "snd_message_bodies" [SnapValue $ SQLBlob b]
-  pure ConnSnapshot {version = snapshotVersion, connId, servers = map (map SnapValue) srvs, sndBodies, tables}
+  let version = if null sndDelivered && null rcvHashes then 1 else snapshotVersion
+  pure ConnSnapshot {version, connId, servers = map (map SnapValue) srvs, sndBodies, tables, sndDelivered, rcvHashes}
 
 -- | Replaces the connection with the snapshot, as a connection of the given user. Must run in one transaction.
 importConnSnapshot :: DB.Connection -> UserId -> ConnSnapshot -> IO (Either StoreError ())
-importConnSnapshot db userId ConnSnapshot {version, connId, servers, sndBodies, tables} = runExceptT $ do
-  unless (version == snapshotVersion) $ throwE $ SEInternal "snapshot: unsupported version"
+importConnSnapshot db userId ConnSnapshot {version, connId, servers, sndBodies, tables, sndDelivered, rcvHashes} = runExceptT $ do
+  unless (version == 1 || version == snapshotVersion) $ throwE $ SEInternal "snapshot: unsupported version"
   unless (map table tables == map tsTable snapshotTables) $ throwE $ SEInternal "snapshot: different tables"
   forM_ (zip snapshotTables tables) $ \(ts, SnapTable {table, columns, rows}) -> do
     cols <- liftIO $ specColumns db ts
@@ -255,6 +321,21 @@ importConnSnapshot db userId ConnSnapshot {version, connId, servers, sndBodies, 
           db
           (q $ "INSERT INTO " <> table <> " (" <> commaSep columns <> ") VALUES (" <> commaSep (map (const "?") columns) <> ")")
           (fixRow bodyIds table columns $ map unSnap row)
+    forM_ sndDelivered $ \(msgId, sndId, ts, hash) -> do
+      DB.execute
+        db
+        "INSERT INTO messages (conn_id, internal_id, internal_ts, internal_snd_id, msg_type) VALUES (?,?,?,?,?)"
+        (SQLBlob connId, msgId, ts, sndId, AM_A_MSG_)
+      DB.execute
+        db
+        "INSERT INTO snd_messages (conn_id, internal_snd_id, internal_id, internal_hash) VALUES (?,?,?,?)"
+        (SQLBlob connId, sndId, msgId, SQLBlob hash)
+    -- updated_at has no reader: it gets the time of created_at
+    forM_ rcvHashes $ \(ts, hash) ->
+      DB.execute
+        db
+        "INSERT INTO encrypted_rcv_message_hashes (conn_id, hash, created_at, updated_at) VALUES (?, ?, datetime(?, 'unixepoch'), datetime(?, 'unixepoch'))"
+        (SQLBlob connId, SQLBlob hash, ts, ts)
   where
     unSnap (SnapValue v) = v
     deleteConnRows = do
