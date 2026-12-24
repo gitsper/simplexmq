@@ -39,7 +39,9 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
-    getSndUserMsgIdsAfter,
+    getSndTakenAfter,
+    setSndTaken,
+    watchSndTaken,
     getUnfinishedForces,
     getConnDeviceConnIds,
     getOrCreateDeviceId,
@@ -64,7 +66,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
 where
 
 import Control.Exception (onException)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, when)
 import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
@@ -97,7 +99,8 @@ schemaMigrations =
     ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices),
     ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten),
     ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left),
-    ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed)
+    ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
+    ("l20261224_lease_snd_taken", l20261224_lease_snd_taken, Just down_l20261224_lease_snd_taken)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -150,6 +153,25 @@ l20261222_device_peer_confirmed =
   [sql|
 ALTER TABLE device_conns ADD COLUMN peer_confirmed INTEGER NOT NULL DEFAULT 0;
 UPDATE device_conns SET peer_confirmed = 1 WHERE lease_version > 0;
+|]
+
+-- | The messages of the client that the agent of this device took for a connection that the client watches (E9d2).
+-- The row with the number 0 says that the connection is watched. The table is not a part of the state that goes to
+-- another device with the connection: the messages table is, so it has the messages that other devices sent.
+l20261224_lease_snd_taken :: Query
+l20261224_lease_snd_taken =
+  [sql|
+CREATE TABLE lease_snd_taken(
+  conn_id BLOB NOT NULL,
+  internal_id INTEGER NOT NULL,
+  PRIMARY KEY (conn_id, internal_id)
+) STRICT;
+|]
+
+down_l20261224_lease_snd_taken :: Query
+down_l20261224_lease_snd_taken =
+  [sql|
+DROP TABLE lease_snd_taken;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -433,13 +455,26 @@ sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
 
--- | The messages of the client (A_MSG, type "M") that the agent took for the connection after the message with
--- this number, in their order. The record of a message of the client stays after it is delivered, until the client
--- acknowledges its receipt (deleteDeliveredSndMsg) or it expires. For a client that stopped between the call that
--- gave the message to the agent and its own record of it (E9d2: it sent the message again).
-getSndUserMsgIdsAfter :: DB.Connection -> ConnId -> Int64 -> IO [Int64]
-getSndUserMsgIdsAfter db connId afterId =
-  map fromOnly <$> DB.query db "SELECT internal_id FROM messages WHERE conn_id = ? AND internal_id > ? AND internal_snd_id IS NOT NULL AND msg_type = x'4D' ORDER BY internal_id" (connId, afterId)
+-- | The messages of the client that the agent of this device took for the connection since the client began to
+-- watch it, with a number after this one, in their order (E9d2). For a client that stopped between the call that gave
+-- a message to the agent and its own record of it: it sent the message again. The messages table cannot say it:
+-- it comes with the connection from another device, with the messages that the other device sent (a client that
+-- took one of them for its own message did not send its message at all).
+getSndTakenAfter :: DB.Connection -> ConnId -> Int64 -> IO [Int64]
+getSndTakenAfter db connId afterId =
+  map fromOnly <$> DB.query db "SELECT internal_id FROM lease_snd_taken WHERE conn_id = ? AND internal_id > ? AND internal_id > 0 ORDER BY internal_id" (connId, afterId)
+
+-- | The agent took a message of the client for the connection: recorded when the client watches the connection,
+-- in the transaction that stores the message.
+setSndTaken :: DB.Connection -> ConnId -> Int64 -> IO ()
+setSndTaken db connId internalId =
+  DB.execute db "INSERT OR IGNORE INTO lease_snd_taken (conn_id, internal_id) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM lease_snd_taken WHERE conn_id = ? AND internal_id = 0)" (connId, internalId, connId)
+
+-- | The client begins to watch the connection (what was recorded before is forgotten), or stops.
+watchSndTaken :: DB.Connection -> ConnId -> Bool -> IO ()
+watchSndTaken db connId watch = do
+  DB.execute db "DELETE FROM lease_snd_taken WHERE conn_id = ?" (Only connId)
+  when watch $ DB.execute db "INSERT INTO lease_snd_taken (conn_id, internal_id) VALUES (?, 0)" (Only connId)
 
 -- | The forced takeovers of this device that did not end (the agent stopped while it waited for its notices): the
 -- connection is not held, and its epoch is the last forced epoch, of this device.

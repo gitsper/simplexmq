@@ -122,6 +122,7 @@ module Simplex.Messaging.Agent
     abandonConnections,
     connectionLeases,
     getSentMsgIdsAfter,
+    watchSentMsgs,
     releaseConnections,
     keepConnection,
     connectionHasWork,
@@ -797,12 +798,17 @@ abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
 
--- | The messages of the client that the agent took for the connection after the message with this number, in their
--- order: the messages that are not delivered yet, and the delivered ones until the client acknowledges their receipt.
--- A client that was stopped after sendMessage returned and before it recorded the number of the message asks, and
--- does not send the message again (E9d2).
+-- | The messages of the client (A_MSG) that the agent of this device took for the connection since the client began
+-- to watch it (watchSentMsgs), with a number after this one, in their order. A client that was stopped after
+-- sendMessage returned and before it recorded the number of the message asks, and does not send the message again
+-- (E9d2). Only what this agent took: the messages that another device sent come with the connection too.
 getSentMsgIdsAfter :: AgentClient -> ConnId -> AgentMsgId -> AE [AgentMsgId]
-getSentMsgIdsAfter c connId afterId = withAgentEnv c $ withStore' c $ \db -> getSndUserMsgIdsAfter db connId afterId
+getSentMsgIdsAfter c connId afterId = withAgentEnv c $ withStore' c $ \db -> getSndTakenAfter db connId afterId
+
+-- | The client begins to watch the messages that the agent takes for the connection (True: what was recorded is
+-- forgotten first), or stops (False).
+watchSentMsgs :: AgentClient -> ConnId -> Bool -> AE ()
+watchSentMsgs c connId watch = withAgentEnv c $ withStore' c $ \db -> watchSndTaken db connId watch
 {-# INLINE takeConnectionForced #-}
 
 -- | Gives the connections that this device holds to another device of the user that did not ask for them
@@ -2747,6 +2753,10 @@ storeSentMsg db cfg aMessageIds = \case
             -- msgBody is empty, because snd_messages record is linked to snd_message_bodies
             msgData = SndMsgData {internalId, internalSndId, internalTs, msgType, msgFlags, msgBody = "", pqEncryption = pqEnc, internalHash, prevMsgHash, sndMsgPrepData_ = Just SndMsgPrepData {encryptKey = mek, paddedLen, sndMsgBodyId}}
         liftIO $ createSndMsg db connId msgData
+#if !defined(dbPostgres)
+        -- for a client that watches the connection (watchSentMsgs)
+        liftIO $ when (msgType == AM_A_MSG_) $ setSndTaken db connId (unId internalId)
+#endif
         liftIO $ createSndMsgDelivery db sq internalId
         pure (req, internalId, pqEnc)
 
