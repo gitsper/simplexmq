@@ -1,0 +1,186 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+
+module AgentTests.LeaseStoreTests (leaseStoreTests) where
+
+import Control.Exception (IOException, catch, finally)
+import Control.Monad
+import Data.Text (Text)
+import Database.SQLite.Simple (Only (..), Query)
+import Simplex.Messaging.Agent.Store (createStore)
+import Simplex.Messaging.Agent.Store.Migrations.App (appMigrations)
+import Simplex.Messaging.Agent.Store.SQLite
+import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore, withTransaction)
+import qualified Simplex.Messaging.Agent.Store.SQLite.DB as DB
+import Simplex.Messaging.Agent.Store.SQLite.Lease
+import Simplex.Messaging.Agent.Store.Shared
+import Data.Word (Word32)
+import System.Directory (removeFile)
+import System.Random (randomIO)
+import Test.Hspec hiding (fit, it)
+import Util
+
+testDB :: FilePath
+testDB = "tests/tmp/test_agent_lease.db"
+
+leaseStoreTests :: Spec
+leaseStoreTests = around withDB $ do
+  describe "second list of migrations" $ do
+    it "should create both schemas in a new database" testNewDatabase
+    it "should ask to upgrade a database that has the main schema only" testUpgradeMainOnly
+    it "should accept a main migration added after the lease migrations" testMainMigrationAfterLease
+    it "should leave a database that the main list alone can open" testOpenWithoutLease
+    it "should remove the lease tables and restore the main schema" testLeaseDown
+  describe "held connections" $ do
+    it "should hold a connection unless told otherwise" testConnHolds
+    it "should remove rows of deleted connections" testOrphans
+    it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
+
+-- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
+withDB :: (DBOpts -> IO a) -> IO a
+withDB test = do
+  r <- randomIO :: IO Word32
+  let f = testDB <> show r
+      remove = forM_ ["", "-wal", "-shm"] $ \ext -> removeFile (f <> ext) `catch` \(_ :: IOException) -> pure ()
+  test (DBOpts f [] "" False True DB.TQOff) `finally` remove
+
+cfg :: MigrationConfirmation -> MigrationConfig
+cfg c = MigrationConfig c Nothing
+
+tables :: DBStore -> IO [Text]
+tables st = withTransaction st $ \db ->
+  map fromOnly <$> DB.query_ db "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+
+schema :: DBStore -> IO [(Text, Maybe Text)]
+schema st = withTransaction st $ \db -> DB.query_ db "SELECT name, sql FROM sqlite_master ORDER BY name"
+
+applied :: DBStore -> Query -> IO [String]
+applied st table = withTransaction st $ \db ->
+  map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
+
+leaseTables :: [Text]
+leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_user_devices", "lease_users_left"]
+
+testNewDatabase :: DBOpts -> IO ()
+testNewDatabase opts = do
+  Right st <- createStore opts $ cfg MCError
+  ts <- tables st
+  filter (`elem` leaseTables) ts `shouldBe` leaseTables
+  applied st "migrations" `shouldReturn` map name appMigrations
+  applied st leaseMigrationsTable `shouldReturn` map name leaseMigrations
+  closeDBStore st
+  -- opening it again changes nothing
+  Right st' <- createStore opts $ cfg MCError
+  tables st' `shouldReturn` ts
+  closeDBStore st'
+
+testUpgradeMainOnly :: DBOpts -> IO ()
+testUpgradeMainOnly opts = do
+  Right st <- createDBStore opts appMigrations $ cfg MCError
+  ts <- tables st
+  closeDBStore st
+  Left (MEUpgrade ms) <- createStore opts $ cfg MCError
+  map upName ms `shouldBe` map name leaseMigrations
+  Right st' <- createStore opts $ cfg MCYesUp
+  ts' <- tables st'
+  filter (`notElem` ts) ts' `shouldBe` leaseTables
+  closeDBStore st'
+
+-- This is the case that a lease migration in the main list would fail (MTREDifferent):
+-- the main list is compared with the database by position.
+testMainMigrationAfterLease :: DBOpts -> IO ()
+testMainMigrationAfterLease opts = do
+  Right st <- createStore opts $ cfg MCError
+  closeDBStore st
+  let later = Migration "m99990101_later" "CREATE TABLE later_upstream(x INTEGER) STRICT;" (Just "DROP TABLE later_upstream;")
+      appMigrations' = appMigrations <> [later]
+  Right st' <- createDBStore opts appMigrations' $ cfg MCYesUp
+  Right st'' <- migrateLeaseSchema opts (cfg MCError) leaseMigrations st'
+  applied st'' "migrations" `shouldReturn` map name appMigrations'
+  applied st'' leaseMigrationsTable `shouldReturn` map name leaseMigrations
+  closeDBStore st''
+
+testOpenWithoutLease :: DBOpts -> IO ()
+testOpenWithoutLease opts = do
+  Right st <- createStore opts $ cfg MCError
+  s <- schema st
+  closeDBStore st
+  Right st' <- createDBStore opts appMigrations $ cfg MCError
+  schema st' `shouldReturn` s
+  closeDBStore st'
+
+testLeaseDown :: DBOpts -> IO ()
+testLeaseDown opts = do
+  Right st0 <- createDBStore opts appMigrations $ cfg MCError
+  s0 <- schema st0
+  closeDBStore st0
+  Right st <- createStore opts $ cfg MCYesUp
+  Left (MEDowngrade ms) <- migrateLeaseSchema opts (cfg MCYesUp) [] st
+  ms `shouldBe` map name leaseMigrations
+  Right st' <- createDBStore opts appMigrations $ cfg MCError
+  Right st'' <- migrateLeaseSchema opts (cfg MCYesUpDown) [] st'
+  applied st'' leaseMigrationsTable `shouldReturn` []
+  -- the empty table of lease migrations stays
+  withTransaction st'' (`DB.execute_` ("DROP TABLE " <> leaseMigrationsTable))
+  schema st'' `shouldReturn` s0
+  closeDBStore st''
+
+testConnHolds :: DBOpts -> IO ()
+testConnHolds opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    getConnHolds db "conn1" `shouldReturn` True
+    setConnHolds db "conn1" False
+    getConnHolds db "conn1" `shouldReturn` False
+    getConnHolds db "conn2" `shouldReturn` True
+    setConnHolds db "conn1" True
+    getConnHolds db "conn1" `shouldReturn` True
+    setConnHolds db "conn1" False
+    deleteConnLease db "conn1"
+    getConnHolds db "conn1" `shouldReturn` True
+  closeDBStore st
+
+-- The devices belong to one user of the agent: the connections of the other users are not fenced by them,
+-- and a record that stays after its connection was deleted (with the user) does not count.
+testUserDeviceConns :: DBOpts -> IO ()
+testUserDeviceConns opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (2)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('dev1' AS BLOB), 'INV', 1, 1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('conn1' AS BLOB), 'INV', 1, 1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (2, CAST('conn2' AS BLOB), 'INV', 1, 1)"
+    setDeviceConn db "dev1" 1
+    getDeviceConnIds db `shouldReturn` ["dev1"]
+    getUserDeviceConnIds db 1 `shouldReturn` ["dev1"]
+    getUserDeviceConnIds db 2 `shouldReturn` []
+    getConnDeviceConnIds db "conn1" `shouldReturn` ["dev1"]
+    getConnDeviceConnIds db "conn2" `shouldReturn` []
+    -- the user is deleted with the connections; the record of the device connection stays
+    DB.execute_ db "DELETE FROM users WHERE user_id = 1"
+    getDeviceConn db "dev1" `shouldReturn` Just 1
+    getDeviceConnIds db `shouldReturn` []
+    getUserDeviceConnIds db 1 `shouldReturn` []
+    getConnDeviceConnIds db "conn2" `shouldReturn` []
+  closeDBStore st
+
+testOrphans :: DBOpts -> IO ()
+testOrphans opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('conn1' AS BLOB), 'INV', 1, 1)"
+    setConnHolds db "conn1" False
+    setConnHolds db "conn2" False
+    deleteOrphanConnLeases db
+    getConnHolds db "conn1" `shouldReturn` False
+    getConnHolds db "conn2" `shouldReturn` True
+    setDeviceConn db "conn1" 1
+    setDeviceConn db "conn2" 1
+    deleteOrphanConnLeases db
+    getDeviceConn db "conn1" `shouldReturn` Just 1
+    getDeviceConn db "conn2" `shouldReturn` Nothing
+  closeDBStore st
