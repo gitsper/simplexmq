@@ -11,6 +11,7 @@ import AgentTests.SQLiteTests
 import Control.Exception (bracket)
 import Control.Monad
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import Data.Int (Int64)
 import Data.List (elemIndex)
 import Data.Text (Text)
@@ -32,6 +33,7 @@ snapshotTests = do
   it "should cover every table that refers to a connection" testTablesCovered
   it "should move a connection to another database" testExportImport
   it "should move the messages that wait for receipts without the values that only sending reads" testDeliveredMsgs
+  it "should move the hashes of the received messages as the hash and the time" testRcvHashes
   it "should refuse a snapshot with different columns" testColumnsMismatch
   it "should drop the ratchet and keep the connection" testDropRatchet
 
@@ -66,8 +68,8 @@ populate st = withTransaction st $ \db -> do
   DB.execute db "INSERT INTO commands (conn_id, host, port, corr_id, command_tag, command) VALUES (?, 'smp.simplex.im', '5223', ?, ?, ?)" (connId, SQLBlob "1", SQLBlob "TAG", SQLBlob "cmd")
 
 -- the snapshot without the IDs that are local to a database
-normalized :: ConnSnapshot -> ([ByteString], [SnapTable], [(Int64, Int64, UTCTime, ByteString)])
-normalized ConnSnapshot {sndBodies, tables, sndDelivered} = (map snd sndBodies, map blank tables, sndDelivered)
+normalized :: ConnSnapshot -> ([ByteString], [SnapTable], [(Int64, Int64, UTCTime, ByteString)], [(Int64, ByteString)])
+normalized ConnSnapshot {sndBodies, tables, sndDelivered, rcvHashes} = (map snd sndBodies, map blank tables, sndDelivered, rcvHashes)
   where
     blank t@SnapTable {table, columns, rows}
       | table == "snd_messages", Just i <- elemIndex "snd_message_body_id" columns =
@@ -79,9 +81,11 @@ testExportImport = withStores $ \a b -> do
   populate a
   let connId = "conn1"
   Right s <- withTransaction a (`exportConnSnapshot` connId)
-  -- every moved table but the handshake and address ones has a row in this test
+  -- every moved table but the handshake and address ones has a row in this test; the hashes of the received
+  -- messages are in the short form (the message and the row that populate adds)
   let empty = [table | SnapTable {table, rows} <- tables s, null rows]
-  empty `shouldBe` ["conn_confirmations", "conn_invitations", "address_ratchet_keys"]
+  empty `shouldBe` ["conn_confirmations", "conn_invitations", "encrypted_rcv_message_hashes", "address_ratchet_keys"]
+  length (rcvHashes s) `shouldBe` 2
   smpDecode (smpEncode s) `shouldBe` Right s
   -- a message body with another ID in the importing database
   withTransaction b $ \db -> DB.execute db "INSERT INTO snd_message_bodies (snd_message_body_id, agent_msg) VALUES (5, ?)" (Only $ SQLBlob "other")
@@ -111,6 +115,8 @@ testDeliveredMsgs :: IO ()
 testDeliveredMsgs = withStores $ \a b -> do
   populate a
   let connId = "conn1" :: ConnId
+  -- without a message in a short form the snapshot is version 1
+  withTransaction a $ \db -> DB.execute db "DELETE FROM encrypted_rcv_message_hashes WHERE conn_id = ?" (Only connId)
   Right ConnSnapshot {version = v1, sndDelivered = ds1} <- withTransaction a (`exportConnSnapshot` connId)
   (v1, length ds1) `shouldBe` (1, 0)
   -- as deleteSndMsgDelivery leaves a message that waits for its receipt
@@ -135,6 +141,46 @@ testDeliveredMsgs = withStores $ \a b -> do
         db
         "SELECT m.internal_id, m.internal_ts, m.internal_rcv_id, m.internal_snd_id, m.msg_type, m.msg_body, s.internal_snd_id, s.internal_id, s.internal_hash, s.rcpt_internal_id, s.rcpt_status, s.msg_encrypt_key, s.padded_msg_len, s.snd_message_body_id FROM snd_messages s JOIN messages m ON m.conn_id = s.conn_id AND m.internal_id = s.internal_id WHERE s.conn_id = ? ORDER BY s.internal_snd_id"
         (Only connId)
+
+-- The hash of a received message is moved as its time in seconds and the hash (version 2): 41 bytes for a hash of
+-- 32, and the importing database has the same hashes with the same times: it knows a message that comes again
+-- (checkRcvMsgHashExists) and deletes the hash at the same time (deleteRcvMsgHashesExpired).
+testRcvHashes :: IO ()
+testRcvHashes = withStores $ \a b -> do
+  populate a
+  let connId = "conn1" :: ConnId
+      hashN :: Int -> ByteString
+      hashN = C.sha256Hash . B.pack . show
+  withTransaction a $ \db -> do
+    -- written 30 days ago: it is deleted after 21 days
+    DB.execute db "INSERT INTO encrypted_rcv_message_hashes (conn_id, hash, created_at) VALUES (?, ?, datetime('now', '-30 days'))" (connId, SQLBlob "old hash")
+    -- a time that SQLite did not write in this form stays a row of the table
+    DB.execute db "INSERT INTO encrypted_rcv_message_hashes (conn_id, hash, created_at) VALUES (?, ?, '2026-01-01T00:00:00Z')" (connId, SQLBlob "other form")
+  Right s0 <- withTransaction a (`exportConnSnapshot` connId)
+  withTransaction a $ \db ->
+    forM_ [1 .. 100 :: Int] $ \i ->
+      DB.execute db "INSERT INTO encrypted_rcv_message_hashes (conn_id, hash) VALUES (?, ?)" (connId, SQLBlob $ hashN i)
+  Right s@ConnSnapshot {version = v, rcvHashes = hs, tables = ts} <- withTransaction a (`exportConnSnapshot` connId)
+  v `shouldBe` 2
+  -- the message and the row of populate, the old one, and the 100
+  (length (rcvHashes s0), length hs) `shouldBe` (3, 103)
+  [length rs | SnapTable {table, rows = rs} <- ts, table == "encrypted_rcv_message_hashes"] `shouldBe` [1]
+  let grown = B.length (smpEncode s) - B.length (smpEncode s0)
+  putStrLn $ "DIAG rcv hashes: the snapshot grows by " <> show grown <> " bytes for 100 received messages"
+  grown `shouldBe` 100 * 41
+  smpDecode (smpEncode s) `shouldBe` Right s
+  hashesA <- withTransaction a (`hashRows` connId)
+  length hashesA `shouldBe` 104
+  Right () <- withTransaction b $ \db -> importConnSnapshot db 1 s
+  withTransaction b (`hashRows` connId) `shouldReturn` hashesA
+  Right s' <- withTransaction b (`exportConnSnapshot` connId)
+  normalized s' `shouldBe` normalized s
+  withTransaction b (\db -> mapM (checkRcvMsgHashExists db connId) [hashN 7, "old hash", "no such hash"]) `shouldReturn` [True, True, False]
+  withTransaction b $ \db -> deleteRcvMsgHashesExpired db (21 * 86400) 1000
+  withTransaction b (\db -> mapM (checkRcvMsgHashExists db connId) [hashN 7, "old hash"]) `shouldReturn` [True, False]
+  where
+    hashRows :: DB.Connection -> ConnId -> IO [[SQLData]]
+    hashRows db connId = DB.query db "SELECT hash, created_at FROM encrypted_rcv_message_hashes WHERE conn_id = ? ORDER BY hash, created_at" (Only connId)
 
 testColumnsMismatch :: IO ()
 testColumnsMismatch = withStores $ \a b -> do
