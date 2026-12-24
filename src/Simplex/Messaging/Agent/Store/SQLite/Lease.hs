@@ -30,6 +30,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserMemberDeviceConnIds,
     setDevicePeerConfirmed,
     userDevicesConfirmed,
+    userDevicesPending,
     setDeviceConnForgotten,
     deviceConnForgotten,
     setUserLeft,
@@ -385,6 +386,20 @@ userDevicesConfirmed db userId =
     <$> ( DB.query
             db
             "SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND d.forgotten = 0 AND d.peer_confirmed = 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? LIMIT 1"
+            (Only userId) ::
+            IO [Only Int]
+        )
+
+-- | A connection of the user for a device is neither confirmed on both devices nor dropped: it was prepared (the
+-- invitation for a device that is added, lease_version 0) or this device confirmed it and the other did not yet.
+-- A forced takeover does not end while there is one (E8, F6): this device knows of a device that it cannot notify.
+-- Not a connection that is deleted, or forgotten (the device was removed).
+userDevicesPending :: DB.Connection -> UserId -> IO Bool
+userDevicesPending db userId =
+  not . null
+    <$> ( DB.query
+            db
+            "SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE (d.lease_version = 0 OR d.peer_confirmed = 0) AND d.forgotten = 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL AND c.user_id = ? LIMIT 1"
             (Only userId) ::
             IO [Only Int]
         )

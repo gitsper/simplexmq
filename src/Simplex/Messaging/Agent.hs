@@ -3297,40 +3297,79 @@ finishForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
 finishForce c userId connId e = do
   -- every device of the user, the forgotten ones too (they may still run and hold the connection)
   deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
-  sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId ->
-    either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMForced connId e)
-  -- the routers accepted the notices, or refused them for good (the device deleted its queue: it left)
-  let accepted = withStore' c $ \db -> not . or <$> mapM (uncurry $ sndMsgPending db) sent
-      waitAccepted = unlessM accepted $ liftIO (threadDelay 500000) >> waitAccepted
-  waitAccepted
-  FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
-  -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
-  let delta = fenceInterval + fenceGrace + fenceClockTolerance
-      waitDelta t0 = do
-        liftIO $ threadDelay 500000
-        now <- liftIO getFenceTime
-        case fenceElapsed t0 now of
-          Just d | d >= delta -> pure ()
-          Just _ -> waitDelta t0
-          -- the clocks disagree (a suspend, the wall clock was set): the wait starts again
-          Nothing -> waitDelta now
-  -- with no device connection there is no device to notify, and none that a wait would stop
-  unless (null deviceConnIds) $ liftIO getFenceTime >>= waitDelta
-  taken <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
-    lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
-    -- not when the connection came with a grant in the meantime, a newer takeover was seen, or this device left
-    if not holds && epoch == e && fe == e
-      then do
-        setConnLease db connId (lease {holds = True} :: ConnLease)
-        createLeaseLog db connId LLForced e
-        pure True
-      else pure False
+  notifyForced deviceConnIds
+  taken <- finish deviceConnIds
   when taken $ do
     -- with a temporary error the queues are subscribed later
     void $ tryAllErrors $ subscribeConnection' c connId
     void $ tryAllErrors $ synchronizeRatchet' c connId PQSupportOn True
     -- after the agreement of the keys started: the client waits for it before it sends
     atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+  where
+    -- the notices of the takeover to these devices; returns when they aged
+    notifyForced deviceConnIds = do
+      sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId ->
+        either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMForced connId e)
+      -- the routers accepted the notices, or refused them for good (the device deleted its queue: it left)
+      let accepted = withStore' c $ \db -> not . or <$> mapM (uncurry $ sndMsgPending db) sent
+          waitAccepted = unlessM accepted $ liftIO (threadDelay 500000) >> waitAccepted
+      waitAccepted
+      FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
+      -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
+      let delta = fenceInterval + fenceGrace + fenceClockTolerance
+          waitDelta t0 = do
+            liftIO $ threadDelay 500000
+            now <- liftIO getFenceTime
+            case fenceElapsed t0 now of
+              Just d | d >= delta -> pure ()
+              Just _ -> waitDelta t0
+              -- the clocks disagree (a suspend, the wall clock was set): the wait starts again
+              Nothing -> waitDelta now
+      -- with no device connection there is no device to notify, and none that a wait would stop
+      unless (null deviceConnIds) $ liftIO getFenceTime >>= waitDelta
+    -- not when the connection came with a grant in the meantime, a newer takeover was seen, or this device left
+    forcing ConnLease {holds, epoch, fe} = not holds && epoch == e && fe == e
+    -- The takeover ends only when the notice of every device that this device knows aged (E8, F6; E9m):
+    -- - a device that became a device of the user during the wait gets the notice too, and the wait starts again
+    --   for it;
+    -- - not while a connection that was prepared for a device (prepareDeviceConnection: the invitation for a device
+    --   that the user adds, which this device knows of but cannot notify) is neither confirmed on both devices nor
+    --   deleted or forgotten: that device could get the connection from the device that had it, which may not have
+    --   read its notice;
+    -- - not while the fence is closed: a message of a device waits to be processed or acknowledged (it can say that a
+    --   device was added, or that this device was removed), or the session of a queue of a device is not confirmed.
+    -- Until then the takeover waits, with a check every second, as long as it is the takeover of the connection (and
+    -- is started again when the agent starts, resumeLeaseGrants): the connection is not held and the client gets no
+    -- event; it gets LEASE True when the takeover ends.
+    finish notified = do
+      deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
+      case filter (`notElem` notified) deviceConnIds of
+        [] ->
+          ifM
+            (withStore' c (`userDevicesPending` userId))
+            again
+            $ ifM (lift $ leaseFenceOpen c fenceSend connId) (take_ >>= maybe again pure) again
+        added -> notifyForced added >> finish (notified <> added)
+      where
+        again =
+          ifM
+            (forcing <$> withStore' c (`getConnLease` connId))
+            (liftIO (threadDelay 1000000) >> finish notified)
+            (pure False)
+    -- Nothing: a connection for a device was prepared in the meantime
+    take_ =
+      withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
+        lease <- getConnLease db connId
+        stillPending <- userDevicesPending db userId
+        if not (forcing lease)
+          then pure $ Just False
+          else
+            if stillPending
+              then pure Nothing
+              else do
+                setConnLease db connId (lease {holds = True} :: ConnLease)
+                createLeaseLog db connId LLForced e
+                pure $ Just True
 
 abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
 abandonConnections' c userId connIds = do
