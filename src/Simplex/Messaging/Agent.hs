@@ -121,6 +121,7 @@ module Simplex.Messaging.Agent
     getConnsGrantedTo,
     abandonConnections,
     connectionLeases,
+    getSentMsgIdsAfter,
     releaseConnections,
     keepConnection,
     connectionHasWork,
@@ -795,6 +796,13 @@ abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
 -- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
+
+-- | The messages of the client that the agent took for the connection after the message with this number, in their
+-- order: the messages that are not delivered yet, and the delivered ones until the client acknowledges their receipt.
+-- A client that was stopped after sendMessage returned and before it recorded the number of the message asks, and
+-- does not send the message again (E9d2).
+getSentMsgIdsAfter :: AgentClient -> ConnId -> AgentMsgId -> AE [AgentMsgId]
+getSentMsgIdsAfter c connId afterId = withAgentEnv c $ withStore' c $ \db -> getSndUserMsgIdsAfter db connId afterId
 {-# INLINE takeConnectionForced #-}
 
 -- | Gives the connections that this device holds to another device of the user that did not ask for them

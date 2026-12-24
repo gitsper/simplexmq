@@ -39,6 +39,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
+    getSndUserMsgIdsAfter,
     getUnfinishedForces,
     getConnDeviceConnIds,
     getOrCreateDeviceId,
@@ -431,6 +432,14 @@ deviceConnForgotten db connId =
 sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
+
+-- | The messages of the client (A_MSG, type "M") that the agent took for the connection after the message with
+-- this number, in their order. The record of a message of the client stays after it is delivered, until the client
+-- acknowledges its receipt (deleteDeliveredSndMsg) or it expires. For a client that stopped between the call that
+-- gave the message to the agent and its own record of it (E9d2: it sent the message again).
+getSndUserMsgIdsAfter :: DB.Connection -> ConnId -> Int64 -> IO [Int64]
+getSndUserMsgIdsAfter db connId afterId =
+  map fromOnly <$> DB.query db "SELECT internal_id FROM messages WHERE conn_id = ? AND internal_id > ? AND internal_snd_id IS NOT NULL AND msg_type = x'4D' ORDER BY internal_id" (connId, afterId)
 
 -- | The forced takeovers of this device that did not end (the agent stopped while it waited for its notices): the
 -- connection is not held, and its epoch is the last forced epoch, of this device.
