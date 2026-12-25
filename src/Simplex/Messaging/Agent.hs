@@ -3426,8 +3426,13 @@ stopHolding c connId = do
 processForcedNotice :: AgentClient -> ConnId -> Epoch -> AM ()
 processForcedNotice c connId e = do
   stopped <- withConnLock c connId "forcedNotice" $ withStore' c $ \db -> do
-    lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
-    let stops = holds && e > fe
+    -- A device that does not have the connection yet (it gets its connections with grants) records the notice too,
+    -- as a connection that it does not hold: a grant of the older chain that was on its way to it when the takeover
+    -- ended is refused then (acceptGrant: fs). It has nothing to stop.
+    known <- isRight <$> getConn db connId
+    lease@ConnLease {holds = holdsRow, epoch, fe, fs} <- getConnLease db connId
+    let holds = known && holdsRow
+        stops = holds && e > fe
     when (e > epoch || e > fs || stops) $ do
       setConnLease db connId (lease {holds = holds && not stops, epoch = max epoch e, fs = max fs e} :: ConnLease)
       when stops $ do
@@ -3507,7 +3512,8 @@ processLeaseMsg c deviceConn leaseMsg =
         acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
     LMForced {connId, epoch} ->
       -- also from a device that was removed: it may still run and have taken the connection
-      whenM (sameUser connId) $ processForcedNotice c connId epoch
+      -- also for a connection that this device does not have yet (not for a connection of another user)
+      whenM (notOtherUser connId) $ processForcedNotice c connId epoch
     -- The device removed this one from the profile (or forgot it): before this message is acknowledged, this device
     -- stops holding all connections of the user and gives none, and its forced takeovers that did not end stop
     -- (abandonConnections). The client then gives away what waits, tells the devices what it left, and leaves.
