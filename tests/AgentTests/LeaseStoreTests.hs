@@ -9,6 +9,7 @@ import Control.Exception (IOException, catch, finally)
 import Control.Monad
 import Data.Text (Text)
 import Database.SQLite.Simple (Only (..), Query)
+import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
 import Simplex.Messaging.Agent.Store (createStore)
 import Simplex.Messaging.Agent.Store.Migrations.App (appMigrations)
 import Simplex.Messaging.Agent.Store.SQLite
@@ -37,6 +38,7 @@ leaseStoreTests = around withDB $ do
     it "should hold a connection unless told otherwise" testConnHolds
     it "should remove rows of deleted connections" testOrphans
     it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
+    it "should keep the notice of a forced takeover of a connection that the device does not have while its user is there" testLeaseNotices
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
 withDB :: (DBOpts -> IO a) -> IO a
@@ -61,7 +63,7 @@ applied st table = withTransaction st $ \db ->
   map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
 
 leaseTables :: [Text]
-leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_user_devices", "lease_users_left"]
+leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_notices", "lease_user_devices", "lease_users_left"]
 
 testNewDatabase :: DBOpts -> IO ()
 testNewDatabase opts = do
@@ -166,6 +168,51 @@ testUserDeviceConns opts = do
     getUserDeviceConnIds db 1 `shouldReturn` []
     getConnDeviceConnIds db "conn2" `shouldReturn` []
   closeDBStore st
+
+-- E8, F9: the notice of a forced takeover of a connection that this device does not have. A grant is compared with
+-- it (getLeaseBounds: a grant needs an epoch above the first and a chain not older than the second). It is kept and
+-- read for the user of the device that sent it, stays when another user is deleted, and goes with its user.
+testLeaseNotices :: DBOpts -> IO ()
+testLeaseNotices opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (2)"
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (3)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (2, CAST('conn2' AS BLOB), 'INV', 1, 1)"
+    getLeaseBounds db 1 "conn1" `shouldReturn` (noEpoch, noEpoch)
+    setLeaseNotice db 1 "conn1" e2
+    -- an older notice does not replace a newer one
+    setLeaseNotice db 1 "conn1" e1
+    getLeaseNotice db 1 "conn1" `shouldReturn` e2
+    getLeaseBounds db 1 "conn1" `shouldReturn` (e2, e2)
+    -- not for another user, and no lease of the connection is written
+    getLeaseBounds db 2 "conn1" `shouldReturn` (noEpoch, noEpoch)
+    getConnHolds db "conn1" `shouldReturn` True
+    setLeaseNotice db 3 "conn3" e1
+    -- another user is deleted, with its connections
+    DB.execute_ db "DELETE FROM connections WHERE user_id = 2"
+    DB.execute_ db "DELETE FROM users WHERE user_id = 2"
+    deleteOrphanConnLeases db
+    getLeaseBounds db 1 "conn1" `shouldReturn` (e2, e2)
+    getLeaseNotice db 3 "conn3" `shouldReturn` e1
+    -- a user that is marked as deleted (its connections are deleted later)
+    DB.execute_ db "UPDATE users SET deleted = 1 WHERE user_id = 3"
+    deleteOrphanConnLeases db
+    getLeaseNotice db 3 "conn3" `shouldReturn` noEpoch
+    getLeaseBounds db 1 "conn1" `shouldReturn` (e2, e2)
+    -- the user of the notice is deleted
+    DB.execute_ db "DELETE FROM users WHERE user_id = 1"
+    deleteOrphanConnLeases db
+    getLeaseBounds db 1 "conn1" `shouldReturn` (noEpoch, noEpoch)
+    -- a notice is removed when a grant was accepted
+    setLeaseNotice db 4 "conn4" e1
+    deleteLeaseNotice db 4 "conn4"
+    getLeaseNotice db 4 "conn4" `shouldReturn` noEpoch
+  closeDBStore st
+  where
+    e1 = Epoch 1 "device1"
+    e2 = Epoch 2 "device2"
 
 testOrphans :: DBOpts -> IO ()
 testOrphans opts = do

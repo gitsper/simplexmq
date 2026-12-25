@@ -47,6 +47,10 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     ConnLease (..),
     getConnLease,
     setConnLease,
+    setLeaseNotice,
+    getLeaseNotice,
+    deleteLeaseNotice,
+    getLeaseBounds,
     LeaseGrant (..),
     createLeaseGrant,
     getLeaseGrants,
@@ -98,7 +102,8 @@ schemaMigrations =
     ("l20261219_lease_user_devices", l20261219_lease_user_devices, Just down_l20261219_lease_user_devices),
     ("l20261220_device_forgotten", l20261220_device_forgotten, Just down_l20261220_device_forgotten),
     ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left),
-    ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed)
+    ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
+    ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -157,6 +162,31 @@ down_l20261222_device_peer_confirmed :: Query
 down_l20261222_device_peer_confirmed =
   [sql|
 ALTER TABLE device_conns DROP COLUMN peer_confirmed;
+|]
+
+-- | The notices of forced takeovers (LMForced) of connections that this device does not have yet: it gets its
+-- connections with grants, and must refuse a grant of an older chain also for a connection that it never had
+-- (E8, F9). The epoch is the newest one of the notices; it is the epoch and the start of the chain (fs) that
+-- acceptGrant compares a grant with. Apart from conn_leases: a row there without a connection means that the
+-- connection was deleted, and is removed when any user is deleted (deleteOrphanConnLeases). These rows belong to
+-- the user whose device sent the notice, are read for this user only, and are removed with this user or when a
+-- grant of the connection is accepted.
+l20261225_lease_notices :: Query
+l20261225_lease_notices =
+  [sql|
+CREATE TABLE lease_notices(
+  conn_id BLOB NOT NULL,
+  user_id INTEGER NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL,
+  PRIMARY KEY (conn_id, user_id)
+) STRICT, WITHOUT ROWID;
+|]
+
+down_l20261225_lease_notices :: Query
+down_l20261225_lease_notices =
+  [sql|
+DROP TABLE lease_notices;
 |]
 
 down_l20261221_lease_left :: Query
@@ -317,6 +347,9 @@ deleteOrphanConnLeases db = do
   DB.execute_ db "DELETE FROM lease_grants WHERE to_conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM lease_grant_parts WHERE from_conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM lease_user_devices WHERE user_id NOT IN (SELECT user_id FROM users)"
+  -- The notices for connections that this device does not have (lease_notices) have no connection by definition:
+  -- they stay while their user does, also when another user is deleted (E8, F9).
+  DB.execute_ db "DELETE FROM lease_notices WHERE user_id NOT IN (SELECT user_id FROM users WHERE deleted = 0)"
 
 getNotHeldConnIds :: DB.Connection -> IO (Set ConnId)
 getNotHeldConnIds db = S.fromList . map fromOnly <$> DB.query_ db "SELECT conn_id FROM conn_leases WHERE holds = 0"
@@ -528,6 +561,42 @@ setConnLease db connId ConnLease {holds, epoch = Epoch en ed, fe = Epoch fen fed
         fs_n = EXCLUDED.fs_n, fs_dev = EXCLUDED.fs_dev
     |]
     (connId, BI holds, en, ed, fen, fed, fsn, fsd)
+
+-- | Records the notice of a forced takeover of a connection that this device does not have (see
+-- l20261225_lease_notices): the newest epoch is kept.
+setLeaseNotice :: DB.Connection -> UserId -> ConnId -> Epoch -> IO ()
+setLeaseNotice db userId connId e = do
+  known <- getLeaseNotice db userId connId
+  let Epoch en ed = max known e
+  DB.execute
+    db
+    [sql|
+      INSERT INTO lease_notices (conn_id, user_id, epoch_n, epoch_dev) VALUES (?,?,?,?)
+      ON CONFLICT (conn_id, user_id) DO UPDATE SET epoch_n = EXCLUDED.epoch_n, epoch_dev = EXCLUDED.epoch_dev
+    |]
+    (connId, userId, en, ed)
+
+-- | The epoch of the newest notice of a forced takeover that was recorded for a connection that this device does
+-- not have; noEpoch when there is none.
+getLeaseNotice :: DB.Connection -> UserId -> ConnId -> IO Epoch
+getLeaseNotice db userId connId =
+  notice <$> DB.query db "SELECT epoch_n, epoch_dev FROM lease_notices WHERE conn_id = ? AND user_id = ?" (connId, userId)
+  where
+    notice = \case
+      (en, ed) : _ -> Epoch en ed
+      [] -> noEpoch
+
+deleteLeaseNotice :: DB.Connection -> UserId -> ConnId -> IO ()
+deleteLeaseNotice db userId connId = DB.execute db "DELETE FROM lease_notices WHERE conn_id = ? AND user_id = ?" (connId, userId)
+
+-- | What a grant of the connection to a device of this user is compared with (acceptGrant): the epoch that this
+-- device knows and the start of the chain that it accepts (fs), from the lease of the connection and from a notice
+-- of a forced takeover that came before this device had the connection.
+getLeaseBounds :: DB.Connection -> UserId -> ConnId -> IO (Epoch, Epoch)
+getLeaseBounds db userId connId = do
+  ConnLease {epoch, fs} <- getConnLease db connId
+  notice <- getLeaseNotice db userId connId
+  pure (max epoch notice, max fs notice)
 
 -- | A grant made: it is written with the change of the holder, and deleted when all its parts are in the delivery queue.
 data LeaseGrant = LeaseGrant {connId :: ConnId, toConnId :: ConnId, epoch :: Epoch, fe :: Epoch, snapshot :: ByteString}

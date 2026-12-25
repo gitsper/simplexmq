@@ -150,8 +150,8 @@ import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
-import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, setConnHolds)
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
@@ -584,6 +584,7 @@ functionalAPITests ps = do
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
+    it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
@@ -4660,16 +4661,32 @@ forcedPreparedConfirmed a1 b _ _ _ (d3, d3') = do
 
 -- E8, F7, gap A: this device confirms the device while the takeover waits, and the device confirms this one later.
 -- A notice that is sent in between is dropped there. The takeover ends only after the device got the notice when it
--- could process it: it has the epoch of the takeover as the start of the chain that it accepts (fs).
+-- could process it: it has the epoch of the takeover in the notice that it keeps for a connection that it does not
+-- have (the peer agent is the device here, and a device that was added gets its connections later, with grants).
+-- E8, F9: the notice stays when another user of that agent is deleted, and the device does not take by force the
+-- connection that it does not have: the device that took it keeps it.
 forcedConfirmedLate :: ForcedBlock
 forcedConfirmedLate a1 b _ bId _ (d3, d3') = do
   A.prepareDeviceConnection a1 d3
   pure (setDeviceConnection a1 d3, setDeviceConnection b d3', notified)
   where
+    lease c = liftIO $ withTransaction (store $ agentEnv c) (`getConnLease` bId)
+    notice = liftIO $ withTransaction (store $ agentEnv b) $ \db -> getLeaseNotice db 1 bId
     notified = do
-      ConnLease {epoch = e, holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
-      ConnLease {fs} <- liftIO $ withTransaction (store $ agentEnv b) (`getConnLease` bId)
+      l1@ConnLease {epoch = e, holds} <- lease a1
+      fs <- notice
       liftIO $ (holds, fs) `shouldBe` (True, e)
+      user2 <- createUser b False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
+      deleteUser b user2 False
+      notice >>= \fs' -> liftIO $ fs' `shouldBe` e
+      False <- takeConnectionForced b 1 bId
+      liftIO $ threadDelay 1000000
+      log3 <- liftIO $ withTransaction (store $ agentEnv b) (`getLeaseLog` bId)
+      liftIO $ map logEvent log3 `shouldBe` []
+      l1' <- lease a1
+      liftIO $ (holdsOf l1', epochOf l1') `shouldBe` (True, epochOf l1)
+    holdsOf ConnLease {holds} = holds
+    epochOf ConnLease {epoch} = epoch
 
 -- a message of a device that the client did not acknowledge: the takeover ends when it does
 forcedDeviceMsgUnread :: ForcedBlock
@@ -4682,6 +4699,37 @@ forcedDeviceMsgUnread a1 _ a2 _ (d1, d2) _ = do
       pGet a1 >>= \case
         ("", c, AEvt SAEConn (Msg' rId _ "not read")) | c == d2 -> pure rId
         _ -> received
+
+-- | E8, F9 (E9m): the client knows more connections than the agent has (from the copy of the profile, from the lists
+-- of other devices). A forced takeover of a connection that the agent does not have is refused: not without a lease,
+-- not with a lease that says "not held" (it stays after a connection was deleted, until a user is deleted), and
+-- not after a notice of a forced takeover was recorded for it. Here the peer agent asks for the connection under the
+-- id that the first agent has for it.
+testForcedTakeoverNotHad :: HasTestEnv => IO ()
+testForcedTakeoverNotHad =
+  withAgentClients2 $ \a b -> runRight_ $ do
+    (aId, bId) <- makeConnection a b
+    exchangeGreetings a bId b aId
+    False <- takeConnectionForced b 1 bId
+    liftIO $ withTransaction (store $ agentEnv b) $ \db -> setConnHolds db bId False
+    False <- takeConnectionForced b 1 bId
+    notHad b bId
+    liftIO $ withTransaction (store $ agentEnv b) $ \db -> setLeaseNotice db 1 bId (Epoch 3 "device")
+    False <- takeConnectionForced b 1 bId
+    notHad b bId
+    e <- liftIO $ withTransaction (store $ agentEnv b) $ \db -> getLeaseNotice db 1 bId
+    liftIO $ e `shouldBe` Epoch 3 "device"
+    -- the device that has the connection keeps it
+    ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a) (`getConnLease` bId)
+    liftIO $ holds `shouldBe` True
+  where
+    -- no takeover was started: the lease is as it was, and nothing is in the log
+    notHad c connId = do
+      liftIO $ threadDelay 500000
+      ConnLease {holds, epoch, fe} <- liftIO $ withTransaction (store $ agentEnv c) (`getConnLease` connId)
+      liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
+      log' <- liftIO $ withTransaction (store $ agentEnv c) (`getLeaseLog` connId)
+      liftIO $ map logEvent log' `shouldBe` []
 
 -- | E8, F6 (E9m): a forced takeover does not end while this device knows of a device that it cannot notify (a
 -- connection that is prepared for a device and is neither confirmed nor deleted), or did not read what its devices
