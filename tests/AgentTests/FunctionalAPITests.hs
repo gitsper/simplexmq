@@ -4692,7 +4692,9 @@ testForcedTakeoverWaits block =
     withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
       withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight_ $ do
         (aId, bId) <- makeConnection a1 b
-        (d3, d3') <- makeConnection a1 b
+        -- the id of the connection on the first device, and on the peer (makeConnection gives the id that its second
+        -- agent uses first)
+        (d3', d3) <- makeConnection a1 b
         (d1, d2) <- makeConnection a1 a2
         confirmDevices a1 d2 a2 d1
         exchangeGreetings a1 bId b aId
