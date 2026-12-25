@@ -4657,6 +4657,8 @@ forcedPreparedDropped a1 _ _ _ _ _ = do
 forcedPreparedConfirmed :: ForcedBlock
 forcedPreparedConfirmed a1 b _ _ _ (d3, d3') = do
   A.prepareDeviceConnection a1 d3
+  -- as a device that is added does (confirmDevices): the agent reads the lease messages of the connection only then
+  A.prepareDeviceConnection b d3'
   pure (pure (), setDeviceConnection a1 d3 >> setDeviceConnection b d3', pure ())
 
 -- E8, F7, gap A: this device confirms the device while the takeover waits, and the device confirms this one later.
@@ -4668,6 +4670,10 @@ forcedPreparedConfirmed a1 b _ _ _ (d3, d3') = do
 forcedConfirmedLate :: HasTestEnv => ForcedBlock
 forcedConfirmedLate a1 b _ bId _ (d3, d3') = do
   A.prepareDeviceConnection a1 d3
+  -- As a device that is added does (confirmDevices). Without it the agent of the peer gave the confirmation of the
+  -- first device to its client as a message (the connection was not a device connection there yet), nobody
+  -- acknowledged it, and the router delivered nothing after it: the notice of the takeover was never read.
+  A.prepareDeviceConnection b d3'
   pure (setDeviceConnection a1 d3, setDeviceConnection b d3', notified)
   where
     lease c = liftIO $ withTransaction (store $ agentEnv c) (`getConnLease` bId)
@@ -4675,6 +4681,13 @@ forcedConfirmedLate a1 b _ bId _ (d3, d3') = do
     notified = do
       l1@ConnLease {epoch = e, holds} <- lease a1
       fs <- notice
+      -- DIAG: what the peer has when the check below fails
+      unless ((holds, fs) == (True, e)) . liftIO $ do
+        notices :: [(T.Text, Int64, Int64, T.Text)] <- withTransaction (store $ agentEnv b) (`DB.query_` "SELECT hex(conn_id), user_id, epoch_n, hex(epoch_dev) FROM lease_notices")
+        devices :: [(T.Text, Int64, Int64, Int64)] <- withTransaction (store $ agentEnv b) (`DB.query_` "SELECT hex(conn_id), lease_version, peer_confirmed, forgotten FROM device_conns")
+        putStrLn $ "DIAG forcedConfirmedLate: the peer's lease_notices (conn_id, user_id, epoch_n, epoch_dev) = " <> show notices
+        putStrLn $ "DIAG forcedConfirmedLate: the peer's device_conns (conn_id, lease_version, peer_confirmed, forgotten) = " <> show devices
+        putStrLn $ "DIAG forcedConfirmedLate: the connection that was taken = " <> show bId <> ", the peer's device connection = " <> show d3'
       liftIO $ (holds, fs) `shouldBe` (True, e)
       user2 <- createUser b False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
       deleteUser b user2 False
