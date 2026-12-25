@@ -4665,7 +4665,7 @@ forcedPreparedConfirmed a1 b _ _ _ (d3, d3') = do
 -- have (the peer agent is the device here, and a device that was added gets its connections later, with grants).
 -- E8, F9: the notice stays when another user of that agent is deleted, and the device does not take by force the
 -- connection that it does not have: the device that took it keeps it.
-forcedConfirmedLate :: ForcedBlock
+forcedConfirmedLate :: HasTestEnv => ForcedBlock
 forcedConfirmedLate a1 b _ bId _ (d3, d3') = do
   A.prepareDeviceConnection a1 d3
   pure (setDeviceConnection a1 d3, setDeviceConnection b d3', notified)
