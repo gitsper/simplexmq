@@ -366,7 +366,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -600,7 +600,12 @@ createConnRecord db connId ConnData {userId, connAgentVersion, enableNtfs, pqSup
     (userId, connId, cMode, connAgentVersion, BI enableNtfs, pqSupport, serviceRequestExpiresAt, BI True, createdAt)
 
 deleteConnRecord :: DB.Connection -> ConnId -> IO ()
-deleteConnRecord db connId = DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
+deleteConnRecord db connId = do
+#if !defined(dbPostgres)
+  -- what the lease of the connection knows of forced takeovers is kept for its user (E9f3; E8, F19, (ii))
+  keepConnLeaseTombstone db connId
+#endif
+  DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
 
 checkConfirmedSndQueueExists_ :: DB.Connection -> NewSndQueue -> IO Bool
 checkConfirmedSndQueueExists_ db SndQueue {server, sndId} =

@@ -3237,13 +3237,19 @@ prepareDeviceConnection' c connId = withConnLock c connId "prepareDeviceConnecti
 
 setDeviceConnection' :: AgentClient -> ConnId -> AM ()
 setDeviceConnection' c connId = do
-  withConnLock c connId "setDeviceConnection" $ do
+  confirmedBefore <- withConnLock c connId "setDeviceConnection" $ do
     SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
-    withStore' c $ \db -> setDeviceConn db connId currentLeaseVersion
+    withStore' c $ \db -> do
+      confirmed <- maybe False (> 0) <$> getDeviceConn db connId
+      setDeviceConn db connId currentLeaseVersion
+      pure confirmed
   -- the other device asks for connections and takes them by force only after this (E8, #199 comment 521); not under
   -- the lock of the connection, which sending takes
-  -- the confirmation comes after what this device knows of the leases (deviceLeaseState, E9f3)
-  deviceLeaseState c connId >>= mapM_ (void . sendMessage' c connId PQEncOn SMP.noMsgFlags . smpEncode . DMLease)
+  -- The confirmation comes after what this device knows of the leases (deviceLeaseState, E9f3). When the user
+  -- confirmed the device before, they end with LMStateEnd, as after a resync: a message of this device that the other
+  -- one could not decrypt is no longer missed there then. Not at the first confirmation: the device connection gets
+  -- one message less there, and the leases of this device before it were not read by the other device (gap A, F7).
+  deviceLeaseState c connId confirmedBefore >>= mapM_ (void . sendMessage' c connId PQEncOn SMP.noMsgFlags . smpEncode . DMLease)
 
 sendDeviceMessage' :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AM (AgentMsgId, PQEncryption)
 sendDeviceMessage' c connId msgFlags msg =
@@ -3295,20 +3301,22 @@ redeliverDeviceMsgs _ = pure ()
 releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
 releaseConnections' _ _ _ = pure []
 
-deviceLeaseState :: AgentClient -> ConnId -> AM [LeaseMsg]
-deviceLeaseState _ _ = pure [LMConfirmed]
+deviceLeaseState :: AgentClient -> ConnId -> Bool -> AM [LeaseMsg]
+deviceLeaseState _ _ _ = pure [LMConfirmed]
 #else
 -- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
 -- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
--- takeovers (the start of the chain of the holder, or the newest notice that was read), the removal of the other
--- device when it was removed here, and then the confirmation. The other device can have lost a notice of a forced
--- takeover or of the removal that it could not decrypt; its lease fence stays closed until the confirmation comes.
--- They never expire (as every notice, see runSmpQueueMsgDelivery).
-deviceLeaseState :: AgentClient -> ConnId -> AM [LeaseMsg]
-deviceLeaseState c deviceConnId = withStore' c $ \db -> do
+-- takeovers (the start of the chain of the holder, the newest notice that was read, or what was kept of a connection
+-- that was deleted here), the removal of the other device when it was removed here, the end of the state
+-- (LMStateEnd, when withEnd), and then the confirmation. The other device can have lost a notice of a forced
+-- takeover or of the removal that it could not decrypt; its lease fence stays closed until LMStateEnd comes (E8,
+-- F19, (i): a plain LMConfirmed of an older build is not enough). They never expire (as every notice, see
+-- runSmpQueueMsgDelivery).
+deviceLeaseState :: AgentClient -> ConnId -> Bool -> AM [LeaseMsg]
+deviceLeaseState c deviceConnId withEnd = withStore' c $ \db -> do
   forced <- getUserForcedEpochs db deviceConnId
   removed <- deviceConnForgotten db deviceConnId
-  pure $ map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMConfirmed]
+  pure $ map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMStateEnd | withEnd] <> [LMConfirmed]
 
 requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
 requestConnection' c userId connId = do
@@ -3530,28 +3538,35 @@ abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
 abandonConnections' c userId connIds = do
   withStore' c $ \db -> setUserLeft db userId True
   forcing <- map fst . filter ((== userId) . snd) <$> withStore' c getUnfinishedForces
-  held <- fmap catMaybes . forM connIds $ \connId -> fmap (either (const Nothing) id) . tryAllErrors $ do
-    stopped <- withConnLock c connId "abandonConnections" $ withStore' c $ \db -> do
-      lease@ConnLease {holds, epoch} <- getConnLease db connId
-      isDevice <- isJust <$> getDeviceConn db connId
-      if holds && not isDevice
-        then do
-          setConnLease db connId (lease {holds = False} :: ConnLease)
-          dropConnRatchet db connId
-          createLeaseLog db connId LLAbandoned epoch
-          pure True
-        else pure False
-    when stopped $ stopHolding c connId
-    pure $ if stopped then Just connId else Nothing
-  -- a takeover ends only while the forced epoch is the epoch (finishForce)
-  cancelled <- fmap catMaybes . forM forcing $ \connId -> withConnLock c connId "abandonConnections" $ withStore' c $ \db -> do
-    lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
-    if not holds && epoch == fe
-      then do
-        setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
-        createLeaseLog db connId LLAbandoned epoch
-        pure $ Just (connId, epoch)
-      else pure Nothing
+  -- One transaction under the locks of all these connections, and what follows it cannot fail: the removal of this
+  -- device (LMRemoved) is processed again when its processing failed (E8, F19, (1a)), and a second run finds nothing
+  -- to stop, so the first run stops all or nothing. Before, a connection whose step failed was skipped and stayed
+  -- held, and the removal was acknowledged.
+  (stopped, cancelled) <- ExceptT . withConnLocks c (S.fromList $ connIds <> forcing) "abandonConnections" . runExceptT $ do
+    r@(stops, _) <- withStore' c $ \db -> do
+      stops <- fmap catMaybes . forM connIds $ \connId -> do
+        lease@ConnLease {holds, epoch} <- getConnLease db connId
+        isDevice <- isJust <$> getDeviceConn db connId
+        if holds && not isDevice
+          then do
+            setConnLease db connId (lease {holds = False} :: ConnLease)
+            dropConnRatchet db connId
+            createLeaseLog db connId LLAbandoned epoch
+            Just . (connId,) . heldRcvQueues <$> getConn db connId
+          else pure Nothing
+      -- a takeover ends only while the forced epoch is the epoch (finishForce)
+      cancels <- fmap catMaybes . forM forcing $ \connId -> do
+        lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
+        if not holds && epoch == fe
+          then do
+            setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
+            createLeaseLog db connId LLAbandoned epoch
+            pure $ Just (connId, epoch)
+          else pure Nothing
+      pure (stops, cancels)
+    atomically $ forM_ stops $ uncurry (stopHoldingQueues c)
+    pure r
+  let held = map fst stopped
   -- The notices of the cancelled takeovers that no router accepted yet are deleted (E8, F11, Q4): they do not
   -- expire (E9f3), and one that came to a device late would stop a device that took the connection later with an
   -- epoch that is lower in its own count; the connection would have no holder. It is safe: this device never held
@@ -3568,39 +3583,47 @@ abandonConnections' c userId connIds = do
         _ -> pure ()
   pure $ held <> map fst cancelled
 
+-- | The receive queues that a device subscribes while it holds the connection, read in the transaction that stops
+-- holding it: what is left after it (stopHoldingQueues) cannot fail, so the step is done in full or not at all and a
+-- lease message that is processed again finds it done (E8, F19, (1a)).
+heldRcvQueues :: Either StoreError SomeConn -> [RcvQueue]
+heldRcvQueues = \case
+  Right (SomeConn _ (DuplexConnection _ rqs _)) -> L.toList rqs
+  Right (SomeConn _ (RcvConnection _ rq)) -> [rq]
+  _ -> []
+
 -- | The queues of a connection that this device does not hold any more are not subscribed by it again.
-stopHolding :: AgentClient -> ConnId -> AM ()
-stopHolding c connId = do
-  withStore' c (`getConn` connId) >>= \case
-    Right (SomeConn _ (DuplexConnection _ rqs _)) -> atomically $ removeSubscriptions c [connId] (L.toList rqs)
-    Right (SomeConn _ (RcvConnection _ rq)) -> atomically $ removeSubscriptions c [connId] [rq]
-    _ -> pure ()
-  atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
+stopHoldingQueues :: AgentClient -> ConnId -> [RcvQueue] -> STM ()
+stopHoldingQueues c connId rqs = do
+  unless (null rqs) $ removeSubscriptions c [connId] rqs
+  writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
 
 -- | A notice of a forced takeover from another device (R-TAKEOVER): the epoch and the chain are moved on, and a
 -- holder of an older forced chain stops holding (its ratchet is dropped: the device that forced agrees new keys).
 processForcedNotice :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
-processForcedNotice c userId connId e = do
-  stopped <- withConnLock c connId "forcedNotice" $ withStore' c $ \db -> do
-    known <- isRight <$> getConn db connId
-    if known
-      then do
-        lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
-        let stops = holds && e > fe
-        when (e > epoch || e > fs || stops) $ do
-          setConnLease db connId (lease {holds = holds && not stops, epoch = max epoch e, fs = max fs e} :: ConnLease)
-          when stops $ do
-            dropConnRatchet db connId
-            createLeaseLog db connId LLForcedAway e
-        pure stops
-      else do
-        -- A device that does not have the connection yet (it gets its connections with grants) records the notice
-        -- too: a grant of the older chain that was on its way to it when the takeover ended is refused then
-        -- (acceptGrant). It has nothing to stop. The notice is kept for the user of the device that sent it, apart
-        -- from the leases of the connections (E8, F9): no lease says "not held" for a connection that is not there.
-        setLeaseNotice db userId connId e
-        pure False
-  when stopped $ stopHolding c connId
+processForcedNotice c userId connId e =
+  -- the lease and the queues to stop are one transaction, and stopping the subscriptions cannot fail (E8, F19, (1a))
+  withConnLock c connId "forcedNotice" $ do
+    stopped_ <- withStore' c $ \db -> do
+      conn_ <- getConn db connId
+      if isRight conn_
+        then do
+          lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
+          let stops = holds && e > fe
+          when (e > epoch || e > fs || stops) $ do
+            setConnLease db connId (lease {holds = holds && not stops, epoch = max epoch e, fs = max fs e} :: ConnLease)
+            when stops $ do
+              dropConnRatchet db connId
+              createLeaseLog db connId LLForcedAway e
+          pure $ if stops then Just (heldRcvQueues conn_) else Nothing
+        else do
+          -- A device that does not have the connection yet (it gets its connections with grants) records the notice
+          -- too: a grant of the older chain that was on its way to it when the takeover ended is refused then
+          -- (acceptGrant). It has nothing to stop. The notice is kept for the user of the device that sent it, apart
+          -- from the leases of the connections (E8, F9): no lease says "not held" for a connection that is not there.
+          setLeaseNotice db userId connId e
+          pure Nothing
+    forM_ stopped_ $ atomically . stopHoldingQueues c connId
 
 -- | The messages from other devices that the client did not acknowledge: the agent acknowledged them to the router
 -- when it stored them (processSMP), so the router does not deliver them again. In order, before the queues are
@@ -3659,16 +3682,22 @@ releaseConnections' c deviceConnId connIds =
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg c deviceConn leaseMsg =
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
-  -- It comes after the leases that the other device knows (deviceLeaseState): a message of it that was lost here is
-  -- no longer missed (E9f3; E8, F18, Q1).
-  if leaseMsg == LMConfirmed then withStore' c (\db -> setDevicePeerConfirmed db deviceConnId >> setDeviceRcvLost db deviceConnId False) else
+  -- It does not say that the other device sent its leases again (an older build sends it alone): a message of it
+  -- that was lost here is missed until LMStateEnd (E9f3; E8, F19, (i)).
+  -- Each step below is one transaction, or gives the same result when it is processed again: a message whose
+  -- processing failed is not acknowledged and is processed again (handleNotifyAck; E8, F19, (1a)).
+  if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
   -- the lease messages of a device that the user did not confirm are ignored
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
     LMReq connId ->
       -- a device gets the connections of its user only, and a device that was removed gets none
       whenM ((&&) <$> sameUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $ do
         granted <- grantConnection c deviceConnId connId
-        if granted then sendLeaseGrants c deviceConn else retryGrant connId
+        -- Also when this request did not give the connection now: a grant to this device that was made when this
+        -- request was processed before, and was not put into the delivery queue then (the processing failed after
+        -- the grant was written), is sent now. A grant that is queued is not queued again (sendLeaseGrants).
+        sendLeaseGrants c deviceConn
+        unless granted $ retryGrant connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
       -- a grant does not replace a connection of another user
       whenM (notOtherUser connId) $
@@ -3685,6 +3714,11 @@ processLeaseMsg c deviceConn leaseMsg =
       abandoned <- abandonConnections' c userId connIds
       atomically $ writeTQueue (leaseQ c) ("", deviceConnId, AEvt SAEConn $ DEV_REMOVED abandoned)
     LMConfirmed -> pure ()
+    -- The end of what the device knows of the leases, after the ratchet was agreed again: the messages of the device
+    -- after the one that was lost here were read in their order before this, so every notice that was lost was sent
+    -- again before it (deviceLeaseState; E9f3; E8, F18 and F19, (i)). Only from a device that the user confirmed: the
+    -- lease messages of another one are ignored, so its state was not read.
+    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False
   where
     -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
     -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
@@ -4782,17 +4816,20 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                     let cData'' = (toConnData conn') {ratchetSyncState = RSOk} :: ConnData
                                         conn'' = updateConnection cData'' conn'
                                     cStats <- connectionStats c conn''
-                                    notify $ RSYNC RSOk Nothing cStats
-                                    withStore' c $ \db -> setConnRatchetSync db connId RSOk
                                     -- the ratchet is agreed again: on a connection to another device of the user, what
-                                    -- this device knows of the leases is sent again, then the confirmation. The other
-                                    -- device can have lost a message of this one (E9f3; E8, F18, Q1). Both devices come
-                                    -- here, each at the first message of the other after the ratchet was agreed.
+                                    -- this device knows of the leases is sent again, then its end and the confirmation.
+                                    -- The other device can have lost a message of this one (E9f3; E8, F18, Q1). Both
+                                    -- devices come here, each at the first message of the other after the ratchet was
+                                    -- agreed. Before the state is set: when sending fails, the next message comes here
+                                    -- again and sends it all again (what was sent twice gives the same result there),
+                                    -- as this message is processed again only as a duplicate (E8, F19, (1a)).
                                     case conn'' of
                                       DuplexConnection cData3 _ sqs ->
                                         whenM (withStore' c (`connIsDevice` connId)) $
-                                          deviceLeaseState c connId >>= mapM_ (enqueueMessages c cData3 sqs SMP.noMsgFlags . A_MSG . smpEncode . DMLease)
+                                          deviceLeaseState c connId True >>= mapM_ (enqueueMessages c cData3 sqs SMP.noMsgFlags . A_MSG . smpEncode . DMLease)
                                       _ -> pure ()
+                                    notify $ RSYNC RSOk Nothing cStats
+                                    withStore' c $ \db -> setConnRatchetSync db connId RSOk
                                     pure conn''
                                 | otherwise = pure conn'
                           Right Nothing -> prohibited "msg: bad agent msg" >> ack
@@ -4839,13 +4876,20 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                             -- been a notice of a forced takeover or of a removal. The lease fence of the user is closed
                             -- (deviceFenceOpen) until the device sent what it knows of the leases again after the
                             -- ratchet was agreed again (deviceLeaseState); recorded before it is acknowledged.
-                            unless exists $ whenM (withStore' c (`connIsDevice` connId)) $ withStore' c (`markDeviceRcvLost` connId)
-                            unless exists notifySync
+                            onDevice <- withStore' c (`connIsDevice` connId)
+                            unless exists $ when onDevice $ withStore' c (`markDeviceRcvLost` connId)
+                            unless exists $ notifySync onDevice
                             ack
                             where
-                              notifySync :: AM ()
-                              notifySync = qDuplex conn' "AGENT A_CRYPTO error" $ \connDuplex -> do
-                                let rss' = cryptoErrToSyncState e
+                              notifySync :: Bool -> AM ()
+                              notifySync onDevice = qDuplex conn' "AGENT A_CRYPTO error" $ \connDuplex -> do
+                                -- E8, F19, Q2 (E9f3): on a connection to another device of the user every message that
+                                -- cannot be decrypted is lost (an error that upstream lets pass without a resync,
+                                -- RSAllowed, too), and the other device sends its leases again only after a resync
+                                -- (resetRatchetSync): the client must synchronize the ratchet.
+                                let rss' = case cryptoErrToSyncState e of
+                                      RSAllowed | onDevice -> RSRequired
+                                      rss0 -> rss0
                                 whenM ((`elem` ([RSOk, RSAllowed, RSRequired] :: [RatchetSyncState])) <$> getRatchetSyncState) $ do
                                   let cData'' = (toConnData conn') {ratchetSyncState = rss'} :: ConnData
                                       conn'' = updateConnection cData'' connDuplex

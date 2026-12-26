@@ -37,6 +37,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDeviceRcvLost,
     getDevicesRcvLost,
     getUserForcedEpochs,
+    keepConnLeaseTombstone,
     setUserLeft,
     getUserConnIdsAll,
     getUnackedRcvMsgIds,
@@ -83,6 +84,7 @@ import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
+import qualified Data.Map.Strict as M
 import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -543,8 +545,10 @@ getDevicesRcvLost db = fmap or . mapM lost
     lost connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_lost = 1" (Only connId) :: IO [Only Int])
 
 -- | The connections of the user of a device connection with the epoch of a forced takeover in their lease (the start
--- of the chain of the holder, or the newest notice that was read), the newest of the two: what this device sends again
--- to the other device (deviceLeaseState).
+-- of the chain of the holder, or the newest notice that was read), the newest of the two, and the notices that this
+-- device keeps for connections that it does not have (read from other devices, or kept when a connection was deleted
+-- here, keepConnLeaseTombstone): what this device sends again to the other device (deviceLeaseState), in the order of
+-- the connection IDs. Also a connection that is marked as deleted and waits for its deliveries.
 getUserForcedEpochs :: DB.Connection -> ConnId -> IO [(ConnId, Epoch)]
 getUserForcedEpochs db deviceConnId = do
   rows :: [(ConnId, Int64, ByteString, Int64, ByteString)] <-
@@ -552,11 +556,32 @@ getUserForcedEpochs db deviceConnId = do
       db
       [sql|
         SELECT l.conn_id, l.fe_n, l.fe_dev, l.fs_n, l.fs_dev FROM conn_leases l JOIN connections c ON c.conn_id = l.conn_id
-        WHERE c.deleted = 0 AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
-        ORDER BY l.conn_id
+        WHERE c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
       |]
       (Only deviceConnId)
-  pure [(connId, e) | (connId, fen, fed, fsn, fsd) <- rows, let e = max (Epoch fen fed) (Epoch fsn fsd), e /= noEpoch]
+  notices :: [(ConnId, Int64, ByteString)] <-
+    DB.query
+      db
+      "SELECT conn_id, epoch_n, epoch_dev FROM lease_notices WHERE user_id = (SELECT user_id FROM connections WHERE conn_id = ?)"
+      (Only deviceConnId)
+  let leased = [(connId, max (Epoch fen fed) (Epoch fsn fsd)) | (connId, fen, fed, fsn, fsd) <- rows]
+      noticed = [(connId, Epoch en ed) | (connId, en, ed) <- notices]
+  pure $ filter ((/= noEpoch) . snd) $ M.toAscList $ M.fromListWith max $ leased <> noticed
+
+-- | A connection is deleted on this device: the newest epoch of a forced takeover that its lease knows is kept for its
+-- user as a notice (lease_notices), and this device sends it again with its leases (getUserForcedEpochs). The
+-- queues of a connection that another device holds are not deleted at the routers (deleteConnQueues), so that device
+-- goes on writing in the chain of the takeover. A device that lost the notice of the takeover (it could not decrypt
+-- it) would otherwise never get it again, and it could take a grant of the older chain while that device writes: two
+-- writers (E8, F19, (ii)). The notice also refuses such a grant here if the connection comes back with one
+-- (acceptGrant). Called before the connection record is deleted.
+keepConnLeaseTombstone :: DB.Connection -> ConnId -> IO ()
+keepConnLeaseTombstone db connId = do
+  users :: [Only UserId] <- DB.query db "SELECT user_id FROM connections WHERE conn_id = ?" (Only connId)
+  forM_ users $ \(Only userId) -> do
+    ConnLease {fe, fs} <- getConnLease db connId
+    let e = max fe fs
+    when (e /= noEpoch) $ setLeaseNotice db userId connId e
 
 -- | The messages of the connection that the client did not acknowledge, in order.
 getUnackedRcvMsgIds :: DB.Connection -> ConnId -> IO [Int64]

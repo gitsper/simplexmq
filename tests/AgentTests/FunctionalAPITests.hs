@@ -151,7 +151,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
@@ -598,6 +598,9 @@ functionalAPITests ps = do
     it "should not rotate the queues of a connection to a device with agent version 7" $ withSmpServer ps testDeviceRotationV7
     it "should keep the old queue of a connection to a device after a rotation while its router cannot be reached" $ testDeviceSwitchDeadOldServer ps
     it "should not send on a leased connection after a message of a device was lost until the device confirmed again" $ withSmpServer ps testDeviceRcvLost
+    it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
+    it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
+    it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -5065,8 +5068,9 @@ testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
 
 -- E8, F18, Q1 (E9f3): a message of the other device that could not be decrypted here can have been a notice of a
 -- forced takeover. The holder does not send on its leased connections until the other device sent what it knows of
--- the leases again and then its confirmation (here it confirms this device again). The message that cannot be
--- decrypted is not made here: the test records the loss as the agent does at A_CRYPTO (markDeviceRcvLost).
+-- the leases again and then its end (LMStateEnd; here the other device confirms this one again, which sends them
+-- too, after the end and before the confirmation: two messages). The message that cannot be decrypted is not made
+-- here: the test records the loss as the agent does at A_CRYPTO (markDeviceRcvLost).
 testDeviceRcvLost :: HasTestEnv => IO ()
 testDeviceRcvLost = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b
@@ -5079,8 +5083,77 @@ testDeviceRcvLost = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   liftIO $ noMessages b "the holder that lost a message of a device must not send"
   setDeviceConnection a2 d1
   get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
   get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
   get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+
+-- E8, F19, (i) (E9f3): an older build of the fork sends its confirmation without the leases that it knows before it
+-- (and sends nothing at a resync). Such a confirmation does not end the loss of a message of that device: the holder
+-- still does not send. The end of the leases (LMStateEnd) does. Both are sent here by the client as raw lease
+-- messages, as an older build would send the first one.
+testDeviceRcvLostOldConfirm :: HasTestEnv => IO ()
+testDeviceRcvLostOldConfirm = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 True
+  _ <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "a confirmation without the leases of the device must not end the loss"
+  _ <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMStateEnd
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
+  get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+
+-- E8, F19, (ii) (E9f3): a connection that another device holds is deleted here only (its queues stay at the routers
+-- for that device). What its lease knows of a forced takeover is kept as a notice for the user, and the leases that
+-- this device sends again to a device after a resync carry it (getUserForcedEpochs, for the user of a connection).
+testDeletedConnTombstone :: HasTestEnv => IO ()
+testDeletedConnTombstone = withAgentClients2 $ \a b -> runRight_ $ do
+  (_, bId) <- makeConnection a b
+  (_, bId') <- makeConnection a b
+  let e = Epoch 3 "device"
+  liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnLease db bId ConnLease {holds = False, epoch = e, fe = Epoch 2 "device", fs = e}
+  deleteConnection a bId
+  liftIO $ do
+    withTransaction (store $ agentEnv a) (\db -> getLeaseNotice db 1 bId) `shouldReturn` e
+    withTransaction (store $ agentEnv a) (`getUserForcedEpochs` bId') `shouldReturn` [(bId, e)]
+
+-- E8, F19, Q2 (E9f3): a message of the other device that cannot be decrypted with an error that upstream lets pass
+-- without a resync (RSAllowed) asks for the resync on a connection to a device: only after a resync the other device
+-- sends its leases again. The second device is restored from a backup of its database, so that it sends with a message
+-- number that the first device used already in the same chain (RATCHET_EARLIER, RSAllowed upstream).
+testDeviceRcvLostResync :: HasTestEnv => IO ()
+testDeviceRcvLostResync =
+  withAgent 1 agentCfg initAgentServers testDB $ \a1 -> do
+    a2 <- getSMPAgentClient' 2 agentCfg initAgentServers testDB2
+    (d1, d2) <- runRight $ do
+      (d1, d2) <- makeConnection a1 a2
+      confirmDevices a1 d2 a2 d1
+      -- the second device gets a message of the first one: its next messages are in a new chain, which the backup has
+      _ <- sendDeviceMessage a1 d2 SMP.noMsgFlags "zero"
+      get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
+      get a2 =##> \case ("", c, Msg' _ _ "zero") -> c == d1; _ -> False
+      pure (d1, d2)
+    threadDelay 500000
+    copyFile testDB2 (testDB2 <> ".bak")
+    runRight_ $ forM_ (["one", "two"] :: [MsgBody]) $ \m -> do
+      _ <- sendDeviceMessage a2 d1 SMP.noMsgFlags m
+      get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+      get a1 =##> \case ("", c, Msg' _ _ m') -> c == d2 && m' == m; _ -> False
+    disposeAgentClient a2
+    threadDelay 250000
+    renameFile (testDB2 <> ".bak") testDB2
+    a2' <- getSMPAgentClient' 3 agentCfg initAgentServers testDB2
+    runRight_ $ do
+      subscribeConnection a2' d1
+      _ <- sendDeviceMessage a2' d1 SMP.noMsgFlags "three"
+      get a2' =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+      get a1 =##> \case ("", c, RSYNC RSRequired (Just (RATCHET_EARLIER _)) _) -> c == d2; _ -> False
+    disposeAgentClient a2'
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()
