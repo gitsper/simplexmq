@@ -2108,12 +2108,10 @@ runCommandProcessing c@AgentClient {subQ} connId server_ Worker {doWork} = do
         DEL -> withServer' . tryAtomicCommand $ deleteConnection' c NRMBackground connId >> notify OK
       AInternalCommand cmd -> case cmd of
         ICAckDel rId srvMsgId msgId -> withServer $ \srv ->
-          tryAtomicCommand $ withConnLockNotify c connId "ICAckDel" $ do
-            t_ <- ack srv rId srvMsgId
+          tryAtomicCommand $ ack "ICAckDel" srv rId srvMsgId $
             withStore' c (\db -> deleteMsg db connId msgId >> deleteCommand db cmdId)
-            pure t_
         ICAck rId srvMsgId -> withServer $ \srv ->
-          tryCommand $ withConnLockNotify c connId "ICAck" $ ack srv rId srvMsgId
+          tryCommand $ ack "ICAck" srv rId srvMsgId $ pure ()
         ICAllowSecure _rId (Just _) -> cmdError $ AGENT A_VERSION
         ICAllowSecure _rId Nothing -> withServer' . tryMoveableWithLock "ICAllowSecure" $ do
           (SomeConn _ conn, AcceptedConfirmation {senderConf, ownConnInfo}) <-
@@ -2220,10 +2218,10 @@ runCommandProcessing c@AgentClient {subQ} connId server_ Worker {doWork} = do
                     notify $ SWITCH QDRcv SPCompleted cStats
               _ -> internalErr "ICQDelete: cannot delete the only queue in connection"
         where
-          ack srv rId srvMsgId =
+          ack name srv rId srvMsgId afterAck =
             withStore' c (\db -> getRcvQueue db connId srv rId) >>= \case
-              Right rq -> ackQueueMessage c rq srvMsgId
-              Left SEConnNotFound -> pure Nothing
+              Right rq -> ackQueueMessage c name rq srvMsgId afterAck
+              Left SEConnNotFound -> withConnLock c connId name afterAck
               Left e -> throwE $ storeError e
       where
         withServer a = case server_ of
@@ -2626,25 +2624,33 @@ withConnLockNotify c connId name action = do
   forM_ t_ $ atomically . writeTBQueue (subQ c)
 
 ackMessage' :: AgentClient -> Maybe AsyncCmdId -> ConnId -> AgentMsgId -> Maybe MsgReceiptInfo -> AM ()
-ackMessage' c cmdId_ connId msgId rcptInfo_ = withConnLockNotify c connId "ackMessage" $ do
-  SomeConn _ conn <- withStore c (`getConn` connId)
-  case conn of
-    DuplexConnection {} -> ack $ sendRcpt conn
-    RcvConnection {} -> ack $ pure ()
-    SndConnection {} -> throwE $ CONN SIMPLEX "ackMessage"
-    ContactConnection {} -> throwE $ CMD PROHIBITED "ackMessage: ContactConnection"
-    NewConnection _ -> throwE $ CMD PROHIBITED "ackMessage: NewConnection"
+ackMessage' c cmdId_ connId msgId rcptInfo_ =
+  withConnLock c connId "ackMessage" prepareAck
+    >>= mapM_ (\(rq, srvMsgId) -> ackQueueMessage c "ackMessage" rq srvMsgId afterAck)
   where
-    ack :: AM () -> AM (Maybe ATransmission)
-    ack afterAck =
+    prepareAck :: AM (Maybe (RcvQueue, SMP.MsgId))
+    prepareAck = do
+      SomeConn _ conn <- withStore c (`getConn` connId)
+      case conn of
+        DuplexConnection {} -> setUserAck
+        RcvConnection {} -> setUserAck
+        SndConnection {} -> throwE $ CONN SIMPLEX "ackMessage"
+        ContactConnection {} -> throwE $ CMD PROHIBITED "ackMessage: ContactConnection"
+        NewConnection _ -> throwE $ CMD PROHIBITED "ackMessage: NewConnection"
+    setUserAck :: AM (Maybe (RcvQueue, SMP.MsgId))
+    setUserAck =
       -- the stored message was delivered via a specific queue, the rest failed to decrypt and were already acknowledged
       withStore' c (\db -> setMsgUserAck db connId $ InternalId msgId) >>= \case
-        Right (rq, srvMsgId) -> do
-          t_ <- ackQueueMessage c rq srvMsgId
-          afterAck
-          t_ <$ del
+        Right r -> pure $ Just r
         Left (SEMsgNotFound _) -> Nothing <$ del
         Left e -> throwE $ storeError e
+    -- the connection is read again, as its queues could change while ACK was sent without the lock
+    afterAck :: AM ()
+    afterAck = do
+      SomeConn _ conn <- withStore c (`getConn` connId)
+      case conn of
+        DuplexConnection {} -> sendRcpt conn >> del
+        _ -> del
     del :: AM ()
     del = withStore' c $ \db -> deleteMsg db connId (InternalId msgId) >> mapM_ (deleteCommand db) cmdId_
     sendRcpt :: Connection 'CDuplex -> AM ()
@@ -2738,8 +2744,11 @@ synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchroni
       | otherwise -> throwE $ CMD PROHIBITED "synchronizeRatchet: not allowed"
     _ -> throwE $ CMD PROHIBITED "synchronizeRatchet: not duplex"
 
-ackQueueMessage :: AgentClient -> RcvQueue -> SMP.MsgId -> AM (Maybe ATransmission)
-ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvSwchStatus} srvMsgId = do
+-- | Sends ACK without the connection lock, so that a slow or unresponsive server
+-- does not block other operations of the connection (e.g., sending messages).
+-- The lock is taken after ACK succeeded, for the queue state changes and afterAck.
+ackQueueMessage :: AgentClient -> Text -> RcvQueue -> SMP.MsgId -> AM () -> AM ()
+ackQueueMessage c name rq@RcvQueue {userId, connId, server, rcvSwchStatus} srvMsgId afterAck = do
   incSMPServerStat c userId server ackAttempts
   tryAllErrors (sendAck c rq srvMsgId) >>= \case
     Right drained -> sendMsgNtf ackMsgs $ drained && rcvSwchStatus == Just RSReceivedQEND
@@ -2750,11 +2759,15 @@ ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvSwchStatus} srvMsgId =
   where
     sendMsgNtf stat ended = do
       incSMPServerStat c userId server stat
-      ifM (liftIO $ hasGetLock c rq)
-        (do atomically $ releaseGetLock c rq
-            brokerTs_ <- eitherToMaybe <$> tryAllErrors (withStore c $ \db -> getRcvMsgBrokerTs db connId srvMsgId)
-            pure $ Just ("", connId, AEvt SAEConn $ MSGNTF srvMsgId brokerTs_))
-        (Nothing <$ when ended (deleteRcvQueueAsync c rq))
+      withConnLockNotify c connId name $ do
+        t_ <-
+          ifM (liftIO $ hasGetLock c rq)
+            (do atomically $ releaseGetLock c rq
+                brokerTs_ <- eitherToMaybe <$> tryAllErrors (withStore c $ \db -> getRcvMsgBrokerTs db connId srvMsgId)
+                pure $ Just ("", connId, AEvt SAEConn $ MSGNTF srvMsgId brokerTs_))
+            (Nothing <$ when ended (deleteRcvQueueAsync c rq))
+        afterAck
+        pure t_
 
 deleteRcvQueueAsync :: AgentClient -> RcvQueue -> AM ()
 deleteRcvQueueAsync c rq@RcvQueue {connId, server, rcvId} = do

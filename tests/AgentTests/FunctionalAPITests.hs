@@ -531,6 +531,8 @@ functionalAPITests ps = do
       testDuplicateMessageAfterSent ps
     it "should acknowledge a message again after it is deleted" $
       withSmpServer ps testAckDeletedMessage
+    it "should send message while ACK of the received message waits for the server" $
+      testSendWhileAckWaitsForServer ps
     it "should report error via msg integrity on skipped messages" $
       testSkippedMessages ps
     it "should connect to the server when server goes up if it initially was down" $
@@ -2708,6 +2710,40 @@ testAckDeletedMessage =
     ackMessage bob aliceId 2 Nothing
     ackMessageAsync bob "1" aliceId 2 Nothing
     liftIO $ noMessages bob "nothing else should be delivered to bob"
+
+testSendWhileAckWaitsForServer :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testSendWhileAckWaitsForServer ps =
+  withAgent 1 agentCfg initAgentServers testDB $ \alice ->
+    withAgent 2 agentCfg {messageRetryInterval = fastMessageRetryInterval} initAgentServersLongConnect testDB2 $ \bob -> do
+      (aliceId, bobId) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+        ids@(aliceId, bobId) <- makeConnection alice bob
+        2 <- sendMessage alice bobId SMP.noMsgFlags "hello"
+        get alice ##> ("", bobId, SENT 2)
+        get bob =##> \case ("", c, Msg "hello") -> c == aliceId; _ -> False
+        pure ids
+      nGet alice =##> \case ("", "", DOWN _ [c]) -> c == bobId; _ -> False
+      nGet bob =##> \case ("", "", DOWN _ [c]) -> c == aliceId; _ -> False
+      -- the server accepts connections but does not respond
+      withStallingServerOn' testPort $ \accepted _ -> do
+        timeout 5_000000 (atomically $ takeTMVar accepted) `shouldReturn` Just ()
+        runRight_ $ ackMessageAsync bob "" aliceId 2 Nothing
+        threadDelay 1500000 -- ACK command is waiting for the server connection
+        timeout 2_000000 (runExceptT $ sendMessage bob aliceId SMP.noMsgFlags "hello too") `shouldReturn` Just (Right 3)
+      withSmpServerStoreLogOn ps testPort $ \_ -> do
+        getInAnyOrder
+          bob
+          [ \case ("", "", AEvt SAENone (UP _ [c])) -> c == aliceId; _ -> False,
+            \case ("", c, AEvt SAEConn OK) -> c == aliceId; _ -> False,
+            \case ("", c, AEvt SAEConn (SENT 3)) -> c == aliceId; _ -> False
+          ]
+        runRight_ $ do
+          withUP alice bobId $ \case ("", _, Msg "hello too") -> True; _ -> False
+          ackMessage alice bobId 3 Nothing
+          -- "hello" is not delivered again
+          4 <- sendMessage alice bobId SMP.noMsgFlags "hello 2"
+          get alice ##> ("", bobId, SENT 4)
+          get bob =##> \case ("", c, Msg "hello 2") -> c == aliceId; _ -> False
+          ackMessage bob aliceId 4 Nothing
 
 testSkippedMessages :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
 testSkippedMessages (t, msType) = do
