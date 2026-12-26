@@ -3529,7 +3529,9 @@ processLeaseMsg c deviceConn leaseMsg =
   -- message that was read from it, or it is dropped: any other lease message of the device after it drops it, as
   -- if the request was never sent (E8, F13: the model reads the messages of a device in their order, and a kept
   -- request is a request that is read later). Under the lock of the device connection, as the request is kept.
-  unless isReq (atomically $ modifyTVar' (leaseReqs c) $ M.filter ((/= deviceConnId) . fst)) >>
+  -- The same for a request of the device that this device tries to answer (retryGrant, E9q2b): without this, a
+  -- device that got the connection from the device that asked gave it back to it after it sent.
+  unless isReq (atomically $ modifyTVar' (leaseReqs c) (M.filter ((/= deviceConnId) . fst)) >> modifyTVar' (leaseAsked c) (M.filter ((/= deviceConnId) . fst))) >>
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
   if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
   -- the lease messages of a device that the user did not confirm are ignored
@@ -3584,22 +3586,36 @@ processLeaseMsg c deviceConn leaseMsg =
 -- when it had it the next time, seconds later, to a device that did not want it any more.
 -- A device that never had the connection has no record of it and cannot tell whose it is: it keeps such a request
 -- apart (keepLeaseRequest), and this starts when the grant brought the connection (acceptGrant).
+-- It stops when the device that asked sends another lease message (processLeaseMsg), as a kept request. When this
+-- device gets the connection while it tries, it tries until a second after it stops keeping the connection for
+-- itself (leaseWantedFor, grantConnection), not only for 10 seconds from the request: the end of the trying and the
+-- end of the keeping were both 10 seconds, and the connection was given only when the last try came after the end
+-- of the keeping (E9q2b).
 retryGrant :: AgentClient -> ConnId -> ConnId -> AM ()
-retryGrant c deviceConnId connId =
-  whenM (atomically $ stateTVar (leaseAsked c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
+retryGrant c deviceConnId connId = do
+  retryStart <- liftIO getCurrentTime
+  let retryKey = (deviceConnId, retryStart)
+  whenM (atomically $ stateTVar (leaseAsked c) $ \m -> if M.member connId m then (False, m) else (True, M.insert connId retryKey m)) $
     void . lift . forkIO $ do
-      let loop :: Int -> AM' ()
-          loop n = when (n > 0) $ do
+      let loop :: UTCTime -> AM' ()
+          loop retryEnd = do
             liftIO $ threadDelay 100000
             r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
-              ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
-                granted <- grantConnection c deviceConnId connId
-                when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
-                pure granted
+              ifM ((/= Just retryKey) . M.lookup connId <$> readTVarIO (leaseAsked c)) (pure True) $
+                ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
+                  granted <- grantConnection c deviceConnId connId
+                  when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+                  pure granted
             case r of
-              Right False -> loop (n - 1)
+              Right False -> do
+                now <- liftIO getCurrentTime
+                wanted <- M.lookup connId <$> readTVarIO (leaseWanted c)
+                let retryEnd' = case wanted of
+                      Just (Just t) -> max retryEnd $ addUTCTime (leaseWantedFor + 1) t
+                      _ -> retryEnd
+                when (now < retryEnd') $ loop retryEnd'
               _ -> pure ()
-      loop 100 `E.finally` atomically (modifyTVar' (leaseAsked c) $ S.delete connId)
+      loop (addUTCTime leaseRequestKept retryStart) `E.finally` atomically (modifyTVar' (leaseAsked c) $ M.update (\r -> if r == retryKey then Nothing else Just r) connId)
 
 -- | A request for a connection that this device has no record of. A device gets its connections with grants, so
 -- this is the state of a device that asked for a connection for the first time while its grant is on its way: the
@@ -3637,6 +3653,10 @@ takeLeaseRequest c userId connId now =
 leaseRequestKept :: NominalDiffTime
 leaseRequestKept = 10
 
+-- | How long a device that asked for a connection and got it keeps it for itself when it does not send.
+leaseWantedFor :: NominalDiffTime
+leaseWantedFor = 10
+
 -- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
 -- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
 grantConnection :: AgentClient -> ConnId -> ConnId -> AM Bool
@@ -3651,7 +3671,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
   -- sent). The request is granted after the device sent, or 10 seconds after it got the connection.
   now <- liftIO getCurrentTime
   wanted <- atomically $ stateTVar (leaseWanted c) $ \m -> case M.lookup connId m of
-    Just (Just t) | diffUTCTime now t < 10 -> (True, m)
+    Just (Just t) | diffUTCTime now t < leaseWantedFor -> (True, m)
     Just (Just _) -> (False, M.delete connId m)
     _ -> (False, m)
   let kept = kept' || wanted

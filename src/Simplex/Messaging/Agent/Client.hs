@@ -369,8 +369,9 @@ data AgentClient = AgentClient
     -- device of the user, asked or not. Not stored: it ends with the run of the agent, as the call does.
     leaseKept :: TVar (Set ConnId),
     -- The connections that another device asked for and that this device could not give at that moment: one thread
-    -- for a connection tries again for a short time (see retryGrant).
-    leaseAsked :: TVar (Set ConnId),
+    -- for a connection tries again for a short time (see retryGrant), for the device connection that the request
+    -- came by, with the time when the thread started. Any other lease message of that device stops it (E9q2b).
+    leaseAsked :: TVar (Map ConnId (ConnId, UTCTime)),
     -- | the connections that this device takes by force: it waits until its notices have aged
     leaseForcing :: TVar (Set ConnId),
     -- The connections that this device asked for, to send: with the time when it got the connection. Until it
@@ -582,7 +583,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   subQ <- newTBQueueIO qSize
   leaseQ <- newTQueueIO
   leaseKept <- newTVarIO S.empty
-  leaseAsked <- newTVarIO S.empty
+  leaseAsked <- newTVarIO M.empty
   leaseForcing <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseReqs <- newTVarIO M.empty

@@ -573,6 +573,8 @@ functionalAPITests ps = do
     it "should not answer a kept request of the device that gave the connection" $ withSmpServer ps $ testKeptRequestNotAnswered KeptFromGranter
     it "should not answer a kept request after 10 seconds" $ withSmpServer ps $ testKeptRequestNotAnswered KeptOld
     it "should keep the request of a device of another user apart" $ withSmpServer ps testKeptRequestOtherUser
+    it "should not give a connection back to the device that gave it after its request" $ withSmpServer ps testRetryNotAnsweredAfterGrant
+    it "should give a connection to the device that asked 10 seconds after this device got it and did not send" $ withSmpServer ps testRetryAfterWanted
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -4696,6 +4698,104 @@ testKeptRequestOtherUser =
       known3 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a3) (`getConn` bId)
       liftIO $ known3 `shouldBe` False
       leaseSendRecv b aId a2 bId "to the second device"
+
+-- | E9q2b: a device that tries to answer a request (retryGrant) stops when the device that asked sends another lease
+-- message (E8, F13), here the grant of the connection: it does not give the connection back after it sent. The first
+-- device has a record of the connection and does not hold it; the second device holds it, keeps it for the request
+-- of the first device, and sends a request as the agent sends it.
+testRetryNotAnsweredAfterGrant :: HasTestEnv => IO ()
+testRetryNotAnsweredAfterGrant =
+  withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+    (aId, bId) <- makeConnection a1 b
+    (d21, d12) <- makeConnection a1 a2
+    confirmDevices a1 d12 a2 d21
+    exchangeGreetings a1 bId b aId
+    -- the second device gets the connection and uses it; the first one keeps its record of it
+    requestConnection a2 1 bId
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+    leaseSendRecv a2 bId b aId "from the second device"
+    liftIO $ keepConnection a2 bId True
+    requestConnection a1 1 bId
+    liftIO $ threadDelay 1000000
+    void $ A.sendMessage a2 d21 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+    liftIO $ threadDelay 1000000
+    -- check 1: the first device does not hold the connection and tries to answer the request of the second one
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d12)]
+    liftIO $ keepConnection a2 bId False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+    -- check 2: the grant of the second device stopped the trying
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` []
+    leaseSendRecv a1 bId b aId "from the first device"
+    -- a request that is answered is answered within 0.1 seconds after the delivery
+    liftIO $ threadDelay 2000000
+    -- check 3: the first device still holds the connection
+    ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+    liftIO $ holds `shouldBe` True
+    -- check 4: one grant each way
+    log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+    log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+    liftIO $ do
+      leaseMoves log1 `shouldBe` [LLGranted, LLAccepted]
+      leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
+    -- check 5: the first device reads the peer
+    leaseSendRecv b aId a1 bId "to the first device"
+
+-- | E9q2b: a device that tries to answer a request (retryGrant) while it waits for the connection itself, and gets it,
+-- keeps it for itself for 10 seconds when it does not send (grantConnection), and gives it after that. The trying
+-- ended 10 seconds after the request, before the keeping ended, and the request was not answered. The first device
+-- has a record of the connection and asks for it; the third device asks 1 second later; the second device holds the
+-- connection and keeps it for 2 more seconds.
+testRetryAfterWanted :: HasTestEnv => IO ()
+testRetryAfterWanted =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4-retry-wanted.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      requestConnection a2 1 bId
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a2 bId b aId "from the second device"
+      liftIO $ keepConnection a2 bId True
+      requestConnection a1 1 bId
+      liftIO $ threadDelay 1000000
+      requestConnection a3 1 bId
+      liftIO $ threadDelay 2000000
+      -- check 1: the first device tries to answer the third one, the second device the first one
+      leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d13)]
+      leaseRetries a2 >>= \r -> liftIO $ r `shouldBe` [(bId, d21)]
+      liftIO $ keepConnection a2 bId False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      gotAt <- liftIO getCurrentTime
+      -- check 2: the first device does not send, and gives the connection to the third device
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      givenAt <- liftIO getCurrentTime
+      -- check 3: not before it stopped keeping it for itself
+      liftIO $ (diffUTCTime givenAt gotAt >= 9.5) `shouldBe` True
+      -- check 4: the third device has the connection after one request
+      leaseGetUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a3 bId b aId "from the third device"
+      leaseSendRecv b aId a3 bId "to the third device"
+      -- check 5: the moves of the connection
+      log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      log3 <- liftIO $ withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      liftIO $ do
+        leaseMoves log1 `shouldBe` [LLGranted, LLAccepted, LLGranted]
+        leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
+        leaseMoves log3 `shouldBe` [LLAccepted]
+
+-- the connections that the device tries to give (retryGrant), with the device connection of the request
+leaseRetries :: AgentClient -> ExceptT AgentErrorType IO [(ConnId, ConnId)]
+leaseRetries c = map (\(k, (d, _)) -> (k, d)) . M.toList <$> readTVarIO (leaseAsked c)
 
 -- the requests that the device keeps, without their times
 keptReqs :: AgentClient -> ExceptT AgentErrorType IO [((UserId, ConnId), ConnId)]
