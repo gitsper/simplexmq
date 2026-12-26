@@ -4919,12 +4919,12 @@ forcedNoticeWaits a1 b = do
     True <- takeConnectionForced a1 1 bId
     pure ()
   threadDelay 1500000
-  sndDeliveries a1 d2 `shouldReturn` 1
+  connSndDeliveries a1 d2 `shouldReturn` 1
   pure (bId, d2)
 
 -- the number of the deliveries of the connection that are recorded (waiting or failed)
-sndDeliveries :: AgentClient -> ConnId -> IO Int
-sndDeliveries c connId = do
+connSndDeliveries :: AgentClient -> ConnId -> IO Int
+connSndDeliveries c connId = do
   rows :: [(Int64, Int64)] <- withTransaction (store $ agentEnv c) $ \db -> DB.query db "SELECT internal_id, snd_queue_id FROM snd_message_deliveries WHERE conn_id = ? AND internal_id > ?" (connId, 0 :: Int64)
   pure $ length rows
 
@@ -4942,14 +4942,14 @@ testForcedNoticeReuse (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ -
     a1' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
     runRight_ $ subscribeAllConnections a1' False Nothing >> resumeLeaseGrants a1'
     threadDelay 2000000
-    sndDeliveries a1' d2 `shouldReturn` 1
+    connSndDeliveries a1' d2 `shouldReturn` 1
     -- as if the second device confirmed the first one after the notice was put into the queue
     withTransaction (store $ agentEnv a1') $ \db -> DB.execute db "UPDATE device_conns SET peer_confirmed_msg_id = ? WHERE conn_id = ?" (1000000 :: Int64, d2)
     disposeAgentClient a1'
     a1'' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
     runRight_ $ subscribeAllConnections a1'' False Nothing >> resumeLeaseGrants a1''
     threadDelay 2000000
-    sndDeliveries a1'' d2 `shouldReturn` 2
+    connSndDeliveries a1'' d2 `shouldReturn` 2
     disposeAgentClient a1''
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
@@ -4965,7 +4965,7 @@ testForcedNoticeCancelled (t, msType) = withSmpServerConfigOn t cfg' testPort $ 
       (bId, d2) <- forcedNoticeWaits a1 b
       gone <- runRight $ abandonConnections a1 1 []
       gone `shouldBe` [bId]
-      sndDeliveries a1 d2 `shouldReturn` 0
+      connSndDeliveries a1 d2 `shouldReturn` 0
       -- the delivery that was trying the notice stops
       threadDelay 2000000
       withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
