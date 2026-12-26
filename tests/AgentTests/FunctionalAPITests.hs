@@ -5009,8 +5009,8 @@ testDeviceRotationV7 = withAgentClientsCfgServers2 agentCfgV7 agentCfgV7 initAge
   setDeviceConnection b aId
   get b ##> ("", aId, SENT 2)
   receiveMsg a bId 2 "LK"
-  Left (CMD PROHIBITED _) <- tryError $ switchConnectionAsync b "" aId
-  Left (CMD PROHIBITED _) <- tryError $ switchConnection b NRMInteractive aId
+  Left (A.CMD PROHIBITED _) <- tryError $ switchConnectionAsync b "" aId
+  Left (A.CMD PROHIBITED _) <- tryError $ switchConnection b NRMInteractive aId
   stats <- switchConnectionAsync a "" bId
   liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Just RSSwitchStarted]
   phaseRcv a bId SPStarted [Just RSSendingQADD, Nothing]
@@ -5044,7 +5044,7 @@ testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
           -- E8, F18, Q2 (E9f3): the new queue is not read while the old one is not finished (QEND was not read on it):
           -- its confirmation and QEND stay at the router. The other device keeps the old queue until QEND was sent
           -- to it (it sent QEND to the new queue at once).
-          forM_ [1 .. 25 :: Int] $ \_ -> do
+          replicateM_ 25 $ do
             liftIO $ threadDelay 200000
             stats <- getConnectionServers a bId
             liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Nothing, Just RSSendingQADD]
