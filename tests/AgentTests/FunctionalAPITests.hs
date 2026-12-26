@@ -568,6 +568,7 @@ functionalAPITests ps = do
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
+    it "should give a connection to the device that asked while the connection was on its way to this device" $ withSmpServer ps testRequestBeforeGrant
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -4510,6 +4511,83 @@ testDeviceMsgAckedEarly =
           _ -> deviceMsgs c d n
     untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
     untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
+
+-- | E9q2: a request that reaches a device before the grant that brings the connection to it for the first time.
+-- Three devices of one user. The first has the connection and keeps it for a moment (as during a call), so that
+-- the order is fixed: the second device asks (the first one tries again for it), then the third device asks. The
+-- first device drops that request (it tries for the second device already, and has given the connection away
+-- after that), and the second device has no record of the connection yet: it gets one with its first grant. The
+-- second device keeps the request, and gives the connection to the third device when it got it and sent. The
+-- third device asks once.
+-- Seen in the chat test "should do what the user does on any device on all devices: 3 devices" (testDeviceSync 3,
+-- run n2-2): the third device's reaction never left.
+testRequestBeforeGrant :: HasTestEnv => IO ()
+testRequestBeforeGrant =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      -- makeConnection gives the id that its second agent uses first
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      requestConnection a3 1 bId
+      liftIO $ threadDelay 1000000
+      -- the second device does not have the connection, and it kept the request of the third device
+      known2 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a2) (`getConn` bId)
+      liftIO $ known2 `shouldBe` False
+      kept2 <- readTVarIO (leaseReqs a2)
+      liftIO $ map (\(k, (d, _)) -> (k, d)) (M.toList kept2) `shouldBe` [((1, bId), d23)]
+      -- the third device had not asked for the connection when the request of the second device came: it kept nothing
+      kept3 <- readTVarIO (leaseReqs a3)
+      liftIO $ M.keys kept3 `shouldBe` []
+      -- the first device gives the connection to the device that asked first
+      liftIO $ keepConnection a1 bId False
+      getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      kept2' <- readTVarIO (leaseReqs a2)
+      liftIO $ M.keys kept2' `shouldBe` []
+      -- the second device sends what it asked the connection for, and gives it to the third device after that
+      sendRecv a2 bId b aId "from the second device"
+      getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      getUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      sendRecv a3 bId b aId "from the third device"
+      sendRecv b aId a3 bId "to the third device"
+      -- one grant on each of the two devices, and the third device has the connection
+      log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      log3 <- liftIO $ withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      liftIO $ do
+        moves log1 `shouldBe` [LLGranted]
+        moves log2 `shouldBe` [LLAccepted, LLGranted]
+        moves log3 `shouldBe` [LLAccepted]
+  where
+    -- without the refusals (the first device kept the connection, the second one had not sent yet)
+    moves :: [LeaseLogEntry] -> [LeaseLogEvent]
+    moves = filter (`elem` ([LLGranted, LLAccepted, LLRejected, LLForced] :: [LeaseLogEvent])) . map logEvent
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getUntil from $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId; _ -> False
+      rId <- getMsg to toConn body
+      ackMessage to toConn rId Nothing
+    getMsg :: HasCallStack => AgentClient -> ConnId -> MsgBody -> ExceptT AgentErrorType IO AgentMsgId
+    getMsg c connId body = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no message in 30 seconds" >> pure 0) pure
+      where
+        loop =
+          pGet c >>= \case
+            ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == connId && body' == body -> pure rId
+            _ -> loop
+    -- the next event that matches, within 30 seconds; the others are skipped
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+      where
+        loop = pGet c >>= \t -> unless (p t) loop
 
 testLeftRefusesGrant :: HasTestEnv => IO ()
 testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do

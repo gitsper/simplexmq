@@ -3531,9 +3531,16 @@ processLeaseMsg c deviceConn leaseMsg =
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
     LMReq connId ->
       -- a device gets the connections of its user only, and a device that was removed gets none
-      whenM ((&&) <$> sameUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $ do
-        granted <- grantConnection c deviceConnId connId
-        if granted then sendLeaseGrants c deviceConn else retryGrant connId
+      -- (not the connection to the device itself: its lock is taken here, and it is never given)
+      unlessM ((connId == deviceConnId ||) <$> withStore' c (`deviceConnForgotten` deviceConnId)) $ do
+        -- Under the lock of the connection, as the grant that brings it (acceptGrant): the request is either kept
+        -- before the grant is accepted, or it finds the connection.
+        connUser_ <- withConnLock c connId "leaseRequest" $ connUser connId >>= \case
+          Nothing -> Nothing <$ keepLeaseRequest c userId deviceConnId connId
+          u -> pure u
+        when (connUser_ == Just userId) $ do
+          granted <- grantConnection c deviceConnId connId
+          if granted then sendLeaseGrants c deviceConn else retryGrant c deviceConnId connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
       -- a grant does not replace a connection of another user
       whenM (notOtherUser connId) $
@@ -3551,37 +3558,76 @@ processLeaseMsg c deviceConn leaseMsg =
       atomically $ writeTQueue (leaseQ c) ("", deviceConnId, AEvt SAEConn $ DEV_REMOVED abandoned)
     LMConfirmed -> pure ()
   where
-    -- The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
-    -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
-    -- (a group, a contact that writes) can be busy every time it is asked. So the holder tries again itself for
-    -- some seconds, in the short times between its work: one thread for a connection, for the device that asked
-    -- first. It stops when the connection is given to that device, or after 10 seconds.
-    -- Also a device that does not have the connection keeps the request for this time: a request reaches all devices
-    -- once, and a connection that was on its way to this device when the request came was asked for again only by
-    -- the timer of the other device (seconds for each device that the connection passed). The device gives the
-    -- connection when it gets it and has sent (leaseWanted).
-    -- Only a device that asked for the connection itself and waits for it keeps the request: a device that gave the
-    -- connection and got a second request of the same device after that kept it, and gave the connection away again
-    -- when it had it the next time, seconds later, to a device that did not want it any more.
-    retryGrant connId =
-      whenM (atomically $ stateTVar (leaseAsked c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
-        void . lift . forkIO $ do
-          let loop :: Int -> AM' ()
-              loop n = when (n > 0) $ do
-                liftIO $ threadDelay 100000
-                r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
-                  ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
-                    granted <- grantConnection c deviceConnId connId
-                    when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
-                    pure granted
-                case r of
-                  Right False -> loop (n - 1)
-                  _ -> pure ()
-          loop 100 `E.finally` atomically (modifyTVar' (leaseAsked c) $ S.delete connId)
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
-    sameUser connId = (== Just userId) <$> connUser connId
     notOtherUser connId = maybe True (== userId) <$> connUser connId
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
+
+-- | The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
+-- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
+-- (a group, a contact that writes) can be busy every time it is asked. So the holder tries again itself for
+-- some seconds, in the short times between its work: one thread for a connection, for the device that asked
+-- first. It stops when the connection is given to that device, or after 10 seconds.
+-- Also a device that does not have the connection keeps the request for this time: a request reaches all devices
+-- once, and a connection that was on its way to this device when the request came was asked for again only by
+-- the timer of the other device (seconds for each device that the connection passed). The device gives the
+-- connection when it gets it and has sent (leaseWanted).
+-- Only a device that asked for the connection itself and waits for it keeps the request: a device that gave the
+-- connection and got a second request of the same device after that kept it, and gave the connection away again
+-- when it had it the next time, seconds later, to a device that did not want it any more.
+-- A device that never had the connection has no record of it and cannot tell whose it is: it keeps such a request
+-- apart (keepLeaseRequest), and this starts when the grant brought the connection (acceptGrant).
+retryGrant :: AgentClient -> ConnId -> ConnId -> AM ()
+retryGrant c deviceConnId connId =
+  whenM (atomically $ stateTVar (leaseAsked c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
+    void . lift . forkIO $ do
+      let loop :: Int -> AM' ()
+          loop n = when (n > 0) $ do
+            liftIO $ threadDelay 100000
+            r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
+              ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
+                granted <- grantConnection c deviceConnId connId
+                when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+                pure granted
+            case r of
+              Right False -> loop (n - 1)
+              _ -> pure ()
+      loop 100 `E.finally` atomically (modifyTVar' (leaseAsked c) $ S.delete connId)
+
+-- | A request for a connection that this device has no record of. A device gets its connections with grants, so
+-- this is the state of a device that asked for a connection for the first time while its grant is on its way: the
+-- device that had the connection gave it away and drops the request, and without this the request was lost here
+-- too (the other device got the connection only when it asked again, E9q2).
+-- The request is kept in memory for 10 seconds, as a request to a device that has the connection (retryGrant):
+-- - only when this device asked for the connection itself and waits for it (leaseWanted), as there;
+-- - one for a connection and a user, of the device that asked first;
+-- - for the user of the device connection that it came by. Only a grant that is accepted for the same user reads
+--   it (acceptGrant), and the connection belongs to that user then. Without a record of the connection its user
+--   is not known here, so the request of a device of another user of this agent is kept apart: it does not
+--   replace this user's request, and it is never answered with this user's connection.
+-- Called under the lock of the connection.
+keepLeaseRequest :: AgentClient -> UserId -> ConnId -> ConnId -> AM ()
+keepLeaseRequest c userId deviceConnId connId =
+  whenM (M.member connId <$> readTVarIO (leaseWanted c)) $ do
+    now <- liftIO getCurrentTime
+    atomically $ modifyTVar' (leaseReqs c) $ M.alter (Just . keep now) (userId, connId)
+  where
+    keep now = \case
+      Just r@(_, t) | diffUTCTime now t < leaseRequestKept -> r
+      _ -> (deviceConnId, now)
+
+-- | The request that was kept for the connection before this device had it, to answer now: the grant that brought
+-- the connection was accepted for this user. Not a request of the device that gave the connection: it had the
+-- connection after it asked. Not a request that is older than 10 seconds: the device asked again, or gave up.
+takeLeaseRequest :: AgentClient -> UserId -> ConnId -> ConnId -> UTCTime -> STM (Maybe ConnId)
+takeLeaseRequest c userId fromDeviceConnId connId now =
+  stateTVar (leaseReqs c) $ \m -> (M.lookup (userId, connId) m >>= fresh, M.delete (userId, connId) m)
+  where
+    fresh (deviceConnId, t)
+      | deviceConnId /= fromDeviceConnId && diffUTCTime now t < leaseRequestKept = Just deviceConnId
+      | otherwise = Nothing
+
+leaseRequestKept :: NominalDiffTime
+leaseRequestKept = 10
 
 -- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
 -- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
@@ -3694,7 +3740,13 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
         _ -> False <$ liftIO (createLeaseLog db connId LLRejected epoch)
       liftIO $ deleteGrantParts db deviceConnId connId
       pure accepted
-    when accepted $ liftIO getCurrentTime >>= \ts -> atomically $ modifyTVar' (leaseWanted c) $ M.adjust (const $ Just ts) connId
+    when accepted $ do
+      ts <- liftIO getCurrentTime
+      atomically $ modifyTVar' (leaseWanted c) $ M.adjust (const $ Just ts) connId
+      -- The request of another device that came before this grant (keepLeaseRequest): this device gives the
+      -- connection to it when it has sent, or after 10 seconds (grantConnection), without another request.
+      -- After the lock of the connection: a request is kept only under it, while the connection is not here.
+      atomically (takeLeaseRequest c userId deviceConnId connId ts) >>= mapM_ (\reqDeviceConnId -> retryGrant c reqDeviceConnId connId)
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
       -- R-FENCE is checked in full before the lock is taken, and under the lock only its window is checked: the

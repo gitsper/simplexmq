@@ -376,6 +376,11 @@ data AgentClient = AgentClient
     -- The connections that this device asked for, to send: with the time when it got the connection. Until it
     -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
     leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
+    -- The requests of other devices for connections that this device asked for itself and does not have yet (it
+    -- gets its connections with grants): the device connection that the request came by and the time when it came,
+    -- for the user of that device connection. The grant that brings the connection to this device, for the same
+    -- user, starts the answer (see keepLeaseRequest, acceptGrant). Not stored: a request is kept for 10 seconds.
+    leaseReqs :: TVar (Map (UserId, ConnId) (ConnId, UTCTime)),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
@@ -580,6 +585,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseAsked <- newTVarIO S.empty
   leaseForcing <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
+  leaseReqs <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
@@ -639,6 +645,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseAsked,
         leaseForcing,
         leaseWanted,
+        leaseReqs,
         leaseGrantMsgs,
         leaseGrantsQueuing,
         leaseSentMsgs,
