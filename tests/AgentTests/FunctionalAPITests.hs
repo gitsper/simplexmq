@@ -603,6 +603,7 @@ functionalAPITests ps = do
     it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
     it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
     it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
+    it "should not take a grant from a device that this device forgot" $ withSmpServer ps testForgottenGrantDropped
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -5120,6 +5121,41 @@ testDeviceRcvLostOldConfirm = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
   get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
   get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+
+-- E8, F22, Q2 (a) (E9f3): after this device forgot a device (it was removed or lost), it does not take a grant from it:
+-- the chat takes such conversations by force instead (takeForgotten). Here the second device has the connection and
+-- gives it back after the first one forgot it, which it does not know: the first device does not hold it.
+testForgottenGrantDropped :: HasTestEnv => IO ()
+testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  giveConn a1 d2 bId
+  untilLease a1 bId False
+  untilLease a2 bId True
+  forgetDeviceConnection a1 d2
+  giveConn a2 d1 bId
+  untilLease a2 bId False
+  liftIO $ threadDelay 3000000
+  ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ holds `shouldBe` False
+  where
+    -- the fence of the device that gives can be closed for a moment after it got the connection
+    giveConn c deviceConnId connId = go (20 :: Int)
+      where
+        go n =
+          releaseConnections c deviceConnId [connId] >>= \case
+            [_] -> pure ()
+            _
+              | n > 0 -> liftIO (threadDelay 500000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure "the connection was not given"
+    untilLease :: HasCallStack => AgentClient -> ConnId -> Bool -> ExceptT AgentErrorType IO ()
+    untilLease c connId v = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no LEASE event in 30 seconds") pure
+      where
+        loop = pGet c >>= \case
+          ("", c', AEvt SAEConn (LEASE v')) | c' == connId && v' == v -> pure ()
+          _ -> loop
 
 -- E8, F19, (ii) (E9f3): a connection that another device holds is deleted here only (its queues stay at the routers
 -- for that device). What its lease knows of a forced takeover is kept as a notice for the user, and the leases that

@@ -3707,8 +3707,12 @@ processLeaseMsg c deviceConn leaseMsg =
         sendLeaseGrants c deviceConn
         unless granted $ retryGrant connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
-      -- a grant does not replace a connection of another user
-      whenM (notOtherUser connId) $
+      -- A grant does not replace a connection of another user. And not from a device that this device forgot
+      -- (removed, or lost): its conversations are taken by force instead (the chat's takeForgotten), at an epoch above
+      -- every notice that this device read, which notifies the other devices as any takeover does. A grant of the
+      -- forgotten device can come from a chain whose forced takeover a device did not read (E9f3; E8, F22, Q2 (a)).
+      -- Its notices of forced takeovers are still processed (LMForced below).
+      whenM ((&&) <$> notOtherUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $
         acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
     LMForced {connId, epoch} ->
       -- also from a device that was removed: it may still run and have taken the connection
