@@ -3011,6 +3011,9 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
       forM_ (L.nonEmpty msgIds_) $ \msgIds -> do
         notify $ MERRS (L.map unId msgIds) err
       incSMPServerStat' c userId server sentExpiredErrs (length msgIds_ + 1)
+#if !defined(dbPostgres)
+      resendExpiredGrants (msgId : msgIds_)
+#endif
     delMsg :: InternalId -> AM ()
     delMsg = delMsgKeep False
     delMsgKeep :: Bool -> InternalId -> AM ()
@@ -3021,6 +3024,23 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
       -- it yet (the delivery is resumed before the grants are, resumeLeaseGrants). In the transaction that removes
       -- the delivery: a grant with a last message that has its row and no delivery is sent (getLeaseGrantState).
       when keepForReceipt $ deleteLeaseGrantSent db connId (unId msgId)
+#endif
+#if !defined(dbPostgres)
+    -- The last part of a grant to another device of the user expired (QUOTA, or the router of the device did not
+    -- answer for the time of a message): the grant stays in the store (the device did not get it, and no device
+    -- holds the connection), its entry of leaseGrantMsgs is removed, and its parts are put into the queue again
+    -- (E9g2b). Before that the entry said "queued" until the agent started again, and the conversation stayed on no
+    -- device. sendLeaseGrants finds the last message without its row (LGUnsent). A part before the last one that
+    -- expires has no entry: the last part is behind it and expires too, then the grant is sent again.
+    -- In a thread of its own, under the lock of the device connection as the other callers: not in this worker.
+    resendExpiredGrants :: [InternalId] -> AM ()
+    resendExpiredGrants expiredIds = do
+      let expired = S.fromList $ map (\i -> (connId, unId i)) expiredIds
+      resend <- atomically $ stateTVar (leaseGrantMsgs c) $ \m ->
+        let (gone, rest) = M.partitionWithKey (\k _ -> S.member k expired) m in (not $ M.null gone, rest)
+      when resend $ void . lift . forkIO . void . tryAllErrors' $
+        withConnLock c connId "resendExpiredGrants" $
+          withStore c (`getConn` connId) >>= \(SomeConn _ deviceConn) -> sendLeaseGrants c deviceConn
 #endif
     notify :: forall e. AEntityI e => AEvent e -> AM ()
     notify cmd = atomically $ writeTBQueue subQ ("", connId, AEvt (sAEntity @e) cmd)

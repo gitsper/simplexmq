@@ -576,6 +576,7 @@ functionalAPITests ps = do
     it "should complete a grant of many parts when the device that gets it comes online" $ withSmpServer ps $ testGrantOffline 2000 False
     it "should complete a grant of many parts after the device that gives it was restarted" $ withSmpServer ps $ testGrantOffline 2000 True
     it "should send a grant again after a restart when its parts expired while the queue was full" $ withSmpServer ps $ testGrantOffline' 2000 True True
+    it "should send a grant again in the same run when its parts expired while the queue was full" $ withSmpServer ps $ testGrantOffline' 2000 False True
     it "should keep the connections given to another device when the profile is deleted here" $ withSmpServer ps testDeleteUserAfterRelease
     it "should not give a connection to a device that the user did not confirm" $ withSmpServer ps testPreparedDevice
     it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
@@ -4065,10 +4066,14 @@ testGrantRcvHashes n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
 -- of the grant into the queue again (E9g2: the grant records the message with its last part, resumeLeaseGrants
 -- reads it), so the same count of messages waits for the second device after the start as before the stop, and the
 -- second device gets the grant once.
--- With expire (and restartSender) the parts that wait on the first device expire before it is stopped (the time
--- that a message waits at QUOTA is 5 s for this device here, 7 days by default): they are deleted, the grant stays.
--- The device that is started again finds the grant without the message of its last part and puts all parts into the
--- queue again; the second device gets the first parts twice and accepts the grant once.
+-- With expire and restartSender the parts that wait on the first device are deleted from its store before it is
+-- stopped, as the expiry deletes them (the time that a message waits at QUOTA is 7 days by default), and before the
+-- agent sent the grant again (it does that in the same run since E9g2b; a stop between the two leaves this state):
+-- the grant stays. The device that is started again finds the grant without the message of its last part and puts
+-- all parts into the queue again; the second device gets the first parts twice and accepts the grant once.
+-- With expire and without restartSender the parts expire on the running device (5 s at QUOTA for this device here):
+-- it puts all parts of the grant into the queue again in the same run (E9g2b; before, the grant counted as queued
+-- until the next start, and no device held the conversation), and the second device accepts the grant once.
 testGrantOffline :: HasTestEnv => Int -> Bool -> IO ()
 testGrantOffline notSent restartSender = testGrantOffline' notSent restartSender False
 
@@ -4077,10 +4082,11 @@ testGrantOffline' notSent restartSender expire =
   withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
     if restartSender
       then do
-        let cfg1 = if expire then agentCfg {quotaExceededTimeout = 5, messageRetryInterval = fastMessageRetryInterval} else agentCfg
-        conns <- withAgent 1 cfg1 initAgentServers testDB $ \a1 -> offlinePhase a1 b
+        conns <- withAgent 1 agentCfg initAgentServers testDB $ \a1 -> offlinePhase a1 b
         withAgent 1 agentCfg initAgentServers testDB $ \a1 -> onlinePhase a1 b conns
-      else withAgent 1 agentCfg initAgentServers testDB $ \a1 -> offlinePhase a1 b >>= onlinePhase a1 b
+      else do
+        let cfg1 = if expire then agentCfg {quotaExceededTimeout = 5, messageRetryInterval = fastMessageRetryInterval} else agentCfg
+        withAgent 1 cfg1 initAgentServers testDB $ \a1 -> offlinePhase a1 b >>= onlinePhase a1 b
   where
     offlinePhase :: AgentClient -> AgentClient -> IO ((ConnId, ConnId, ConnId, ConnId), Int)
     offlinePhase a1 b = do
@@ -4127,20 +4133,47 @@ testGrantOffline' notSent restartSender expire =
       waiting <- deliveriesTo a1 d2
       putStrLn $ "DIAG grant offline: " <> show waiting <> " messages wait for the second device"
       waiting `shouldSatisfy` (\n -> n > 0 && n < nParts)
-      if expire
-        then do
-          -- the parts that wait expire and are deleted (the events are read: the delivery reports each try);
-          -- the grant stays, and after the start all its parts wait: the queue at the router is still full
-          withAsync (drain a1) $ \_ -> waitNoDeliveries a1 d2 (600 :: Int)
+      case (expire, restartSender) of
+        (True, True) -> do
+          -- the parts that wait are deleted as the expiry deletes them (the delivery and the message), here before
+          -- the agent stops; the grant stays, and after the start all its parts wait: the queue at the router is
+          -- still full
+          deleteDeliveries a1 d2
+          deliveriesTo a1 d2 `shouldReturn` 0
           runRight (connectionHasWork a1 d2) `shouldReturn` True
           pure (conns, nParts)
-        else pure (conns, waiting)
-    waitNoDeliveries c deviceConn n = do
-      waiting <- deliveriesTo c deviceConn
-      when (waiting > 0) $
+        (True, False) -> do
+          -- check 1: all parts are in the queue, and the grant records the message with its last part
+          Just last0 <- grantLastMsg a1 bId
+          -- check 2: the parts that wait expire (the events are read: the delivery reports each try), and the
+          -- agent puts all parts into the queue again, in this run: the grant records a later message
+          withAsync (drain a1) $ \_ -> waitGrantAgain a1 bId last0 (600 :: Int)
+          -- check 3: the grant is still not sent, the device has work
+          runRight (connectionHasWork a1 d2) `shouldReturn` True
+          pure (conns, nParts)
+        _ -> pure (conns, waiting)
+    -- the deliveries of the messages for the device and the messages, as deleteSndMsgDelivery deletes them
+    deleteDeliveries :: AgentClient -> ConnId -> IO ()
+    deleteDeliveries c deviceConn =
+      withTransaction (store $ agentEnv c) $ \db -> do
+        ids <- DB.query db "SELECT internal_id FROM snd_message_deliveries WHERE conn_id = ?" (Only deviceConn) :: IO [Only Int64]
+        forM_ ids $ \(Only i) -> do
+          DB.execute db "DELETE FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ?" (deviceConn, i)
+          DB.execute db "DELETE FROM messages WHERE conn_id = ? AND internal_id = ?" (deviceConn, i)
+    -- the message of the device connection with the last part of the grant of the connection (E9g2)
+    grantLastMsg :: AgentClient -> ConnId -> IO (Maybe Int64)
+    grantLastMsg c conn =
+      withTransaction (store $ agentEnv c) $ \db ->
+        (DB.query db "SELECT last_msg_id FROM lease_grants WHERE conn_id = ?" (Only conn) :: IO [Only (Maybe Int64)]) >>= \case
+          Only m : _ -> pure m
+          _ -> pure Nothing
+    waitGrantAgain :: AgentClient -> ConnId -> Int64 -> Int -> IO ()
+    waitGrantAgain c conn last0 n = do
+      last_ <- grantLastMsg c conn
+      unless (maybe False (> last0) last_) $
         if n <= 0
-          then expectationFailure "the parts of the grant did not expire"
-          else threadDelay 100000 >> waitNoDeliveries c deviceConn (n - 1)
+          then expectationFailure "check 2: the parts of the grant were not put into the queue again"
+          else threadDelay 100000 >> waitGrantAgain c conn last0 (n - 1)
     -- the messages for the device that are not sent yet
     deliveriesTo :: AgentClient -> ConnId -> IO Int
     deliveriesTo c deviceConn =
@@ -4155,8 +4188,9 @@ testGrantOffline' notSent restartSender expire =
         threadDelay 3000000
         runRight (connectionHasWork a1 d2) `shouldReturn` True
         -- a device that was started again did not put the parts into the queue a second time; the parts that
-        -- expired before it was stopped are all in the queue again
-        deliveriesTo a1 d2 `shouldReturn` waiting
+        -- expired before it was stopped are all in the queue again. A device that runs on puts them there again
+        -- every 5 s here: the count is not fixed.
+        when (restartSender || not expire) $ deliveriesTo a1 d2 `shouldReturn` waiting
         withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> do
           t0 <- getCurrentTime
           runRight_ $ subscribeAllConnections a2 False Nothing
