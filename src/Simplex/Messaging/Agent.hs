@@ -3264,12 +3264,14 @@ reclaimGrants c deviceConnId = do
     g <- asks random
     newDeviceId <- atomically $ C.randomBytes 16 g
     taken <- withConnLock c connId "reclaimGrants" $ withStore c $ \db -> runExceptT $ do
-      lease@ConnLease {holds, epoch = known} <- liftIO $ getConnLease db connId
+      lease@ConnLease {holds, epoch = known, fe, fs} <- liftIO $ getConnLease db connId
       liftIO $ deleteLeaseGrantTo db connId deviceConnId
       SomeConn _ conn <- ExceptT $ getConn db connId
       let ConnData {userId} = toConnData conn
       case smpDecode snapshot of
-        Right snap | not holds && known == epoch -> do
+        -- not after the notice of a forced takeover of another device (fs > fe): that device has the connection.
+        -- Its epoch can be below the epoch of the grant, so the epoch alone does not say it.
+        Right snap | not holds && known == epoch && fs <= fe -> do
           ExceptT $ importConnSnapshot db userId snap
           liftIO $ do
             deviceId <- getOrCreateDeviceId db userId newDeviceId

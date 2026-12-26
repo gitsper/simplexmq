@@ -151,7 +151,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setConnLease, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
@@ -591,6 +591,7 @@ functionalAPITests ps = do
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
+    it "should not take back a grant after the notice of a forced takeover of another device" $ withSmpServer ps testReclaimGrantForced
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
 #endif
@@ -4589,6 +4590,44 @@ testReclaimGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
+
+-- | As testReclaimGrant, but a third device took the connection by force after the grant was made: its notice was
+-- read (it is written to the lease here, with an epoch that is not above the epoch of the grant, so only the forced
+-- epoch that was seen, fs, says it). The grant is not taken back when the device connection is deleted: the device
+-- that took the connection has it.
+testReclaimGrantForced :: HasTestEnv => IO ()
+testReclaimGrantForced = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device left: the grant cannot be delivered
+  deleteConnection a2 d1
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  liftIO (timeout 10000000 $ grantNotSent a1 d2 bId False False) >>= maybe (liftIO $ expectationFailure "the grant was not refused in 10 seconds") pure
+  -- what the notice of the takeover of another device leaves when its epoch is not above the epoch of the grant
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> do
+    lease@ConnLease {epoch, fe} <- getConnLease db bId
+    (epochN epoch, fe) `shouldBe` (1, noEpoch)
+    setConnLease db bId (lease {fs = Epoch 1 ""} :: ConnLease)
+  deleteConnection a1 d2
+  liftIO $ threadDelay 1000000
+  ConnLease {holds, epoch = epoch'} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ (holds, epochN epoch') `shouldBe` (False, 1)
+  log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  liftIO $ map logEvent log1 `shouldBe` [LLGranted]
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  pure ()
+  where
+    -- the connection is given and the router refused the grant: the two events come from different threads
+    grantNotSent :: AgentClient -> ConnId -> ConnId -> Bool -> Bool -> IO ()
+    grantNotSent _ _ _ True True = pure ()
+    grantNotSent c d connId given refused =
+      get c >>= \case
+        ("", cId, LEASE False) | cId == connId -> grantNotSent c d connId True refused
+        ("", cId, MERR _ (SMP _ AUTH)) | cId == d -> grantNotSent c d connId given True
+        r -> expectationFailure $ "unexpected event: " <> show r
 
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =
