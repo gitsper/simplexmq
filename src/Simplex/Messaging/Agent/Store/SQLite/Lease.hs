@@ -59,6 +59,10 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getLeaseGrants,
     deleteLeaseGrant,
     deleteLeaseGrantTo,
+    LeaseGrantState (..),
+    getLeaseGrantState,
+    setLeaseGrantMsg,
+    deleteLeaseGrantSent,
     deviceConnLive,
     getUserConnLeases,
     saveGrantPart,
@@ -107,7 +111,8 @@ schemaMigrations =
     ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left),
     ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
     ("l20261224_lease_snd_taken", l20261224_lease_snd_taken, Just down_l20261224_lease_snd_taken),
-    ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices)
+    ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices),
+    ("l20261226_lease_grant_sent", l20261226_lease_grant_sent, Just down_l20261226_lease_grant_sent)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -210,6 +215,23 @@ down_l20261225_lease_notices :: Query
 down_l20261225_lease_notices =
   [sql|
 DROP TABLE lease_notices;
+|]
+
+-- | The message of the device connection that carries the last part of the grant, once all its parts are in the
+-- delivery queue (E9g2). Without it an agent that starts cannot tell a grant whose parts wait in the queue from a
+-- grant that was never put there, and puts every grant that is not sent into the queue again.
+l20261226_lease_grant_sent :: Query
+l20261226_lease_grant_sent =
+  [sql|
+ALTER TABLE lease_grants ADD COLUMN last_msg_id INTEGER;
+CREATE INDEX idx_lease_grants_last_msg_id ON lease_grants(to_conn_id, last_msg_id);
+|]
+
+down_l20261226_lease_grant_sent :: Query
+down_l20261226_lease_grant_sent =
+  [sql|
+DROP INDEX idx_lease_grants_last_msg_id;
+ALTER TABLE lease_grants DROP COLUMN last_msg_id;
 |]
 
 down_l20261221_lease_left :: Query
@@ -642,7 +664,7 @@ getLeaseBounds db userId connId = do
   notice <- getLeaseNotice db userId connId
   pure (max epoch notice, max fs notice)
 
--- | A grant made: it is written with the change of the holder, and deleted when all its parts are in the delivery queue.
+-- | A grant made: it is written with the change of the holder, and deleted when its last part is sent.
 data LeaseGrant = LeaseGrant {connId :: ConnId, toConnId :: ConnId, epoch :: Epoch, fe :: Epoch, snapshot :: ByteString}
 
 createLeaseGrant :: DB.Connection -> LeaseGrant -> IO ()
@@ -661,6 +683,44 @@ getLeaseGrants db toConnId =
 deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
 deleteLeaseGrant db connId (Epoch en ed) =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+
+-- | Where the parts of a grant are (E9g2).
+data LeaseGrantState
+  = -- | not in the delivery queue: never put there, or the delivery of the last part failed or expired
+    LGUnsent
+  | -- | in the delivery queue: the message with the last part waits to be sent
+    LGQueued Int64
+  | -- | the router accepted the last part
+    LGSent
+  | -- | there is no such grant (it was sent and deleted, or taken back)
+    LGGone
+  deriving (Eq, Show)
+
+-- | Read from the store, so that it holds after the agent started again. A message that was sent keeps its row
+-- (the row of a sent A_MSG stays for a receipt, until it expires after 21 days) and has no delivery; a message
+-- that expired while the queue of the device was full (QUOTA) or that failed otherwise has no row.
+getLeaseGrantState :: DB.Connection -> ConnId -> Epoch -> IO LeaseGrantState
+getLeaseGrantState db connId (Epoch en ed) =
+  DB.query db "SELECT to_conn_id, last_msg_id FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed) >>= \case
+    [] -> pure LGGone
+    (_ :: ConnId, Nothing) : _ -> pure LGUnsent
+    (toConnId, Just msgId) : _ -> do
+      ds :: [Only Int] <- DB.query db "SELECT COALESCE(failed, 0) FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ?" (toConnId, msgId)
+      ms :: [Only Int] <- DB.query db "SELECT 1 FROM messages WHERE conn_id = ? AND internal_id = ? LIMIT 1" (toConnId, msgId)
+      pure $
+        if null ds
+          then if null ms then LGUnsent else LGSent
+          else if any ((== 0) . fromOnly) ds then LGQueued msgId else LGUnsent
+
+-- | All parts of the grant are in the delivery queue; the message with the last part.
+setLeaseGrantMsg :: DB.Connection -> ConnId -> Epoch -> Int64 -> IO ()
+setLeaseGrantMsg db connId (Epoch en ed) msgId =
+  DB.execute db "UPDATE lease_grants SET last_msg_id = ? WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (msgId, connId, en, ed)
+
+-- | The message of the device connection was sent: the grant that it carries the last part of is done.
+deleteLeaseGrantSent :: DB.Connection -> ConnId -> Int64 -> IO ()
+deleteLeaseGrantSent db toConnId msgId =
+  DB.execute db "DELETE FROM lease_grants WHERE to_conn_id = ? AND last_msg_id = ?" (toConnId, msgId)
 
 -- | The connections of the user that were given or taken, and whether this device holds them. A connection that
 -- is not here was never given or taken: the device that has its record holds it, another device has no record.

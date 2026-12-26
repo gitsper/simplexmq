@@ -39,6 +39,7 @@ leaseStoreTests = around withDB $ do
     it "should remove rows of deleted connections" testOrphans
     it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
     it "should keep the notice of a forced takeover of a connection that the device does not have while its user is there" testLeaseNotices
+    it "should say where the parts of a grant are from the store" testLeaseGrantState
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
 withDB :: (DBOpts -> IO a) -> IO a
@@ -213,6 +214,54 @@ testLeaseNotices opts = do
   where
     e1 = Epoch 1 "device1"
     e2 = Epoch 2 "device2"
+
+-- E9g2: an agent that starts reads from the store whether the parts of a grant wait in the delivery queue (they
+-- are not put there again), were sent (the grant is done) or are gone (they are put there again).
+testLeaseGrantState :: DBOpts -> IO ()
+testLeaseGrantState opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('dev1' AS BLOB), 'INV', 1, 1)"
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGGone
+    createLeaseGrant db $ grant e1
+    -- the parts were not put into the queue
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGUnsent
+    getLeaseGrantState db "conn1" e2 `shouldReturn` LGGone
+    -- the parts are in the queue: the message with the last part has a delivery
+    DB.execute_ db "INSERT INTO messages (conn_id, internal_id, internal_ts, msg_type) VALUES (CAST('dev1' AS BLOB), 5, '2026-12-25 00:00:00', CAST('M' AS BLOB))"
+    DB.execute_ db "INSERT INTO snd_message_deliveries (conn_id, snd_queue_id, internal_id) VALUES (CAST('dev1' AS BLOB), 1, 5)"
+    setLeaseGrantMsg db "conn1" e1 5
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGQueued 5
+    -- a delivery that failed is not tried again
+    DB.execute_ db "UPDATE snd_message_deliveries SET failed = 1"
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGUnsent
+    DB.execute_ db "UPDATE snd_message_deliveries SET failed = 0"
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGQueued 5
+    -- sent: the delivery is deleted, the message stays for its receipt
+    DB.execute_ db "DELETE FROM snd_message_deliveries"
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGSent
+    -- another message that was sent to the device, and the same message of another device
+    deleteLeaseGrantSent db "dev1" 4
+    deleteLeaseGrantSent db "dev2" 5
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGSent
+    -- the message expired while the queue of the device was full: it is deleted, the parts are sent again
+    DB.execute_ db "DELETE FROM messages"
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGUnsent
+    -- the next grant of the connection replaces this one, and its parts were not put into the queue
+    createLeaseGrant db $ grant e2
+    getLeaseGrantState db "conn1" e1 `shouldReturn` LGGone
+    getLeaseGrantState db "conn1" e2 `shouldReturn` LGUnsent
+    -- the message with the last part was sent: the grant is deleted
+    setLeaseGrantMsg db "conn1" e2 6
+    deleteLeaseGrantSent db "dev1" 6
+    getLeaseGrantState db "conn1" e2 `shouldReturn` LGGone
+    (length <$> getLeaseGrants db "dev1") `shouldReturn` 0
+  closeDBStore st
+  where
+    e1 = Epoch 1 "device1"
+    e2 = Epoch 2 "device1"
+    grant e = LeaseGrant {connId = "conn1", toConnId = "dev1", epoch = e, fe = noEpoch, snapshot = "snapshot"}
 
 testOrphans :: DBOpts -> IO ()
 testOrphans opts = do

@@ -3014,7 +3014,14 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
     delMsg :: InternalId -> AM ()
     delMsg = delMsgKeep False
     delMsgKeep :: Bool -> InternalId -> AM ()
-    delMsgKeep keepForReceipt msgId = withStore' c $ \db -> deleteSndMsgDelivery db connId sq msgId keepForReceipt
+    delMsgKeep keepForReceipt msgId = withStore' c $ \db -> do
+      deleteSndMsgDelivery db connId sq msgId keepForReceipt
+#if !defined(dbPostgres)
+      -- The last part of a grant that was put into the queue before the agent started: leaseGrantMsgs may not have
+      -- it yet (the delivery is resumed before the grants are, resumeLeaseGrants). In the transaction that removes
+      -- the delivery: a grant with a last message that has its row and no delivery is sent (getLeaseGrantState).
+      when keepForReceipt $ deleteLeaseGrantSent db connId (unId msgId)
+#endif
     notify :: forall e. AEntityI e => AEvent e -> AM ()
     notify cmd = atomically $ writeTBQueue subQ ("", connId, AEvt (sAEntity @e) cmd)
     notifyDel :: AEntityI e => InternalId -> AEvent e -> AM ()
@@ -3635,7 +3642,8 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
     _ -> pure False
 
 -- | Puts the parts of the grants to this device into its delivery queue.
--- A grant can be sent more than once (the agent stopped before deleting it): the receiver accepts an epoch once.
+-- A grant can still be sent more than once (the agent stopped after it put the parts into the queue and before it
+-- recorded that, or the router got a part and the agent stopped before it knew): the receiver accepts an epoch once.
 sendLeaseGrants :: AgentClient -> Connection c -> AM ()
 sendLeaseGrants c = \case
   DuplexConnection cData@ConnData {connId = deviceConnId} _ sqs -> do
@@ -3649,19 +3657,30 @@ sendLeaseGrants c = \case
       -- The grant, not the connection: the device can give the connection back and get it again before the
       -- delivery of the first grant is recorded as sent here.
       queued <- (\m -> (connId, epoch) `elem` [g | ((d, _), g) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
-      unless queued $ do
-        -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
-        atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
-        (`allFinally` atomically queued') $ do
-          mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
-            fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
-          sent <- case reverse mIds of
-            mId : _ -> atomically $ do
-              sent <- S.member (deviceConnId, mId) <$> readTVar (leaseSentMsgs c)
-              unless sent $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
-              pure sent
-            [] -> pure True
-          when sent $ withStore' c $ \db -> deleteLeaseGrant db connId epoch
+      -- leaseGrantMsgs is empty when the agent starts, so the store says where the parts are (E9g2): the message
+      -- with the last part is recorded in the grant when the parts are in the queue. Before that an agent that
+      -- started while the other device was offline put all parts into the queue again, at every start.
+      unless queued $ withStore' c (\db -> getLeaseGrantState db connId epoch) >>= \case
+        LGUnsent -> do
+          -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
+          atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
+          (`allFinally` atomically queued') $ do
+            mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
+              fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
+            case reverse mIds of
+              mId : _ -> do
+                sent <- atomically $ do
+                  sent <- S.member (deviceConnId, mId) <$> readTVar (leaseSentMsgs c)
+                  unless sent $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+                  pure sent
+                -- when the grant was deleted in the meantime (its last part was sent) nothing is recorded
+                withStore' c $ \db -> if sent then deleteLeaseGrant db connId epoch else setLeaseGrantMsg db connId epoch mId
+              [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+        -- the parts wait in the queue since before the agent started: they are not put there again
+        LGQueued mId -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+        -- the last part was sent and the agent stopped before it deleted the grant
+        LGSent -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+        LGGone -> pure ()
   _ -> pure ()
   where
     queued' = do

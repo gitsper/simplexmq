@@ -153,6 +153,7 @@ import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
+import Database.SQLite.Simple (Only (..))
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -4059,9 +4060,10 @@ testGrantRcvHashes n = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
 -- second device comes back it reads the parts, the first device sends the rest (it goes on when the second device
 -- tells it that the queue was read, QCONT; without that it would try again after 5 minutes), and the second device
 -- holds the connection, gets what the contact sent in the meantime, sends and receives.
--- With restartSender the first device is stopped and started again while its parts wait: it puts the parts of the
--- grant into the queue again (resumeLeaseGrants does not know that they are there), the second device gets the grant
--- twice and accepts it once.
+-- With restartSender the first device is stopped and started again while its parts wait: it does not put the parts
+-- of the grant into the queue again (E9g2: the grant records the message with its last part, resumeLeaseGrants
+-- reads it), so the same count of messages waits for the second device after the start as before the stop, and the
+-- second device gets the grant once.
 testGrantOffline :: HasTestEnv => Int -> Bool -> IO ()
 testGrantOffline notSent restartSender =
   withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
@@ -4071,7 +4073,7 @@ testGrantOffline notSent restartSender =
         withAgent 1 agentCfg initAgentServers testDB $ \a1 -> onlinePhase a1 b conns
       else withAgent 1 agentCfg initAgentServers testDB $ \a1 -> offlinePhase a1 b >>= onlinePhase a1 b
   where
-    offlinePhase :: AgentClient -> AgentClient -> IO (ConnId, ConnId, ConnId, ConnId)
+    offlinePhase :: AgentClient -> AgentClient -> IO ((ConnId, ConnId, ConnId, ConnId), Int)
     offlinePhase a1 b = do
       conns@(aId, bId, _, d2) <- withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> runRight $ do
         (aId, bId) <- makeConnection a1 b
@@ -4112,15 +4114,26 @@ testGrantOffline notSent restartSender =
         -- the contact sends: the message waits at the router
         (mId, _) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "while no device holds"
         get b =##> \case ("", c, A.SENT mId' _) -> c == aId && mId' == mId; _ -> False
-      pure conns
-    onlinePhase :: AgentClient -> AgentClient -> (ConnId, ConnId, ConnId, ConnId) -> IO ()
-    onlinePhase a1 b (aId, bId, _, d2) =
+      -- the parts that the router did not take wait on the first device
+      waiting <- deliveriesTo a1 d2
+      putStrLn $ "DIAG grant offline: " <> show waiting <> " messages wait for the second device"
+      waiting `shouldSatisfy` (\n -> n > 0 && n < nParts)
+      pure (conns, waiting)
+    -- the messages for the device that are not sent yet
+    deliveriesTo :: AgentClient -> ConnId -> IO Int
+    deliveriesTo c deviceConn =
+      withTransaction (store $ agentEnv c) $ \db ->
+        sum . map fromOnly <$> (DB.query db "SELECT COUNT(1) FROM snd_message_deliveries WHERE conn_id = ?" (Only deviceConn) :: IO [Only Int])
+    onlinePhase :: AgentClient -> AgentClient -> ((ConnId, ConnId, ConnId, ConnId), Int) -> IO ()
+    onlinePhase a1 b ((aId, bId, _, d2), waiting) =
       -- the events of the first device are read all the time: its queue of events is short
       withAsync (drain a1) $ \_ -> do
         when restartSender $ runRight_ $ subscribeAllConnections a1 False Nothing
         -- the second device stays offline for some seconds more: the grant is still not sent
         threadDelay 3000000
         runRight (connectionHasWork a1 d2) `shouldReturn` True
+        -- a device that was started again did not put the parts into the queue a second time
+        deliveriesTo a1 d2 `shouldReturn` waiting
         withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> do
           t0 <- getCurrentTime
           runRight_ $ subscribeAllConnections a2 False Nothing
@@ -4139,10 +4152,9 @@ testGrantOffline notSent restartSender =
           log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
           putStrLn $ "DIAG grant offline: log of the first device " <> show (map logEvent log1) <> ", of the second device " <> show (map logEvent log2)
           grantEvts log1 `shouldBe` [LLGranted]
-          take 1 (grantEvts log2) `shouldBe` [LLAccepted]
-          length (filter (== LLAccepted) $ grantEvts log2) `shouldBe` 1
-          unless restartSender $ grantEvts log2 `shouldBe` [LLAccepted]
-          -- the second device still holds the connection (also after the grant that came twice)
+          -- the grant came once, also from a device that was started again: one accept, no reject
+          grantEvts log2 `shouldBe` [LLAccepted]
+          -- the second device still holds the connection
           leases <- runRight $ connectionLeases a2 1
           lookup bId leases `shouldBe` Just True
           sendRecv a2 bId b aId "after the grant was sent"
