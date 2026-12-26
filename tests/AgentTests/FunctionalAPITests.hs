@@ -585,6 +585,8 @@ functionalAPITests ps = do
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
+    it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False
+    it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
@@ -4743,6 +4745,182 @@ testForcedTakeoverNotHad =
       liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
       log' <- liftIO $ withTransaction (store $ agentEnv c) (`getLeaseLog` connId)
       liftIO $ map logEvent log' `shouldBe` []
+
+-- | E9g3 (#228): the first device gave the connection to the second device, which is offline, and takes it back by
+-- force. The router keeps 4 messages in a queue (128 at the routers).
+--
+-- lastPartWaits = False: a grant of 12 parts or more. The router took the first parts and refused the next one
+-- (QUOTA); the last part was never tried. The notice of a forced takeover waits behind the parts, and the router
+-- cannot accept it before the second device read its queue: the takeover would not end while that device is
+-- offline. The first device must have the connection again in bounded time, with the keys that it had (no forced
+-- takeover is needed: the second device cannot get a grant whose last part no router has), get what the contact
+-- sent in the meantime, send and receive. The second device comes back, reads the parts that the router has, and
+-- does not get the connection; then it asks for it and gets it with a new grant.
+--
+-- lastPartWaits = True: a grant of 5 parts. The router took 4 and refused the last one, which the first device
+-- tries again and again: it may be accepted at any time, so the first device does not treat the grant as not sent.
+-- Its forced takeover starts and does not end while the second device is offline (the limit that stays, see
+-- research/E9g-grant-size.md in the planning repo): its notice is not at the router. When the second device comes
+-- back it gets the grant, then the notice, and stops; the first device holds after the wait of the takeover.
+testForcedGrantQueued :: HasTestEnv => Int -> Bool -> IO ()
+testForcedGrantQueued notSent lastPartWaits =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      (aId, bId, d2) <- withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        -- a message that gets no receipt, and the rows of notSent more: the snapshot is 61 bytes larger for each
+        (lastId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "no receipt"
+        liftIO $ getUntil a1 $ \case ("", c, AEvt SAEConn (A.SENT mId _)) -> c == bId && mId == lastId; _ -> False
+        rId <- liftIO $ untilMsg b aId "no receipt"
+        ackMessage b aId rId Nothing
+        liftIO $ insertDeliveredCopies a1 bId lastId notSent
+        liftIO $ threadDelay 500000
+        pure (aId, bId, d2)
+      -- the second device is offline; the first device gives the connection to it
+      size <-
+        withTransaction (store $ agentEnv a1) (`exportConnSnapshot` bId) >>= \case
+          Right s -> pure $ B.length $ smpEncode s
+          Left e -> expectationFailure ("snapshot: " <> show e) >> pure 0
+      let nParts = (size + grantPartSize - 1) `div` grantPartSize
+      putStrLn $ "DIAG forced, grant queued: snapshot of " <> show size <> " bytes, " <> show nParts <> " parts"
+      if lastPartWaits then nParts `shouldBe` 5 else nParts `shouldSatisfy` (> 8)
+      given <- runRight $ releaseConnections a1 d2 [bId]
+      given `shouldBe` [bId]
+      -- the first device does not hold the connection any more, and the router refused a part: the queue is full
+      timeout 60_000000 (waitEvts a1 [isLease bId False, isQuota d2]) `shouldReturn` Just ()
+      waiting <- pendingParts a1 d2
+      putStrLn $ "DIAG forced, grant queued: " <> show waiting <> " messages wait for the second device"
+      -- the router has 4 parts, the rest waits on the first device
+      waiting `shouldBe` nParts - 4
+      held a1 bId False
+      if lastPartWaits
+        then lastPartTried a1 b aId bId
+        else lastPartNotTried a1 b aId bId d2
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    lastPartNotTried :: AgentClient -> AgentClient -> ConnId -> ConnId -> ConnId -> IO ()
+    lastPartNotTried a1 b aId bId d2 = do
+      -- the contact sends: no device holds the connection, the message waits at the router
+      (mId, _) <- runRight $ A.sendMessage b aId PQEncOn SMP.noMsgFlags "while no device holds"
+      getUntil b $ \case ("", c, AEvt SAEConn (A.SENT mId' _)) -> c == aId && mId' == mId; _ -> False
+      t0 <- getCurrentTime
+      started <- runRight $ takeConnectionForced a1 1 bId
+      started `shouldBe` True
+      -- the first device has the connection again while the second device is offline
+      r <- timeout 30_000000 $ untilEvt a1 $ isLease bId True
+      t1 <- getCurrentTime
+      putStrLn $ "DIAG forced, grant queued: " <> maybe "the first device does not have the connection" (const "the first device has the connection") r <> " " <> show (diffUTCTime t1 t0) <> " after it took it, the second device offline"
+      r `shouldBe` Just ()
+      held a1 bId True
+      -- without a forced takeover: the keys are the keys that the contact has
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      putStrLn $ "DIAG forced, grant queued: log of the first device " <> show (map logEvent log1)
+      filter (\e -> e == LLForcing || e == LLForced) (map logEvent log1) `shouldBe` []
+      Just rId <- timeout 60_000000 $ untilMsg a1 bId "while no device holds"
+      runRight_ $ ackMessage a1 bId rId Nothing
+      sendRecv a1 bId b aId "after the grant was taken back"
+      sendRecv b aId a1 bId "to the first device"
+      -- no part of the grant waits for the second device any more (the part that was being tried may)
+      waiting <- pendingParts a1 d2
+      waiting `shouldSatisfy` (<= 1)
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        runRight_ $ subscribeAllConnections a2 False Nothing
+        -- the second device reads the parts that the router has: it does not get the connection
+        withAsync (drain a1) $ \_ -> do
+          waitNoWork a1 d2 (600 :: Int)
+          threadDelay 3000000
+        leases2 <- runRight $ connectionLeases a2 1
+        lookup bId leases2 `shouldBe` Nothing
+        log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log2 `shouldBe` []
+        held a1 bId True
+        sendRecv a1 bId b aId "the first device still has it"
+        -- a new grant, with a newer epoch: the parts of the grant that was taken back do not get in its way
+        runRight_ $ requestConnection a2 1 bId
+        withAsync (drain a1) $ \_ ->
+          timeout 120_000000 (untilEvt a2 $ isLease bId True) `shouldReturn` Just ()
+        held a1 bId False
+        sendRecv a2 bId b aId "from the second device"
+        sendRecv b aId a2 bId "to the second device"
+        log2' <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log2' `shouldBe` [LLAccepted]
+    lastPartTried :: AgentClient -> AgentClient -> ConnId -> ConnId -> IO ()
+    lastPartTried a1 b aId bId = do
+      started <- runRight $ takeConnectionForced a1 1 bId
+      started `shouldBe` True
+      -- nearly twice the wait of a takeover (4.5 s): it did not end, the grant is not taken back
+      threadDelay 8000000
+      held a1 bId False
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      map logEvent log1 `shouldBe` [LLGranted, LLForcing]
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        runRight_ $ subscribeAllConnections a2 False Nothing
+        -- the second device gets the grant and then the notice; the first device holds after the wait
+        timeout 60_000000 (untilEvt a1 $ isLease bId True) `shouldReturn` Just ()
+        held a1 bId True
+        held a2 bId False
+        log1' <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+        log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log1' `shouldBe` [LLGranted, LLForcing, LLForced]
+        map logEvent log2 `shouldBe` [LLAccepted, LLForcedAway]
+        -- the keys are agreed again with the contact
+        getUntil b $ ratchetSyncP' aId RSOk
+        getUntil a1 $ ratchetSyncP' bId RSOk
+        sendRecv a1 bId b aId "after the takeover"
+    held :: HasCallStack => AgentClient -> ConnId -> Bool -> IO ()
+    held c connId expected = do
+      ConnLease {holds} <- withTransaction (store $ agentEnv c) (`getConnLease` connId)
+      holds `shouldBe` expected
+    -- the messages that wait to be delivered to the device
+    pendingParts :: AgentClient -> ConnId -> IO Int
+    pendingParts c deviceConn = do
+      rows :: [(Int, Int64)] <- withTransaction (store $ agentEnv c) $ \db ->
+        DB.query db "SELECT COUNT(1), COALESCE(MIN(internal_id), 0) FROM snd_message_deliveries WHERE conn_id = ? AND failed = ?" (deviceConn, 0 :: Int)
+      pure $ sum $ map fst rows
+    drain :: AgentClient -> IO ()
+    drain c = forever $ void $ pGet' c False
+    isLease :: ConnId -> Bool -> ATransmission -> Bool
+    isLease conn h = \case
+      ("", c, AEvt _ (LEASE h')) -> c == conn && h' == h
+      _ -> False
+    isQuota :: ConnId -> ATransmission -> Bool
+    isQuota conn = \case
+      ("", c, AEvt _ (MWARN _ (SMP _ QUOTA))) -> c == conn
+      _ -> False
+    -- waits for an event for each of the conditions, in any order; other events are dropped (MWARN is not)
+    waitEvts :: AgentClient -> [ATransmission -> Bool] -> IO ()
+    waitEvts _ [] = pure ()
+    waitEvts c ps = do
+      t <- pGet' c False
+      let (no, rest) = break ($ t) ps
+      waitEvts c $ no <> drop 1 rest
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> IO ()
+    getUntil c p = timeout 30_000000 (untilEvt c p) >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+    untilMsg :: AgentClient -> ConnId -> MsgBody -> IO AgentMsgId
+    untilMsg c conn body =
+      pGet c >>= \case
+        ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == conn && body' == body -> pure rId
+        _ -> untilMsg c conn body
+    sendRecv :: HasCallStack => AgentClient -> ConnId -> AgentClient -> ConnId -> MsgBody -> IO ()
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- runRight $ A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      timeout 60_000000 (untilEvt from $ \case ("", c, AEvt _ (A.SENT mId' _)) -> c == fromConn && mId' == mId; _ -> False) `shouldReturn` Just ()
+      r <- timeout 60_000000 $ untilMsg to toConn body
+      case r of
+        Just rId -> runRight_ $ ackMessage to toConn rId Nothing
+        Nothing -> expectationFailure $ "message not received: " <> show body
+    waitNoWork :: AgentClient -> ConnId -> Int -> IO ()
+    waitNoWork c connId n = do
+      work <- runRight $ connectionHasWork c connId
+      when work $
+        if n <= 0
+          then expectationFailure "the device connection still has messages to deliver"
+          else threadDelay 100000 >> waitNoWork c connId (n - 1)
 
 -- | E8, F6 (E9m): a forced takeover does not end while this device knows of a device that it cannot notify (a
 -- connection that is prepared for a device and is neither confirmed nor deleted), or did not read what its devices
