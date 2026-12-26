@@ -3320,6 +3320,9 @@ deviceLeaseState c deviceConnId withEnd = withStore' c $ \db -> do
 
 requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
 requestConnection' c userId connId = do
+  -- A request with an empty ID is read as LMStateEnd by the other devices (E9f3; E8, F20, Q1): it would end the loss
+  -- of a message of this device there without the leases sent again. No connection has an empty ID.
+  when (B.null connId) $ throwE $ CMD PROHIBITED "requestConnection: empty connection ID"
   -- the devices of this user only: the devices of another user of the agent must not learn of the connection
   (held, deviceConnIds) <- withStore' c $ \db -> do
     exists <- isRight <$> getConn db connId
@@ -3490,7 +3493,11 @@ finishForce c userId connId e = do
     -- - not while the client did not acknowledge a message of a device (it can say that a device was added, or that
     --   this device was removed). The fence does not cover that: a message of a device is acknowledged to the router
     --   when it is stored, and the client processes it later. Checked after the fence: what the agent read while
-    --   the fence was checked is in the store by then.
+    --   the fence was checked is in the store by then;
+    -- - not while the client waits for the list of the devices from its main device (setUserDevicesListWait; E9m,
+    --   E8 F19): a message of a device that was lost here can have said that a device was added, and the client does
+    --   not know that device yet. The F8 hold above covers a message that the client has; this one a message that
+    --   nobody has. It does not close the fence.
     -- Until then the takeover waits, with a check every second, as long as it is the takeover of the connection (and
     -- is started again when the agent starts, resumeLeaseGrants): the connection is not held and the client gets no
     -- event; it gets LEASE True when the takeover ends.
@@ -3503,7 +3510,7 @@ finishForce c userId connId e = do
             again
             $ ifM
               (lift $ leaseFenceOpen c fenceSend connId)
-              (ifM (withStore' c deviceMsgsUnacked) again (take_ >>= maybe again pure))
+              (ifM ((||) <$> withStore' c deviceMsgsUnacked <*> liftIO (userDevicesListWait c userId)) again (take_ >>= maybe again pure))
               again
         added ->
           notifyForced added >>= \case
@@ -3523,7 +3530,8 @@ finishForce c userId connId e = do
     take_ =
       withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
         lease <- getConnLease db connId
-        stillPending <- (||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db
+        listWait <- userDevicesListWait c userId
+        stillPending <- (listWait ||) <$> ((||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db)
         if not (forcing lease)
           then pure $ Just False
           else

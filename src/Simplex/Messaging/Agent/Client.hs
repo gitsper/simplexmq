@@ -117,6 +117,8 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    setUserDevicesListWait,
+    userDevicesListWait,
     clearFenceWindows,
     leaseFenceError,
     confirmLeaseFence,
@@ -373,6 +375,10 @@ data AgentClient = AgentClient
     leaseAsked :: TVar (Set ConnId),
     -- | the connections that this device takes by force: it waits until its notices have aged
     leaseForcing :: TVar (Set ConnId),
+    -- The users whose client waits for the list of the devices from its main device (E9m; E8, F19): a message of a
+    -- device that was lost here can have said that a device was added, and a forced takeover does not end until the
+    -- client knows every device (see setUserDevicesListWait). Not stored: the client sets it again when it starts.
+    leaseListWait :: TVar (Set UserId),
     -- The connections that this device asked for, to send: with the time when it got the connection. Until it
     -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
     leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
@@ -579,6 +585,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseKept <- newTVarIO S.empty
   leaseAsked <- newTVarIO S.empty
   leaseForcing <- newTVarIO S.empty
+  leaseListWait <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
@@ -638,6 +645,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseKept,
         leaseAsked,
         leaseForcing,
+        leaseListWait,
         leaseWanted,
         leaseGrantMsgs,
         leaseGrantsQueuing,
@@ -2097,6 +2105,18 @@ leaseFenceOpen c chk connId =
       | null deviceConnIds || connId `elem` deviceConnIds -> pure True
       | otherwise -> deviceFenceOpen c chk deviceConnIds
     Nothing -> pure False
+
+-- | The client of the user does not know every device of the user now (E9m; E8, F19): a message of a device that
+-- could not be decrypted can have been the message of its main device that a device was added, and the client waits
+-- until it read the list of the devices from its main device again and is connected to every device in it. A forced
+-- takeover of a connection of the user does not end meanwhile (finishForce): it would not notify a device that the
+-- client does not know of, and that device can hold the connection. It does not close the fence. The client sets it
+-- when it learns of the loss, and when it starts (it is not stored here).
+setUserDevicesListWait :: AgentClient -> UserId -> Bool -> IO ()
+setUserDevicesListWait c userId wait = atomically $ modifyTVar' (leaseListWait c) $ if wait then S.insert userId else S.delete userId
+
+userDevicesListWait :: AgentClient -> UserId -> IO Bool
+userDevicesListWait c userId = S.member userId <$> readTVarIO (leaseListWait c)
 
 leaseConnDeviceConns :: AgentClient -> ConnId -> AM' (Maybe [ConnId])
 leaseConnDeviceConns c connId = either (const Nothing) Just <$> runExceptT (withStore' c (`getConnDeviceConns` connId))

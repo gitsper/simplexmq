@@ -149,6 +149,7 @@ import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
+import Simplex.Messaging.Agent.Client (setUserDevicesListWait)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
@@ -584,6 +585,7 @@ functionalAPITests ps = do
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
+    it "should not end a forced takeover while the client waits for the list of the devices" $ withSmpServer ps $ testForcedTakeoverWaits forcedListWait
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
@@ -4723,6 +4725,13 @@ forcedDeviceMsgUnread a1 _ a2 _ (d1, d2) _ = do
         ("", c, AEvt SAEConn (Msg' rId _ "not read")) | c == d2 -> pure rId
         _ -> received
 
+-- E9m (E8, F19): the client lost a message of its main device and waits for the list of the devices: the takeover
+-- ends when it says that it has it
+forcedListWait :: ForcedBlock
+forcedListWait a1 _ _ _ _ _ = do
+  liftIO $ setUserDevicesListWait a1 1 True
+  pure (pure (), liftIO $ setUserDevicesListWait a1 1 False, pure ())
+
 -- | E8, F9 (E9m): the client knows more connections than the agent has (from the copy of the profile, from the lists
 -- of other devices). A forced takeover of a connection that the agent does not have is refused: not without a lease,
 -- not with a lease that says "not held" (it stays after a connection was deleted, until a user is deleted), and
@@ -5103,6 +5112,10 @@ testDeviceRcvLostOldConfirm = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
   liftIO $ threadDelay 1500000
   liftIO $ noMessages b "a confirmation without the leases of the device must not end the loss"
+  -- E8, F20, Q1: the agent does not send a request with an empty ID, which the other device reads as LMStateEnd
+  Left (A.CMD PROHIBITED _) <- tryError $ requestConnection a2 1 ""
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "a request with an empty ID must not end the loss"
   _ <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMStateEnd
   get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
   get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
