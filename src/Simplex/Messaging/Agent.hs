@@ -3677,7 +3677,13 @@ sendLeaseGrants c = \case
                 withStore' c $ \db -> if sent then deleteLeaseGrant db connId epoch else setLeaseGrantMsg db connId epoch mId
               [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
         -- the parts wait in the queue since before the agent started: they are not put there again
-        LGQueued mId -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+        LGQueued mId -> do
+          atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+          -- The delivery can send the part and delete the grant between the read of the state and this entry (it
+          -- removes the entry first, then the grant, then the delivery): the entry would stay.
+          withStore' c (\db -> getLeaseGrantState db connId epoch) >>= \case
+            LGQueued _ -> pure ()
+            _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.delete (deviceConnId, mId)
         -- the last part was sent and the agent stopped before it deleted the grant
         LGSent -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
         LGGone -> pure ()
