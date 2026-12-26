@@ -142,6 +142,7 @@ import XFTPClient (testXFTPServer, withXFTPServerThreadOn)
 import Database.PostgreSQL.Simple (Only (..), Query)
 import Fixtures
 import Simplex.Messaging.Agent.Client (withStoreIsolation', withWork, withWorkItems)
+import Simplex.Messaging.Agent.Client (userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Env.SQLite (AM)
 import Simplex.Messaging.Agent.Store (AgentCommand (AClientCommand), InternalId (..), RcvQueue, RcvQueueSub (..), ServiceAssoc)
 import Simplex.Messaging.Agent.Store.AgentStore (createCommand, createNtfSubscription, createServer, createSndFile, deleteClientService, deleteConn, deleteSndMsgDelivery, getNextNtfSubNTFActions, getNextNtfSubSMPActions, getNextSndFileToPrepare, getPendingServerCommand, getSubscriptionService, getUserServerRcvQueueSubs, removeRcvServiceAssocs, setRcvServiceAssocs, startPreparedSndFile)
@@ -579,6 +580,7 @@ functionalAPITests ps = do
     it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
+    it "should tell the client that the fence of the devices of a user is closed while a device connection is not confirmed, without other connections" $ testUserDevicesFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should not end a forced takeover while a connection prepared for a device is not deleted" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedDropped
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
@@ -4328,6 +4330,38 @@ testLeaseFence ps@(t, ASType qsType _) =
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
 
+
+-- | The fence of the devices of a user, for the client (E8, F16/F18; userDevicesFenceOpen): the user has a device
+-- connection and no other connection. While the router of the device connection is up the fence is open; while it is
+-- down, after the last confirmation expired, it is closed; when the router is back it is open again. A user without
+-- devices has no fence. (Before: the client asked leaseFenceOpen for a connection of the user, and a user without
+-- one, or with connections that the agent no longer had, counted as open.)
+testUserDevicesFence :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testUserDevicesFence ps =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 aCfg initAgentServers testDB2 $ \a2 ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
+        let fenceOf a = runReaderT (userDevicesFenceOpen a 1 Nothing) (agentEnv a)
+        d2 <- withSmpServerStoreLogOn ps testPort $ \_ -> do
+          d2 <- runRight $ do
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            pure d2
+          fenceOf a1 `shouldReturn` True
+          pure d2
+        nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
+        -- the last confirmation expires
+        threadDelay 2500000
+        fenceOf a1 `shouldReturn` False
+        -- no devices: no fence
+        fenceOf a3 `shouldReturn` True
+        withSmpServerStoreLogOn ps testPort $ \_ -> do
+          nGet a1 =##> \case ("", "", UP _ cs) -> cs == [d2]; _ -> False
+          let waitOpen :: Int -> IO Bool
+              waitOpen n = fenceOf a1 >>= \isOpen -> if isOpen || n <= 0 then pure isOpen else threadDelay 500000 >> waitOpen (n - 1)
+          waitOpen 20 `shouldReturn` True
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
 
 -- | The user forgets a device that still runs and holds a connection (E8, the check of e9a30): this device takes the
 -- connection by force. The forgotten device gets the notice of the takeover and stops holding before this device

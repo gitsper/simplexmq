@@ -117,6 +117,7 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    userDevicesFenceOpen,
     clearFenceWindows,
     leaseFenceError,
     confirmLeaseFence,
@@ -2096,6 +2097,20 @@ leaseFenceOpen c chk connId =
     Just deviceConnIds
       | null deviceConnIds || connId `elem` deviceConnIds -> pure True
       | otherwise -> deviceFenceOpen c chk deviceConnIds
+    Nothing -> pure False
+
+-- | The fence of the devices of the user, for the client (E8, F16/F18): its steps that change the devices of the
+-- profile (the chat's main device adds and removes devices, and a device makes itself the main device) happen only
+-- while the fence is open, as a holder sends only then. The same check as leaseFenceOpen does for a connection of the
+-- user, without one: a user with no contacts has a fence too. The device connections as getConnDeviceConns has them
+-- (confirmed, not deleted); none: no fence. A store error closes it. With the device connection whose message the
+-- client is processing, the fence does not wait for that message (fenceRelease); without it, as before a send.
+userDevicesFenceOpen :: AgentClient -> UserId -> Maybe ConnId -> AM' Bool
+userDevicesFenceOpen c userId except_ =
+  leaseUserDeviceConns c userId >>= \case
+    Just deviceConnIds
+      | null deviceConnIds -> pure True
+      | otherwise -> deviceFenceOpen c (maybe fenceSend fenceRelease except_) deviceConnIds
     Nothing -> pure False
 
 leaseConnDeviceConns :: AgentClient -> ConnId -> AM' (Maybe [ConnId])
