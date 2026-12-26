@@ -41,6 +41,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
+    getSndPendingMsg,
     getSndTakenAfter,
     setSndTaken,
     watchSndTaken,
@@ -86,7 +87,7 @@ import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
 import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
-import Simplex.Messaging.Agent.Protocol (ConnId, UserId)
+import Simplex.Messaging.Agent.Protocol (AMessage, ConnId, UserId)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
 import Simplex.Messaging.Agent.Store.SQLite.DB (BoolInt (..))
@@ -511,9 +512,31 @@ deviceConnForgotten db connId =
   not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND forgotten = 1" (Only connId) :: IO [Only Int])
 
 -- | The message is not delivered yet, and did not fail: the router did not accept it.
+-- For a notice of the lease protocol to a device (LMForced, LMRemoved) the delivery ends only when the router
+-- accepted it or refused it for good because the device deleted its queue, or with the connection: it does not
+-- expire (E9f3, leaseNotice in runSmpQueueMsgDelivery).
 sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
+
+-- | The first message with this content that waits for delivery on the connection (a notice of a forced takeover
+-- that was given before: it is not given a second time, E9f3).
+getSndPendingMsg :: DB.Connection -> ConnId -> AMessage -> IO (Maybe Int64)
+getSndPendingMsg db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
+  where
+    firstId = \case
+      Only internalId : _ -> Just internalId
+      [] -> Nothing
+    q =
+      [sql|
+        SELECT d.internal_id
+        FROM snd_message_deliveries d
+        JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+        JOIN snd_message_bodies b ON b.snd_message_body_id = s.snd_message_body_id
+        WHERE d.conn_id = ? AND d.failed = 0 AND b.agent_msg = ?
+        ORDER BY d.internal_id
+        LIMIT 1
+      |]
 
 -- | The messages of the client that the agent of this device took for the connection since the client began to
 -- watch it, with a number after this one, in their order (E9d2). For a client that stopped between the call that gave

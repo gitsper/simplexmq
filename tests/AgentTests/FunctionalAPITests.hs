@@ -591,6 +591,8 @@ functionalAPITests ps = do
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
+    it "should keep the notice of a removal for a device that cannot be reached, and stop the device when it comes back" $ testRemovalNoticeNotAged ps
+    it "should not end a forced takeover while the notice of a device that cannot be reached waits" $ testForcedNoticeNotAged ps
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4787,6 +4789,112 @@ testForcedTakeoverWaits block =
     getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
       where
         loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E8, F5, condition 4 (E9f3): not delivered is not aged. The notice of a removal (LMRemoved) to a device whose
+-- queue is full is not given up after the time after which the agent gives up a message to a full queue (the
+-- setting quotaExceededTimeout of the device that removes: 1 s here, 7 days by default): the device that removes
+-- gets no failure for it and still has it to deliver. The removed device comes back later, reads what filled its
+-- queue and then the notice: it stops holding its connections before its client can send.
+-- The queue of the router takes one message here, and the removed device is stopped while the notice waits.
+testRemovalNoticeNotAged :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testRemovalNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 agentCfg initAgentServers testDB3
+      -- the second device has the connection to the peer
+      (bId, d1, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a2 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a2 bId b aId
+        pure (bId, d1, d2)
+      threadDelay 500000
+      disposeAgentClient a2
+      -- its queue is full, and the first device removes it
+      runRight_ $ do
+        (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
+        get a1 =##> \case ("", c, A.SENT mId _) -> c == d2 && mId == fillId; _ -> False
+        sendDeviceRemoved a1 d2
+      -- four times the time after which a message to a full queue fails: the notice did not fail, it waits
+      failed <- timeout 4000000 $ untilEvt a1 $ \case
+        ("", c, AEvt SAEConn (MERR _ _)) -> c == d2
+        ("", c, AEvt SAEConn (MERRS _ _)) -> c == d2
+        _ -> False
+      failed `shouldBe` Nothing
+      runRight (connectionHasWork a1 d2) `shouldReturn` True
+      -- the removed device comes back: it reads the notice and is stopped
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
+        runRight_ $ subscribeAllConnections a2' False Nothing
+        removed <- timeout 30000000 $ untilEvt a2' $ \case ("", c, AEvt SAEConn (DEV_REMOVED cs)) -> c == d1 && cs == [bId]; _ -> False
+        removed `shouldBe` Just ()
+        runRight_ $ do
+          Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2' bId PQEncOn SMP.noMsgFlags "not sent"
+          ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2') (`getConnLease` bId)
+          liftIO $ holds `shouldBe` False
+        -- the router accepted the notice: the first device learns it (the removal can go on from here)
+        accepted <- timeout 30000000 $ untilEvt a1 $ \case ("", c, AEvt SAEConn (A.SENT _ _)) -> c == d2; _ -> False
+        accepted `shouldBe` Just ()
+  where
+    aCfg = agentCfg {quotaExceededTimeout = 1, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
+
+-- | E8, F5, condition 4 and F10 (E9f3): the notice of a forced takeover (LMForced) to a device whose queue is full
+-- does not count as accepted when the time after which the agent gives up a message to a full queue has passed
+-- (quotaExceededTimeout of the device that takes: 1 s here): the takeover does not end. It ends when the device
+-- came back, its router accepted the notice and the notice aged (4.5 s here: interval 2 s, grace 0.5 s, clock
+-- tolerance 2 s); the device has the notice then.
+-- The first device does not hold the connection here as after it gave it to a device that was lost: the lease is
+-- set in its store, no device holds the connection.
+testForcedNoticeNotAged :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testForcedNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 agentCfg initAgentServers testDB3
+      (bId, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        pure (bId, d2)
+      threadDelay 500000
+      disposeAgentClient a2
+      withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
+      -- the queue of the second device is full, and the first device takes the connection by force
+      runRight_ $ do
+        (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
+        get a1 =##> \case ("", c, A.SENT mId _) -> c == d2 && mId == fillId; _ -> False
+        True <- takeConnectionForced a1 1 bId
+        pure ()
+      -- more than the time after which a message to a full queue fails and the wait of the takeover: it did not end
+      ended <- timeout 9000000 $ untilEvt a1 $ leaseTrue bId
+      ended `shouldBe` Nothing
+      held a1 bId `shouldReturn` False
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      map logEvent log1 `shouldBe` [LLForcing]
+      runRight (connectionHasWork a1 d2) `shouldReturn` True
+      -- the second device comes back: its router accepts the notice, and the takeover ends when the notice aged
+      t0 <- getCurrentTime
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
+        runRight_ $ subscribeAllConnections a2' False Nothing
+        ended' <- timeout 30000000 $ untilEvt a1 $ leaseTrue bId
+        ended' `shouldBe` Just ()
+        t1 <- getCurrentTime
+        diffUTCTime t1 t0 >= 4.5 `shouldBe` True
+        held a1 bId `shouldReturn` True
+        -- the second device read the notice: it keeps the epoch of the takeover for the connection that it does not have
+        ConnLease {epoch = e} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+        withTransaction (store $ agentEnv a2') (\db -> getLeaseNotice db 1 bId) `shouldReturn` e
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, quotaExceededTimeout = 1, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+    leaseTrue :: ConnId -> ATransmission -> Bool
+    leaseTrue connId = \case ("", c, AEvt SAEConn (LEASE True)) -> c == connId; _ -> False
+    held :: AgentClient -> ConnId -> IO Bool
+    held c connId = (\ConnLease {holds} -> holds) <$> withTransaction (store $ agentEnv c) (`getConnLease` connId)
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

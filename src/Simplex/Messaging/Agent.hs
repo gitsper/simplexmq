@@ -2820,6 +2820,25 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
         atomically $ endAgentOperation c AOMsgDelivery -- this operation begins in submitPendingMsg
         let mId = unId msgId
             ri' = maybe id updateRetryInterval2 msgRetryState ri
+            -- A notice of the lease protocol to another device of the user: of a forced takeover (LMForced), or of
+            -- the removal of that device (LMRemoved). The sender counts on it when the router accepted it and it
+            -- aged; the device that it is for cannot act while it waits unread at its router (R-FENCE). A notice
+            -- that is not at the router fences nobody, so the time that it waited on this device does not make it
+            -- accepted (E8, F5, condition 4: not delivered is not aged; E9f3): it does not expire, and it is tried
+            -- until the router accepts it, or refuses it for good because the device deleted its queue (AUTH: the
+            -- device left). Read from the message, so that it holds also for a notice that the client sends itself
+            -- (the chat sends LMRemoved with sendMessage to have its id), and after a restart.
+            leaseNotice :: AM Bool
+            leaseNotice = case pendingMsgPrepData_ of
+              Just PendingMsgPrepData {sndMsgBody = A_MSG noticeBody} | isLeaseNotice noticeBody -> withStore' c (`connIsDevice` connId)
+              _ -> pure False
+            isLeaseNotice noticeBody = case smpDecode noticeBody of
+              Right (DMLease LMForced {}) -> True
+              Right (DMLease LMRemoved) -> True
+              _ -> False
+            -- the message waited on this device for longer than the time of its kind of failure
+            msgExpired :: UTCTime -> AM Bool
+            msgExpired expireTs = if internalTs < expireTs then not <$> leaseNotice else pure False
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
@@ -2855,7 +2874,8 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                     AM_CONN_INFO_REPLY -> connError msgId NOT_AVAILABLE
                     _ -> do
                       expireTs <- addUTCTime (-quotaExceededTimeout) <$> liftIO getCurrentTime
-                      if internalTs < expireTs
+                      expired <- msgExpired expireTs
+                      if expired
                         then notifyDelMsgs msgId e expireTs
                         else do
                           notify $ MWARN (unId msgId) e
@@ -2894,14 +2914,17 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                             AM_SRV_RESP -> serviceResponseTimeout
                             _ -> messageTimeout
                       expireTs <- addUTCTime (-msgTimeout) <$> liftIO getCurrentTime
-                      if internalTs < expireTs
+                      expired <- msgExpired expireTs
+                      if expired
                         then notifyDelMsgs msgId e expireTs
                         else do
                           when (serverHostError e) $ notify $ MWARN (unId msgId) e
                           retrySndMsg RIFast
                   | otherwise -> do
                       incSMPServerStat c userId server sentOtherErrs
-                      notifyDel msgId err
+                      -- a notice of the lease protocol is given up only when its queue is deleted (AUTH, above):
+                      -- any other refusal does not say that the device left, and the notice is tried again
+                      ifM leaseNotice (notify (MWARN (unId msgId) e) >> retrySndMsg RISlow) (notifyDel msgId err)
               where
                 retrySndMsg riMode = do
                   withStore' c $ \db -> updatePendingMsgRIState db connId msgId riState
@@ -3004,7 +3027,11 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
     notifyDelMsgs :: InternalId -> AgentErrorType -> UTCTime -> AM ()
     notifyDelMsgs msgId err expireTs = do
       notifyDel msgId $ MERR (unId msgId) err
-      msgIds_ <- withStore' c $ \db -> do
+      -- On a connection to another device of the user only this message expires here: a notice of the lease
+      -- protocol can be among the messages after it, and it does not expire (leaseNotice). They are tried one by
+      -- one, and each one that is not a notice expires when its turn comes.
+      isDevice <- withStore' c (`connIsDevice` connId)
+      msgIds_ <- if isDevice then pure [] else withStore' c $ \db -> do
         msgIds_ <- getExpiredSndMessages db connId sq expireTs
         forM_ msgIds_ $ \msgId' -> deleteSndMsgDelivery db connId sq msgId' False `catchAll_` pure ()
         pure msgIds_
@@ -3322,8 +3349,7 @@ finishForce c userId connId e = do
   -- the devices that confirmed this one, read before the notices are sent: only they process the notice
   confirmed <- withStore' c (`getUserDeviceConnsConfirmed` userId)
   deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
-  notifyForced deviceConnIds
-  taken <- finish $ filter (`elem` deviceConnIds) confirmed
+  taken <- notifyForced deviceConnIds >>= maybe (pure False) (\sent -> finish $ filter (`elem` sent) confirmed)
   when taken $ do
     -- with a temporary error the queues are subscribed later
     void $ tryAllErrors $ subscribeConnection' c connId
@@ -3331,14 +3357,33 @@ finishForce c userId connId e = do
     -- after the agreement of the keys started: the client waits for it before it sends
     atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
   where
-    -- the notices of the takeover to these devices; returns when they aged
+    -- The notices of the takeover to these devices. Returns the devices whose notice is in the queue of its
+    -- connection, when these notices aged; Nothing when this is not the takeover of the connection any more.
+    -- A notice counts only when its router accepted it, or refused it for good because the device deleted its queue
+    -- (it left; also when the connection to the device was deleted here). The time that a notice waited on this
+    -- device does not count, however long (E8, F5, condition 4: not delivered is not aged; E9f3): the delivery
+    -- does not give a notice up (leaseNotice in runSmpQueueMsgDelivery), so the takeover waits here while the
+    -- queue of a device is full or its router cannot be reached. Before E9f3 a notice that failed after
+    -- quotaExceededTimeout (7 days) or messageTimeout (2 days) counted as accepted, and so did a notice that could
+    -- not be put into the queue of its connection: the device could come back, find no notice and go on holding.
     notifyForced deviceConnIds = do
-      sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId ->
-        either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMForced connId e)
-      -- the routers accepted the notices, or refused them for good (the device deleted its queue: it left)
+      sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId -> do
+        -- the notice of this takeover that waits in the queue already (the agent was started again, or the device
+        -- confirmed this one again): not a second one, a takeover that waits for a device for long would fill its
+        -- queue with them
+        waiting <- withStore' c $ \db -> getSndPendingMsg db deviceConnId forcedMsg
+        case waiting of
+          Just mId -> pure $ Just (deviceConnId, mId)
+          Nothing -> either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags forcedBody)
       let accepted = withStore' c $ \db -> not . or <$> mapM (uncurry $ sndMsgPending db) sent
-          waitAccepted = unlessM accepted $ liftIO (threadDelay 500000) >> waitAccepted
-      waitAccepted
+          waitAccepted =
+            ifM accepted (pure True) $
+              ifM (forcing <$> withStore' c (`getConnLease` connId)) (liftIO (threadDelay 500000) >> waitAccepted) (pure False)
+      ifM waitAccepted (Just (map fst sent) <$ unless (null sent) waitAged) (pure Nothing)
+    forcedBody = smpEncode $ DMLease $ LMForced connId e
+    forcedMsg = A_MSG forcedBody
+    -- the wait after the routers accepted the notices
+    waitAged = do
       FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
       -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
       let delta = fenceInterval + fenceGrace + fenceClockTolerance
@@ -3350,8 +3395,8 @@ finishForce c userId connId e = do
               Just _ -> waitDelta t0
               -- the clocks disagree (a suspend, the wall clock was set): the wait starts again
               Nothing -> waitDelta now
-      -- with no device connection there is no device to notify, and none that a wait would stop
-      unless (null deviceConnIds) $ liftIO getFenceTime >>= waitDelta
+      -- (not with no notice: there is no device to notify then, and none that a wait would stop)
+      liftIO getFenceTime >>= waitDelta
     -- not when the connection came with a grant in the meantime, a newer takeover was seen, or this device left
     forcing ConnLease {holds, epoch, fe} = not holds && epoch == e && fe == e
     -- The takeover ends only when the notice of every device that this device knows aged (E8, F6; E9m):
@@ -3383,7 +3428,12 @@ finishForce c userId connId e = do
               (lift $ leaseFenceOpen c fenceSend connId)
               (ifM (withStore' c deviceMsgsUnacked) again (take_ >>= maybe again pure))
               again
-        added -> notifyForced added >> finish (notified <> added)
+        added ->
+          notifyForced added >>= \case
+            Nothing -> pure False
+            -- no notice could be put into the queue of its connection: they are given again
+            Just [] -> again
+            Just sent -> finish (notified <> sent)
       where
         again =
           ifM
