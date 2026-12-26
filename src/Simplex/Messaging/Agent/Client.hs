@@ -117,6 +117,9 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    userDevicesFenceOpen,
+    setUserDevicesListWait,
+    userDevicesListWait,
     clearFenceWindows,
     leaseFenceError,
     confirmLeaseFence,
@@ -369,16 +372,32 @@ data AgentClient = AgentClient
     -- device of the user, asked or not. Not stored: it ends with the run of the agent, as the call does.
     leaseKept :: TVar (Set ConnId),
     -- The connections that another device asked for and that this device could not give at that moment: one thread
-    -- for a connection tries again for a short time (see retryGrant).
-    leaseAsked :: TVar (Set ConnId),
+    -- for a connection tries again for a short time (see retryGrant), for the device connection that the request
+    -- came by, with the time when the thread started. A lease message of that device about the connection or about
+    -- the user stops it (E9q2b, processLeaseMsg).
+    leaseAsked :: TVar (Map ConnId (ConnId, UTCTime)),
     -- | the connections that this device takes by force: it waits until its notices have aged
     leaseForcing :: TVar (Set ConnId),
+    -- The users whose client waits for the list of the devices from its main device (E9m; E8, F19): a message of a
+    -- device that was lost here can have said that a device was added, and a forced takeover does not end until the
+    -- client knows every device (see setUserDevicesListWait). Not stored: the client sets it again when it starts.
+    leaseListWait :: TVar (Set UserId),
     -- The connections that this device asked for, to send: with the time when it got the connection. Until it
     -- sent, and for 10 seconds at most, it does not give the connection to another device (see grantConnection).
     leaseWanted :: TVar (Map ConnId (Maybe UTCTime)),
+    -- The requests of other devices for connections that this device asked for itself and does not have yet (it
+    -- gets its connections with grants): the device connection that the request came by and the time when it came,
+    -- for the user of that device connection. The grant that brings the connection to this device, for the same
+    -- user, starts the answer (see keepLeaseRequest, acceptGrant). Not stored: a request is kept for 10 seconds.
+    leaseReqs :: TVar (Map (UserId, ConnId) (ConnId, UTCTime)),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
+    -- The last grant of a connection that this device made in this run of the agent: the device connection, the
+    -- epoch of the grant, and the last message of the device connection when the grant was made (every message
+    -- that carries the grant has a later one). Not stored: a grant of an earlier run can be in the queue more than
+    -- once, and how much of it was sent is not known. See withdrawGrant.
+    leaseGrantsOwn :: TVar (Map ConnId (ConnId, Epoch, Int64)),
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -577,10 +596,13 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   subQ <- newTBQueueIO qSize
   leaseQ <- newTQueueIO
   leaseKept <- newTVarIO S.empty
-  leaseAsked <- newTVarIO S.empty
+  leaseAsked <- newTVarIO M.empty
   leaseForcing <- newTVarIO S.empty
+  leaseListWait <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
+  leaseReqs <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
+  leaseGrantsOwn <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -638,8 +660,11 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseKept,
         leaseAsked,
         leaseForcing,
+        leaseListWait,
         leaseWanted,
+        leaseReqs,
         leaseGrantMsgs,
+        leaseGrantsOwn,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
@@ -2098,6 +2123,32 @@ leaseFenceOpen c chk connId =
       | otherwise -> deviceFenceOpen c chk deviceConnIds
     Nothing -> pure False
 
+-- | The fence of the devices of the user, for the client (E8, F16/F18): its steps that change the devices of the
+-- profile (the chat's main device adds and removes devices, and a device makes itself the main device) happen only
+-- while the fence is open, as a holder sends only then. The same check as leaseFenceOpen does for a connection of the
+-- user, without one: a user with no contacts has a fence too. The device connections as getConnDeviceConns has them
+-- (confirmed, not deleted); none: no fence. A store error closes it. With the device connection whose message the
+-- client is processing, the fence does not wait for that message (fenceRelease); without it, as before a send.
+userDevicesFenceOpen :: AgentClient -> UserId -> Maybe ConnId -> AM' Bool
+userDevicesFenceOpen c userId except_ =
+  leaseUserDeviceConns c userId >>= \case
+    Just deviceConnIds
+      | null deviceConnIds -> pure True
+      | otherwise -> deviceFenceOpen c (maybe fenceSend fenceRelease except_) deviceConnIds
+    Nothing -> pure False
+
+-- | The client of the user does not know every device of the user now (E9m; E8, F19): a message of a device that
+-- could not be decrypted can have been the message of its main device that a device was added, and the client waits
+-- until it read the list of the devices from its main device again and is connected to every device in it. A forced
+-- takeover of a connection of the user does not end meanwhile (finishForce): it would not notify a device that the
+-- client does not know of, and that device can hold the connection. It does not close the fence. The client sets it
+-- when it learns of the loss, and when it starts (it is not stored here).
+setUserDevicesListWait :: AgentClient -> UserId -> Bool -> IO ()
+setUserDevicesListWait c userId wait = atomically $ modifyTVar' (leaseListWait c) $ if wait then S.insert userId else S.delete userId
+
+userDevicesListWait :: AgentClient -> UserId -> IO Bool
+userDevicesListWait c userId = S.member userId <$> readTVarIO (leaseListWait c)
+
 leaseConnDeviceConns :: AgentClient -> ConnId -> AM' (Maybe [ConnId])
 leaseConnDeviceConns c connId = either (const Nothing) Just <$> runExceptT (withStore' c (`getConnDeviceConns` connId))
 
@@ -2110,9 +2161,15 @@ leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c ge
 deviceFenceOpen :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
 deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
   cfg <- asks $ leaseFence . config
-  deviceQueues c deviceConnIds >>= \case
-    Just rqs -> liftIO $ check cfg rqs fencePing
-    Nothing -> why "queues" $> False
+  -- A message of a device that could not be decrypted here can have been a notice of a forced takeover: closed until
+  -- the device sent what it knows of the leases again (E9f3; E8, F18, Q1). A store error closes it too.
+  lost <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvLost` deviceConnIds))
+  if lost
+    then why "lost" $> False
+    else
+      deviceQueues c deviceConnIds >>= \case
+        Just rqs -> liftIO $ check cfg rqs fencePing
+        Nothing -> why "queues" $> False
   where
     why :: MonadIO m => Text -> m ()
     why = liftIO . atomically . writeTVar (leaseFenceWhy c)

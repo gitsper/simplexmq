@@ -149,9 +149,10 @@ import Simplex.Messaging.Agent.Store.Common (IsolationLevel (..))
 import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
+import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLastInternalId, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
 #endif
@@ -569,6 +570,15 @@ functionalAPITests ps = do
     it "should take a connection without its ratchet and agree a new one" $ withSmpServer ps testTakeConnectionNoRatchet
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
+    it "should give a connection to the device that asked while the connection was on its way to this device" $ withSmpServer ps testRequestBeforeGrant
+    it "should drop a kept request when the device that asked sends another lease message" $ withSmpServer ps $ testKeptRequestNotAnswered KeptThenLater
+    it "should not answer a kept request of the device that gave the connection" $ withSmpServer ps $ testKeptRequestNotAnswered KeptFromGranter
+    it "should not answer a kept request after 10 seconds" $ withSmpServer ps $ testKeptRequestNotAnswered KeptOld
+    it "should keep the request of a device of another user apart" $ withSmpServer ps testKeptRequestOtherUser
+    it "should not give a connection back to the device that gave it after its request" $ withSmpServer ps testRetryNotAnsweredAfterGrant
+    it "should give a connection to the device that asked 10 seconds after this device got it and did not send" $ withSmpServer ps testRetryAfterWanted
+    it "should answer a request that it tried to answer after the device that asked gave it another connection" $ withSmpServer ps testRetryAfterOtherGrant
+    it "should answer a kept request after the device that asked gave it another connection" $ withSmpServer ps testKeptRequestAfterOtherGrant
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -582,18 +592,36 @@ functionalAPITests ps = do
     it "should not take a connection by force before the other devices confirmed this one" $ withSmpServer ps testUnconfirmedNoForce
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
+    it "should tell the client that the fence of the devices of a user is closed while a device connection is not confirmed, without other connections" $ testUserDevicesFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should not end a forced takeover while a connection prepared for a device is not deleted" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedDropped
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
+    it "should not end a forced takeover while the client waits for the list of the devices" $ withSmpServer ps $ testForcedTakeoverWaits forcedListWait
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
+    it "should not take a connection by force on a device that left the profile" $ withSmpServer ps testForcedTakeoverLeft
+    it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False False
+    it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True False
+    it "should get a connection back when asked for while its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False True
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
+    it "should not take back a grant after the notice of a forced takeover of another device" $ withSmpServer ps testReclaimGrantForced
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
+    it "should keep the notice of a removal for a device that cannot be reached, and stop the device when it comes back" $ testRemovalNoticeNotAged ps
+    it "should not end a forced takeover while the notice of a device that cannot be reached waits" $ testForcedNoticeNotAged ps
+    it "should use the waiting notice of a forced takeover after a restart only when the device had confirmed before it" $ testForcedNoticeReuse ps
+    it "should delete the waiting notices of a forced takeover that is cancelled" $ testForcedNoticeCancelled ps
+    it "should not rotate the queues of a connection to a device with agent version 7" $ withSmpServer ps testDeviceRotationV7
+    it "should keep the old queue of a connection to a device after a rotation while its router cannot be reached" $ testDeviceSwitchDeadOldServer ps
+    it "should not send on a leased connection after a message of a device was lost until the device confirmed again" $ withSmpServer ps testDeviceRcvLost
+    it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
+    it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
+    it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
+    it "should not take a grant from a device that this device forgot" $ withSmpServer ps testForgottenGrantDropped
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4398,6 +4426,38 @@ testLeaseFence ps@(t, ASType qsType _) =
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
 
 
+-- | The fence of the devices of a user, for the client (E8, F16/F18; userDevicesFenceOpen): the user has a device
+-- connection and no other connection. While the router of the device connection is up the fence is open; while it is
+-- down, after the last confirmation expired, it is closed; when the router is back it is open again. A user without
+-- devices has no fence. (Before: the client asked leaseFenceOpen for a connection of the user, and a user without
+-- one, or with connections that the agent no longer had, counted as open.)
+testUserDevicesFence :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testUserDevicesFence ps =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 aCfg initAgentServers testDB2 $ \a2 ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
+        let fenceOf a = runReaderT (userDevicesFenceOpen a 1 Nothing) (agentEnv a)
+        d2 <- withSmpServerStoreLogOn ps testPort $ \_ -> do
+          d2 <- runRight $ do
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            pure d2
+          fenceOf a1 `shouldReturn` True
+          pure d2
+        nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
+        -- the last confirmation expires
+        threadDelay 2500000
+        fenceOf a1 `shouldReturn` False
+        -- no devices: no fence
+        fenceOf a3 `shouldReturn` True
+        withSmpServerStoreLogOn ps testPort $ \_ -> do
+          nGet a1 =##> \case ("", "", UP _ cs) -> cs == [d2]; _ -> False
+          let waitOpen :: Int -> IO Bool
+              waitOpen n = fenceOf a1 >>= \isOpen -> if isOpen || n <= 0 then pure isOpen else threadDelay 500000 >> waitOpen (n - 1)
+          waitOpen 20 `shouldReturn` True
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
 -- | The user forgets a device that still runs and holds a connection (E8, the check of e9a30): this device takes the
 -- connection by force. The forgotten device gets the notice of the takeover and stops holding before this device
 -- holds, which happens only after the notice was accepted and the fence interval passed (R-TAKEOVER). Then this
@@ -4580,6 +4640,410 @@ testDeviceMsgAckedEarly =
     untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
     untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
 
+-- | E9q2: a request that reaches a device before the grant that brings the connection to it for the first time.
+-- Three devices of one user. The first has the connection and keeps it for a moment (as during a call), so that
+-- the order is fixed: the second device asks (the first one tries again for it), then the third device asks. The
+-- first device drops that request (it tries for the second device already, and has given the connection away
+-- after that), and the second device has no record of the connection yet: it gets one with its first grant. The
+-- second device keeps the request, and gives the connection to the third device when it got it and sent. The
+-- third device asks once.
+-- Seen in the chat test "should do what the user does on any device on all devices: 3 devices" (testDeviceSync 3,
+-- run n2-2): the third device's reaction never left.
+testRequestBeforeGrant :: HasTestEnv => IO ()
+testRequestBeforeGrant =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      -- makeConnection gives the id that its second agent uses first
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      requestConnection a3 1 bId
+      liftIO $ threadDelay 1000000
+      -- the second device does not have the connection, and it kept the request of the third device
+      known2 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a2) (`getConn` bId)
+      liftIO $ known2 `shouldBe` False
+      kept2 <- readTVarIO (leaseReqs a2)
+      liftIO $ map (\(k, (d, _)) -> (k, d)) (M.toList kept2) `shouldBe` [((1, bId), d23)]
+      -- the third device had not asked for the connection when the request of the second device came: it kept nothing
+      kept3 <- readTVarIO (leaseReqs a3)
+      liftIO $ M.keys kept3 `shouldBe` []
+      -- the first device gives the connection to the device that asked first
+      liftIO $ keepConnection a1 bId False
+      getUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      kept2' <- readTVarIO (leaseReqs a2)
+      liftIO $ M.keys kept2' `shouldBe` []
+      -- the second device sends what it asked the connection for, and gives it to the third device after that
+      sendRecv a2 bId b aId "from the second device"
+      getUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      getUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      sendRecv a3 bId b aId "from the third device"
+      sendRecv b aId a3 bId "to the third device"
+      -- one grant on each of the two devices, and the third device has the connection
+      log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      log3 <- liftIO $ withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      liftIO $ do
+        moves log1 `shouldBe` [LLGranted]
+        moves log2 `shouldBe` [LLAccepted, LLGranted]
+        moves log3 `shouldBe` [LLAccepted]
+  where
+    -- without the refusals (the first device kept the connection, the second one had not sent yet)
+    moves :: [LeaseLogEntry] -> [LeaseLogEvent]
+    moves = filter (`elem` ([LLGranted, LLAccepted, LLRejected, LLForced] :: [LeaseLogEvent])) . map logEvent
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      getUntil from $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId; _ -> False
+      rId <- getMsg to toConn body
+      ackMessage to toConn rId Nothing
+    getMsg :: HasCallStack => AgentClient -> ConnId -> MsgBody -> ExceptT AgentErrorType IO AgentMsgId
+    getMsg c connId body = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no message in 30 seconds" >> pure 0) pure
+      where
+        loop =
+          pGet c >>= \case
+            ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == connId && body' == body -> pure rId
+            _ -> loop
+    -- the next event that matches, within 30 seconds; the others are skipped
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+      where
+        loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E9q2: the requests that a device keeps for a connection that it does not have yet and does not answer.
+data KeptRequest
+  = -- | the device that asked sent another lease message after the request (E8, F13)
+    KeptThenLater
+  | -- | the request is of the device that the grant comes from
+    KeptFromGranter
+  | -- | the request is older than 10 seconds when the grant comes
+    KeptOld
+  deriving (Eq)
+
+-- As testRequestBeforeGrant up to the kept request. Then the second device gets the connection, sends, and keeps
+-- the connection: it does not give it to the device whose request it kept.
+testKeptRequestNotAnswered :: HasTestEnv => KeptRequest -> IO ()
+testKeptRequestNotAnswered kept =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath dbName) $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      -- the request that the second device keeps: of the third device, or of the first one (which has the connection
+      -- and does not ask: the request is sent as the agent sends it)
+      if kept == KeptFromGranter
+        then void $ A.sendMessage a1 d12 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+        else requestConnection a3 1 bId
+      liftIO $ threadDelay 1000000
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((1, bId), if kept == KeptFromGranter then d21 else d23)]
+      case kept of
+        KeptThenLater -> do
+          -- any lease message that is not a request; the confirmation changes nothing else
+          void $ A.sendMessage a3 d32 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
+          liftIO $ threadDelay 1000000
+          keptReqs a2 >>= \r -> liftIO $ r `shouldBe` []
+          liftIO $ keepConnection a1 bId False
+        -- the grant of the first device is its next lease message: it drops the request
+        KeptFromGranter -> liftIO $ keepConnection a1 bId False
+        KeptOld -> do
+          liftIO $ threadDelay 11500000
+          liftIO $ keepConnection a1 bId False
+          -- the first device may have stopped trying for the second one after 10 seconds: it asks again (a device
+          -- that has the connection by now does not ask)
+          requestConnection a2 1 bId
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` []
+      leaseSendRecv a2 bId b aId "from the second device"
+      -- a request that is answered is answered within 0.1 seconds after the delivery
+      liftIO $ threadDelay 2000000
+      ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+      liftIO $ holds `shouldBe` True
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      liftIO $ leaseMoves log2 `shouldBe` [LLAccepted]
+      known3 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a3) (`getConn` bId)
+      liftIO $ known3 `shouldBe` False
+      leaseSendRecv b aId a2 bId "to the second device"
+  where
+    dbName = case kept of
+      KeptThenLater -> "smp-agent4-kept-later.test.protocol.db"
+      KeptFromGranter -> "smp-agent4-kept-granter.test.protocol.db"
+      KeptOld -> "smp-agent4-kept-old.test.protocol.db"
+
+-- | E9q2: without a record of the connection its user is not known, so a request is kept for the user of the
+-- device connection that it came by. The second device has two users. Its user 1 waits for a connection, and a
+-- device of its user 2 asks for the same connection id: the request is kept for user 2, the grant that is accepted
+-- for user 1 does not read it, and the device of user 2 does not get the connection of user 1.
+testKeptRequestOtherUser :: HasTestEnv => IO ()
+testKeptRequestOtherUser =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4-kept-user.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      confirmDevices a1 d12 a2 d21
+      user2 <- createUser a2 False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
+      (d32, d23) <- makeConnectionForUsers a2 user2 a3 1
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      void $ A.sendMessage a3 d32 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+      liftIO $ threadDelay 1000000
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((user2, bId), d23)]
+      liftIO $ keepConnection a1 bId False
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      -- the grant was accepted for user 1: the request of the device of user 2 was not read
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((user2, bId), d23)]
+      leaseSendRecv a2 bId b aId "from the second device"
+      liftIO $ threadDelay 2000000
+      ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+      liftIO $ holds `shouldBe` True
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      liftIO $ leaseMoves log2 `shouldBe` [LLAccepted]
+      known3 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a3) (`getConn` bId)
+      liftIO $ known3 `shouldBe` False
+      leaseSendRecv b aId a2 bId "to the second device"
+
+-- | E9q2b: a device that tries to answer a request (retryGrant) stops when the device that asked sends another lease
+-- message (E8, F13), here the grant of the connection: it does not give the connection back after it sent. The first
+-- device has a record of the connection and does not hold it; the second device holds it, keeps it for the request
+-- of the first device, and sends a request as the agent sends it.
+testRetryNotAnsweredAfterGrant :: HasTestEnv => IO ()
+testRetryNotAnsweredAfterGrant =
+  withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+    (aId, bId) <- makeConnection a1 b
+    (d21, d12) <- makeConnection a1 a2
+    confirmDevices a1 d12 a2 d21
+    exchangeGreetings a1 bId b aId
+    -- the second device gets the connection and uses it; the first one keeps its record of it
+    requestConnection a2 1 bId
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+    leaseSendRecv a2 bId b aId "from the second device"
+    liftIO $ keepConnection a2 bId True
+    requestConnection a1 1 bId
+    liftIO $ threadDelay 1000000
+    void $ A.sendMessage a2 d21 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+    liftIO $ threadDelay 1000000
+    -- check 1: the first device does not hold the connection and tries to answer the request of the second one
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d12)]
+    liftIO $ keepConnection a2 bId False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+    -- check 2: the grant of the second device stopped the trying
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` []
+    leaseSendRecv a1 bId b aId "from the first device"
+    -- a request that is answered is answered within 0.1 seconds after the delivery
+    liftIO $ threadDelay 2000000
+    -- check 3: the first device still holds the connection
+    ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+    liftIO $ holds `shouldBe` True
+    -- check 4: one grant each way
+    log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+    log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+    liftIO $ do
+      leaseMoves log1 `shouldBe` [LLGranted, LLAccepted]
+      leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
+    -- check 5: the first device reads the peer
+    leaseSendRecv b aId a1 bId "to the first device"
+
+-- | E9q2b: a device that tries to answer a request (retryGrant) while it waits for the connection itself, and gets it,
+-- keeps it for itself for 10 seconds when it does not send (grantConnection), and gives it after that. The trying
+-- ended 10 seconds after the request, before the keeping ended, and the request was not answered. The first device
+-- has a record of the connection and asks for it; the third device asks 1 second later; the second device holds the
+-- connection and keeps it for 2 more seconds.
+testRetryAfterWanted :: HasTestEnv => IO ()
+testRetryAfterWanted =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4-retry-wanted.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      requestConnection a2 1 bId
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a2 bId b aId "from the second device"
+      liftIO $ keepConnection a2 bId True
+      requestConnection a1 1 bId
+      liftIO $ threadDelay 1000000
+      requestConnection a3 1 bId
+      liftIO $ threadDelay 2000000
+      -- check 1: the first device tries to answer the third one, the second device the first one
+      leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d13)]
+      leaseRetries a2 >>= \r -> liftIO $ r `shouldBe` [(bId, d21)]
+      liftIO $ keepConnection a2 bId False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      gotAt <- liftIO getCurrentTime
+      -- check 2: the first device does not send, and gives the connection to the third device
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      givenAt <- liftIO getCurrentTime
+      -- check 3: not before it stopped keeping it for itself
+      liftIO $ (diffUTCTime givenAt gotAt >= 9.5) `shouldBe` True
+      -- check 4: the third device has the connection after one request
+      leaseGetUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a3 bId b aId "from the third device"
+      leaseSendRecv b aId a3 bId "to the third device"
+      -- check 5: the moves of the connection
+      log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      log3 <- liftIO $ withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      liftIO $ do
+        leaseMoves log1 `shouldBe` [LLGranted, LLAccepted, LLGranted]
+        leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
+        leaseMoves log3 `shouldBe` [LLAccepted]
+
+-- | E9q2b, E8 F26: the trying (retryGrant) stops only on a lease message of the device that asked about the same
+-- connection or about the user. The first device keeps the first connection when the second device asks for it;
+-- the second device then gives it another connection; the first device still gives the first connection to the
+-- second one when it stops keeping it, without another request.
+testRetryAfterOtherGrant :: HasTestEnv => IO ()
+testRetryAfterOtherGrant =
+  withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+    (aId, bId) <- makeConnection a1 b
+    (aId2, bId2) <- makeConnection a1 b
+    (d21, d12) <- makeConnection a1 a2
+    confirmDevices a1 d12 a2 d21
+    exchangeGreetings a1 bId b aId
+    exchangeGreetings a1 bId2 b aId2
+    -- the second device has the second connection
+    requestConnection a2 1 bId2
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId2; _ -> False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId2; _ -> False
+    leaseSendRecv a2 bId2 b aId2 "from the second device"
+    liftIO $ keepConnection a1 bId True
+    requestConnection a2 1 bId
+    liftIO $ threadDelay 1000000
+    -- check 1: the first device keeps the first connection and tries to answer the request
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d12)]
+    requestConnection a1 1 bId2
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId2; _ -> False
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId2; _ -> False
+    -- check 2: the grant of the other connection did not stop the trying
+    leaseRetries a1 >>= \r -> liftIO $ r `shouldBe` [(bId, d12)]
+    liftIO $ keepConnection a1 bId False
+    -- check 3: the second device gets the first connection without asking again
+    leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+    leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+    leaseSendRecv a2 bId b aId "from the second device on the first connection"
+    leaseSendRecv a1 bId2 b aId2 "from the first device on the second connection"
+    -- check 4: the moves of the two connections
+    log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+    log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+    log1' <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId2)
+    log2' <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId2)
+    liftIO $ do
+      leaseMoves log1 `shouldBe` [LLGranted]
+      leaseMoves log2 `shouldBe` [LLAccepted]
+      leaseMoves log1' `shouldBe` [LLGranted, LLAccepted]
+      leaseMoves log2' `shouldBe` [LLAccepted, LLGranted]
+
+-- | E9q2b, E8 F26: a kept request (keepLeaseRequest) is dropped only by a lease message of the device that asked
+-- about the same connection or about the user. As testRequestBeforeGrant: the second device has no record of the
+-- first connection, asks for it and keeps the request of the third device. The third device then gives the second
+-- device another connection; the second device still gives the first connection to the third one after it sent.
+testKeptRequestAfterOtherGrant :: HasTestEnv => IO ()
+testKeptRequestAfterOtherGrant =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4-kept-other-grant.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (aId2, bId2) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      exchangeGreetings a1 bId2 b aId2
+      -- the third device has the second connection
+      requestConnection a3 1 bId2
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId2; _ -> False
+      leaseGetUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId2; _ -> False
+      leaseSendRecv a3 bId2 b aId2 "from the third device"
+      liftIO $ keepConnection a1 bId True
+      liftIO $ keepConnection a3 bId2 True
+      requestConnection a2 1 bId
+      requestConnection a2 1 bId2
+      liftIO $ threadDelay 1000000
+      requestConnection a3 1 bId
+      liftIO $ threadDelay 1000000
+      -- check 1: the second device has no record of the first connection and keeps the request of the third device
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((1, bId), d23)]
+      liftIO $ keepConnection a3 bId2 False
+      leaseGetUntil a3 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId2; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId2; _ -> False
+      -- check 2: the grant of the other connection did not drop the request
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((1, bId), d23)]
+      liftIO $ keepConnection a1 bId False
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a2 bId b aId "from the second device"
+      -- check 3: the second device gives the first connection to the third one, which asked once
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a3 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      leaseSendRecv a3 bId b aId "from the third device"
+      -- check 4: the moves of the first connection
+      log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      log3 <- liftIO $ withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      liftIO $ do
+        leaseMoves log1 `shouldBe` [LLGranted]
+        leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
+        leaseMoves log3 `shouldBe` [LLAccepted]
+
+-- the connections that the device tries to give (retryGrant), with the device connection of the request
+leaseRetries :: AgentClient -> ExceptT AgentErrorType IO [(ConnId, ConnId)]
+leaseRetries c = map (\(k, (d, _)) -> (k, d)) . M.toList <$> readTVarIO (leaseAsked c)
+
+-- the requests that the device keeps, without their times
+keptReqs :: AgentClient -> ExceptT AgentErrorType IO [((UserId, ConnId), ConnId)]
+keptReqs c = map (\(k, (d, _)) -> (k, d)) . M.toList <$> readTVarIO (leaseReqs c)
+
+-- the lease log without the refusals
+leaseMoves :: [LeaseLogEntry] -> [LeaseLogEvent]
+leaseMoves = filter (`elem` ([LLGranted, LLAccepted, LLRejected, LLForced] :: [LeaseLogEvent])) . map logEvent
+
+-- the next event that matches, within 30 seconds; the others are skipped
+leaseGetUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+leaseGetUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+  where
+    loop = pGet c >>= \t -> unless (p t) loop
+
+leaseSendRecv :: HasCallStack => AgentClient -> ConnId -> AgentClient -> ConnId -> MsgBody -> ExceptT AgentErrorType IO ()
+leaseSendRecv from fromConn to toConn body = do
+  (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+  leaseGetUntil from $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId; _ -> False
+  rId <- liftIO $ timeout 30000000 received >>= maybe (expectationFailure "no message in 30 seconds" >> pure 0) pure
+  ackMessage to toConn rId Nothing
+  where
+    received =
+      pGet to >>= \case
+        ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == toConn && body' == body -> pure rId
+        _ -> received
+
 testLeftRefusesGrant :: HasTestEnv => IO ()
 testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b
@@ -4656,6 +5120,44 @@ testReclaimGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
+
+-- | As testReclaimGrant, but a third device took the connection by force after the grant was made: its notice was
+-- read (it is written to the lease here, with an epoch that is not above the epoch of the grant, so only the forced
+-- epoch that was seen, fs, says it). The grant is not taken back when the device connection is deleted: the device
+-- that took the connection has it.
+testReclaimGrantForced :: HasTestEnv => IO ()
+testReclaimGrantForced = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  -- the second device left: the grant cannot be delivered
+  deleteConnection a2 d1
+  [bId'] <- releaseConnections a1 d2 [bId]
+  liftIO $ bId' `shouldBe` bId
+  liftIO (timeout 10000000 $ grantNotSent a1 d2 bId False False) >>= maybe (liftIO $ expectationFailure "the grant was not refused in 10 seconds") pure
+  -- what the notice of the takeover of another device leaves when its epoch is not above the epoch of the grant
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> do
+    lease@ConnLease {epoch, fe} <- getConnLease db bId
+    (epochN epoch, fe) `shouldBe` (1, noEpoch)
+    setConnLease db bId (lease {fs = Epoch 1 ""} :: ConnLease)
+  deleteConnection a1 d2
+  liftIO $ threadDelay 1000000
+  ConnLease {holds, epoch = epoch'} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ (holds, epochN epoch') `shouldBe` (False, 1)
+  log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  liftIO $ map logEvent log1 `shouldBe` [LLGranted]
+  Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+  pure ()
+  where
+    -- the connection is given and the router refused the grant: the two events come from different threads
+    grantNotSent :: AgentClient -> ConnId -> ConnId -> Bool -> Bool -> IO ()
+    grantNotSent _ _ _ True True = pure ()
+    grantNotSent c d connId given refused =
+      get c >>= \case
+        ("", cId, LEASE False) | cId == connId -> grantNotSent c d connId True refused
+        ("", cId, MERR _ (SMP _ AUTH)) | cId == d -> grantNotSent c d connId given True
+        r -> expectationFailure $ "unexpected event: " <> show r
 
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =
@@ -4782,6 +5284,13 @@ forcedDeviceMsgUnread a1 _ a2 _ (d1, d2) _ = do
         ("", c, AEvt SAEConn (Msg' rId _ "not read")) | c == d2 -> pure rId
         _ -> received
 
+-- E9m (E8, F19): the client lost a message of its main device and waits for the list of the devices: the takeover
+-- ends when it says that it has it
+forcedListWait :: ForcedBlock
+forcedListWait a1 _ _ _ _ _ = do
+  liftIO $ setUserDevicesListWait a1 1 True
+  pure (pure (), liftIO $ setUserDevicesListWait a1 1 False, pure ())
+
 -- | E8, F9 (E9m): the client knows more connections than the agent has (from the copy of the profile, from the lists
 -- of other devices). A forced takeover of a connection that the agent does not have is refused: not without a lease,
 -- not with a lease that says "not held" (it stays after a connection was deleted, until a user is deleted), and
@@ -4812,6 +5321,222 @@ testForcedTakeoverNotHad =
       liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
       log' <- liftIO $ withTransaction (store $ agentEnv c) (`getLeaseLog` connId)
       liftIO $ map logEvent log' `shouldBe` []
+
+-- | A device that left the profile (it read its removal) takes no connection by force: the takeover is refused and
+-- nothing changes. When it is a device of the profile again, the takeover starts.
+testForcedTakeoverLeft :: HasTestEnv => IO ()
+testForcedTakeoverLeft =
+  withAgentClients2 $ \a b -> runRight_ $ do
+    (aId, bId) <- makeConnection a b
+    exchangeGreetings a bId b aId
+    -- the connection is not held by this device, as after it gave it away
+    liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId False
+    setLeaseUserLeft a 1 True
+    Left (A.CMD PROHIBITED _) <- tryError $ takeConnectionForced a 1 bId
+    liftIO $ threadDelay 500000
+    ConnLease {holds, epoch, fe} <- liftIO $ withTransaction (store $ agentEnv a) (`getConnLease` bId)
+    liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
+    log1 <- liftIO $ withTransaction (store $ agentEnv a) (`getLeaseLog` bId)
+    liftIO $ map logEvent log1 `shouldBe` []
+    setLeaseUserLeft a 1 False
+    True <- takeConnectionForced a 1 bId
+    log1' <- liftIO $ withTransaction (store $ agentEnv a) (`getLeaseLog` bId)
+    liftIO $ take 1 (map logEvent log1') `shouldBe` [LLForcing]
+
+-- | E9g3 (#228): the first device gave the connection to the second device, which is offline, and takes it back by
+-- force. The router keeps 4 messages in a queue (128 at the routers).
+--
+-- lastPartWaits = False: a grant of 12 parts or more. The router took the first parts and refused the next one
+-- (QUOTA); the last part was never tried. The notice of a forced takeover waits behind the parts, and the router
+-- cannot accept it before the second device read its queue: the takeover would not end while that device is
+-- offline. The first device must have the connection again in bounded time, with the keys that it had (no forced
+-- takeover is needed: the second device cannot get a grant whose last part no router has), get what the contact
+-- sent in the meantime, send and receive. The second device comes back, reads the parts that the router has, and
+-- does not get the connection; then it asks for it and gets it with a new grant.
+--
+-- lastPartWaits = True: a grant of 5 parts. The router took 4 and refused the last one, which the first device
+-- tries again and again: it may be accepted at any time, so the first device does not treat the grant as not sent.
+-- Its forced takeover starts and does not end while the second device is offline (the limit that stays, see
+-- research/E9g-grant-size.md in the planning repo): its notice is not at the router. When the second device comes
+-- back it gets the grant, then the notice, and stops; the first device holds after the wait of the takeover.
+--
+-- byRequest = True (with lastPartWaits = False): the first device asks for the connection (requestConnection, as the
+-- chat does for a send in a conversation that this device gave away) instead of taking it by force. It takes the
+-- grant back as above, and sends no request to the second device (E8, F16): nothing is put into that queue.
+testForcedGrantQueued :: HasTestEnv => Int -> Bool -> Bool -> IO ()
+testForcedGrantQueued notSent lastPartWaits byRequest =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      (aId, bId, d2) <- withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        -- a message that gets no receipt, and the rows of notSent more: the snapshot is 61 bytes larger for each
+        (lastId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "no receipt"
+        liftIO $ getUntil a1 $ \case ("", c, AEvt SAEConn (A.SENT mId _)) -> c == bId && mId == lastId; _ -> False
+        rId <- liftIO $ untilMsg b aId "no receipt"
+        ackMessage b aId rId Nothing
+        liftIO $ insertDeliveredCopies a1 bId lastId notSent
+        liftIO $ threadDelay 500000
+        pure (aId, bId, d2)
+      -- the second device is offline; the first device gives the connection to it
+      size <-
+        withTransaction (store $ agentEnv a1) (`exportConnSnapshot` bId) >>= \case
+          Right s -> pure $ B.length $ smpEncode s
+          Left e -> expectationFailure ("snapshot: " <> show e) >> pure 0
+      let nParts = (size + grantPartSize - 1) `div` grantPartSize
+      putStrLn $ "DIAG forced, grant queued: snapshot of " <> show size <> " bytes, " <> show nParts <> " parts"
+      if lastPartWaits then nParts `shouldBe` 5 else nParts `shouldSatisfy` (> 8)
+      given <- runRight $ releaseConnections a1 d2 [bId]
+      given `shouldBe` [bId]
+      -- the first device does not hold the connection any more, and the router refused a part: the queue is full
+      timeout 60_000000 (waitEvts a1 [isLease bId False, isQuota d2]) `shouldReturn` Just ()
+      waiting <- pendingParts a1 d2
+      putStrLn $ "DIAG forced, grant queued: " <> show waiting <> " messages wait for the second device"
+      -- the router has 4 parts, the rest waits on the first device
+      waiting `shouldBe` nParts - 4
+      held a1 bId False
+      if lastPartWaits
+        then lastPartTried a1 b aId bId
+        else lastPartNotTried a1 b aId bId d2
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    lastPartNotTried :: AgentClient -> AgentClient -> ConnId -> ConnId -> ConnId -> IO ()
+    lastPartNotTried a1 b aId bId d2 = do
+      -- the contact sends: no device holds the connection, the message waits at the router
+      (mId, _) <- runRight $ A.sendMessage b aId PQEncOn SMP.noMsgFlags "while no device holds"
+      getUntil b $ \case ("", c, AEvt SAEConn (A.SENT mId' _)) -> c == aId && mId' == mId; _ -> False
+      t0 <- getCurrentTime
+      -- the last message of the device connection to the second device: a request or a notice would come after it
+      lastD2 <- withTransaction (store $ agentEnv a1) (`getLastInternalId` d2)
+      if byRequest
+        then runRight_ $ requestConnection a1 1 bId
+        else do
+          started <- runRight $ takeConnectionForced a1 1 bId
+          started `shouldBe` True
+      -- the first device has the connection again while the second device is offline
+      r <- timeout 30_000000 $ untilEvt a1 $ isLease bId True
+      t1 <- getCurrentTime
+      putStrLn $ "DIAG forced, grant queued: " <> maybe "the first device does not have the connection" (const "the first device has the connection") r <> " " <> show (diffUTCTime t1 t0) <> " after it took it, the second device offline"
+      r `shouldBe` Just ()
+      held a1 bId True
+      -- nothing was put into the queue of the second device: no request, no notice of a takeover
+      sentAfter <- sentToDeviceAfter a1 d2 lastD2
+      putStrLn $ "DIAG forced, grant queued: " <> show sentAfter <> " messages to the second device after it was taken back"
+      sentAfter `shouldBe` 0
+      -- without a forced takeover: the keys are the keys that the contact has
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      putStrLn $ "DIAG forced, grant queued: log of the first device " <> show (map logEvent log1)
+      map logEvent log1 `shouldBe` [LLGranted, LLWithdrawn]
+      Just rId <- timeout 60_000000 $ untilMsg a1 bId "while no device holds"
+      runRight_ $ ackMessage a1 bId rId Nothing
+      sendRecv a1 bId b aId "after the grant was taken back"
+      sendRecv b aId a1 bId "to the first device"
+      -- no part of the grant waits for the second device any more (the part that was being tried may)
+      waiting <- pendingParts a1 d2
+      waiting `shouldSatisfy` (<= 1)
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        runRight_ $ subscribeAllConnections a2 False Nothing
+        -- the second device reads the parts that the router has: it does not get the connection
+        withAsync (drain a1) $ \_ -> do
+          waitNoWork a1 d2 (600 :: Int)
+          threadDelay 3000000
+        leases2 <- runRight $ connectionLeases a2 1
+        lookup bId leases2 `shouldBe` Nothing
+        log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log2 `shouldBe` []
+        held a1 bId True
+        sendRecv a1 bId b aId "the first device still has it"
+        -- a new grant, with a newer epoch: the parts of the grant that was taken back do not get in its way
+        runRight_ $ requestConnection a2 1 bId
+        withAsync (drain a1) $ \_ ->
+          timeout 120_000000 (untilEvt a2 $ isLease bId True) `shouldReturn` Just ()
+        held a1 bId False
+        sendRecv a2 bId b aId "from the second device"
+        sendRecv b aId a2 bId "to the second device"
+        log2' <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log2' `shouldBe` [LLAccepted]
+    lastPartTried :: AgentClient -> AgentClient -> ConnId -> ConnId -> IO ()
+    lastPartTried a1 b aId bId = do
+      started <- runRight $ takeConnectionForced a1 1 bId
+      started `shouldBe` True
+      -- nearly twice the wait of a takeover (4.5 s): it did not end, the grant is not taken back
+      threadDelay 8000000
+      held a1 bId False
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      map logEvent log1 `shouldBe` [LLGranted, LLForcing]
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        runRight_ $ subscribeAllConnections a2 False Nothing
+        -- the second device gets the grant and then the notice; the first device holds after the wait
+        timeout 60_000000 (untilEvt a1 $ isLease bId True) `shouldReturn` Just ()
+        held a1 bId True
+        held a2 bId False
+        log1' <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+        log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+        map logEvent log1' `shouldBe` [LLGranted, LLForcing, LLForced]
+        map logEvent log2 `shouldBe` [LLAccepted, LLForcedAway]
+        -- the keys are agreed again with the contact
+        getUntil b $ ratchetSyncP' aId RSOk
+        getUntil a1 $ ratchetSyncP' bId RSOk
+        sendRecv a1 bId b aId "after the takeover"
+    held :: HasCallStack => AgentClient -> ConnId -> Bool -> IO ()
+    held c connId expected = do
+      ConnLease {holds} <- withTransaction (store $ agentEnv c) (`getConnLease` connId)
+      holds `shouldBe` expected
+    -- the messages that wait to be delivered to the device
+    pendingParts :: AgentClient -> ConnId -> IO Int
+    pendingParts c deviceConn = do
+      rows :: [(Int, Int64)] <- withTransaction (store $ agentEnv c) $ \db ->
+        DB.query db "SELECT COUNT(1), COALESCE(MIN(internal_id), 0) FROM snd_message_deliveries WHERE conn_id = ? AND failed = ?" (deviceConn, 0 :: Int)
+      pure $ sum $ map fst rows
+    -- the messages to the device that were sent (or wait to be) after this one
+    sentToDeviceAfter :: AgentClient -> ConnId -> Int64 -> IO Int
+    sentToDeviceAfter c deviceConn lastId = do
+      rows :: [(Int, Int64)] <- withTransaction (store $ agentEnv c) $ \db ->
+        DB.query db "SELECT COUNT(1), COALESCE(MAX(internal_id), 0) FROM snd_messages WHERE conn_id = ? AND internal_id > ?" (deviceConn, lastId)
+      pure $ sum $ map fst rows
+    drain :: AgentClient -> IO ()
+    drain c = forever $ void $ pGet' c False
+    isLease :: ConnId -> Bool -> ATransmission -> Bool
+    isLease conn h = \case
+      ("", c, AEvt _ (LEASE h')) -> c == conn && h' == h
+      _ -> False
+    isQuota :: ConnId -> ATransmission -> Bool
+    isQuota conn = \case
+      ("", c, AEvt _ (MWARN _ (SMP _ QUOTA))) -> c == conn
+      _ -> False
+    -- waits for an event for each of the conditions, in any order; other events are dropped (MWARN is not)
+    waitEvts :: AgentClient -> [ATransmission -> Bool] -> IO ()
+    waitEvts _ [] = pure ()
+    waitEvts c ps = do
+      t <- pGet' c False
+      let (no, rest) = break ($ t) ps
+      waitEvts c $ no <> drop 1 rest
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \t -> unless (p t) (untilEvt c p)
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> IO ()
+    getUntil c p = timeout 30_000000 (untilEvt c p) >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+    untilMsg :: AgentClient -> ConnId -> MsgBody -> IO AgentMsgId
+    untilMsg c conn body =
+      pGet c >>= \case
+        ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == conn && body' == body -> pure rId
+        _ -> untilMsg c conn body
+    sendRecv :: HasCallStack => AgentClient -> ConnId -> AgentClient -> ConnId -> MsgBody -> IO ()
+    sendRecv from fromConn to toConn body = do
+      (mId, _) <- runRight $ A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      timeout 60_000000 (untilEvt from $ \case ("", c, AEvt _ (A.SENT mId' _)) -> c == fromConn && mId' == mId; _ -> False) `shouldReturn` Just ()
+      r <- timeout 60_000000 $ untilMsg to toConn body
+      case r of
+        Just rId -> runRight_ $ ackMessage to toConn rId Nothing
+        Nothing -> expectationFailure $ "message not received: " <> show body
+    waitNoWork :: AgentClient -> ConnId -> Int -> IO ()
+    waitNoWork c connId n = do
+      work <- runRight $ connectionHasWork c connId
+      when work $
+        if n <= 0
+          then expectationFailure "the device connection still has messages to deliver"
+          else threadDelay 100000 >> waitNoWork c connId (n - 1)
 
 -- | E8, F6 (E9m): a forced takeover does not end while this device knows of a device that it cannot notify (a
 -- connection that is prepared for a device and is neither confirmed nor deleted), or did not read what its devices
@@ -4856,6 +5581,434 @@ testForcedTakeoverWaits block =
     getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
       where
         loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E8, F5, condition 4 (E9f3): not delivered is not aged. The notice of a removal (LMRemoved) to a device whose
+-- queue is full is not given up after the time after which the agent gives up a message to a full queue (the
+-- setting quotaExceededTimeout of the device that removes: 1 s here, 7 days by default): the device that removes
+-- gets no failure for it and still has it to deliver. The removed device comes back later, reads what filled its
+-- queue and then the notice: it stops holding its connections before its client can send.
+-- The queue of the router takes one message here, and the removed device is stopped while the notice waits.
+testRemovalNoticeNotAged :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testRemovalNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 agentCfg initAgentServers testDB3
+      -- the second device has the connection to the peer
+      (bId, d1, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a2 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a2 bId b aId
+        pure (bId, d1, d2)
+      deliveredToDevice a1 d2
+      disposeAgentClient a2
+      -- its queue is full, and the first device removes it
+      runRight_ $ do
+        (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
+        liftIO $ fillMsgSent a1 d2 fillId
+        sendDeviceRemoved a1 d2
+      -- four times the time after which a message to a full queue fails: the notice did not fail, it waits
+      failed <- timeout 4000000 $ untilEvt a1 $ \case
+        ("", c, AEvt SAEConn (MERR _ _)) -> c == d2
+        ("", c, AEvt SAEConn (MERRS _ _)) -> c == d2
+        _ -> False
+      failed `shouldBe` Nothing
+      runRight (connectionHasWork a1 d2) `shouldReturn` True
+      -- the removed device comes back: it reads the notice and is stopped
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
+        runRight_ $ subscribeAllConnections a2' False Nothing
+        removed <- timeout 30000000 $ untilEvt a2' $ \case ("", c, AEvt SAEConn (DEV_REMOVED cs)) -> c == d1 && cs == [bId]; _ -> False
+        removed `shouldBe` Just ()
+        runRight_ $ do
+          Left (CONN NOT_HELD _) <- tryError $ A.sendMessage a2' bId PQEncOn SMP.noMsgFlags "not sent"
+          ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2') (`getConnLease` bId)
+          liftIO $ holds `shouldBe` False
+        -- the router accepted the notice: the first device learns it (the removal can go on from here)
+        accepted <- timeout 30000000 $ untilEvt a1 $ \case ("", c, AEvt SAEConn (A.SENT _ _)) -> c == d2; _ -> False
+        accepted `shouldBe` Just ()
+  where
+    aCfg = agentCfg {quotaExceededTimeout = 1, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
+
+-- | E8, F5, condition 4 and F10 (E9f3): the notice of a forced takeover (LMForced) to a device whose queue is full
+-- does not count as accepted when the time after which the agent gives up a message to a full queue has passed
+-- (quotaExceededTimeout of the device that takes: 1 s here): the takeover does not end. It ends when the device
+-- came back, its router accepted the notice and the notice aged (4.5 s here: interval 2 s, grace 0.5 s, clock
+-- tolerance 2 s); the device has the notice then.
+-- The first device does not hold the connection here as after it gave it to a device that was lost: the lease is
+-- set in its store, no device holds the connection.
+testForcedNoticeNotAged :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testForcedNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 agentCfg initAgentServers testDB3
+      (bId, d2) <- runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        (d1, d2) <- makeConnection a1 a2
+        confirmDevices a1 d2 a2 d1
+        exchangeGreetings a1 bId b aId
+        pure (bId, d2)
+      deliveredToDevice a1 d2
+      disposeAgentClient a2
+      withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
+      -- the queue of the second device is full, and the first device takes the connection by force
+      runRight_ $ do
+        (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
+        liftIO $ fillMsgSent a1 d2 fillId
+        True <- takeConnectionForced a1 1 bId
+        pure ()
+      -- more than the time after which a message to a full queue fails and the wait of the takeover: it did not end
+      ended <- timeout 9000000 $ untilEvt a1 $ leaseTrue bId
+      ended `shouldBe` Nothing
+      held a1 bId `shouldReturn` False
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      map logEvent log1 `shouldBe` [LLForcing]
+      runRight (connectionHasWork a1 d2) `shouldReturn` True
+      -- the second device comes back: its router accepts the notice, and the takeover ends when the notice aged
+      t0 <- getCurrentTime
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
+        runRight_ $ subscribeAllConnections a2' False Nothing
+        ended' <- timeout 30000000 $ untilEvt a1 $ leaseTrue bId
+        ended' `shouldBe` Just ()
+        t1 <- getCurrentTime
+        diffUTCTime t1 t0 >= 4.5 `shouldBe` True
+        held a1 bId `shouldReturn` True
+        -- the second device read the notice: it keeps the epoch of the takeover for the connection that it does not have
+        ConnLease {epoch = e} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+        withTransaction (store $ agentEnv a2') (\db -> getLeaseNotice db 1 bId) `shouldReturn` e
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, quotaExceededTimeout = 1, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+    leaseTrue :: ConnId -> ATransmission -> Bool
+    leaseTrue connId = \case ("", c, AEvt SAEConn (LEASE True)) -> c == connId; _ -> False
+    held :: AgentClient -> ConnId -> IO Bool
+    held c connId = (\ConnLease {holds} -> holds) <$> withTransaction (store $ agentEnv c) (`getConnLease` connId)
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
+
+-- | The second device stops with a full queue (the router's queue takes one message), and the first device, which
+-- does not hold the connection to the peer (the lease is set in its store), takes it by force: the notice of the
+-- takeover waits in the queue of the first device. Returns the connection and the connection to the second device.
+forcedNoticeWaits :: HasTestEnv => AgentClient -> AgentClient -> IO (ConnId, ConnId)
+forcedNoticeWaits a1 b = do
+  a2 <- getSMPAgentClient' 3 agentCfg initAgentServers testDB3
+  (bId, d2) <- runRight $ do
+    (aId, bId) <- makeConnection a1 b
+    (d1, d2) <- makeConnection a1 a2
+    confirmDevices a1 d2 a2 d1
+    exchangeGreetings a1 bId b aId
+    pure (bId, d2)
+  deliveredToDevice a1 d2
+  disposeAgentClient a2
+  withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
+  runRight_ $ do
+    (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
+    liftIO $ fillMsgSent a1 d2 fillId
+    True <- takeConnectionForced a1 1 bId
+    pure ()
+  threadDelay 1500000
+  connSndDeliveries a1 d2 `shouldReturn` 1
+  pure (bId, d2)
+
+-- | Before the second device stops in the tests of a full queue (E9f3): the first device delivered what it had for
+-- it, and the device read it. The router's queue takes one message there, so a message of the setup can meet the
+-- full queue: it is delivered when the device read the queue and sent QCONT, which can take longer than the setup
+-- under load. Then the message that fills the queue would meet a queue that is still full. Waits at most 10 seconds
+-- for the deliveries (the test goes on then, and fails in fillMsgSent if the queue stayed full).
+deliveredToDevice :: AgentClient -> ConnId -> IO ()
+deliveredToDevice c deviceConnId = do
+  threadDelay 500000
+  void $ timeout 10000000 loop
+  threadDelay 500000
+  where
+    loop = do
+      hasWork <- runRight $ connectionHasWork c deviceConnId
+      when hasWork $ threadDelay 100000 >> loop
+
+-- | The SENT of the message that fills the queue of a device that stopped (E9f3), within 30 seconds. Skipped before
+-- it: a QCONT of the device connection and the SENT of an earlier message to the device (a message of the setup that
+-- met the full queue, delivered when the device read it), and the events of other connections. Any other event of
+-- the device connection (a MERR of the fill message) fails the test.
+fillMsgSent :: HasCallStack => AgentClient -> ConnId -> AgentMsgId -> IO ()
+fillMsgSent c deviceConnId fillId =
+  timeout 30000000 loop >>= maybe (expectationFailure "no SENT of the message that fills the queue in 30 seconds") pure
+  where
+    loop =
+      pGet c >>= \case
+        ("", connId, AEvt SAEConn (A.SENT mId _))
+          | connId == deviceConnId && mId == fillId -> pure ()
+          | connId == deviceConnId && mId < fillId -> loop
+        ("", connId, AEvt SAEConn QCONT) | connId == deviceConnId -> loop
+        (_, connId, _) | connId /= deviceConnId -> loop
+        evt -> expectationFailure $ "unexpected event before the SENT of the message that fills the queue: " <> show evt
+
+-- the number of the deliveries of the connection that are recorded (waiting or failed)
+connSndDeliveries :: AgentClient -> ConnId -> IO Int
+connSndDeliveries c connId = do
+  rows :: [(Int64, Int64)] <- withTransaction (store $ agentEnv c) $ \db -> DB.query db "SELECT internal_id, snd_queue_id FROM snd_message_deliveries WHERE conn_id = ? AND internal_id > ?" (connId, 0 :: Int64)
+  pure $ length rows
+
+-- | E8, F11, Q3 (E9f3): a forced takeover that is started again with the agent uses the notice that waits in the
+-- queue of a device, it does not add one for each restart. But not a notice that was put into the queue before the
+-- device confirmed this one: its router can have accepted it already, the device dropped it then, and would drop
+-- the same message as a duplicate. The time of the confirmation is set in the store here (after the notice).
+testForcedNoticeReuse :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testForcedNoticeReuse (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+    a1 <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+    (_, d2) <- forcedNoticeWaits a1 b
+    disposeAgentClient a1
+    -- the agent starts again: the takeover goes on with the notice that waits
+    a1' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+    runRight_ $ subscribeAllConnections a1' False Nothing >> resumeLeaseGrants a1'
+    threadDelay 2000000
+    connSndDeliveries a1' d2 `shouldReturn` 1
+    -- as if the second device confirmed the first one after the notice was put into the queue
+    withTransaction (store $ agentEnv a1') $ \db -> DB.execute db "UPDATE device_conns SET peer_confirmed_msg_id = ? WHERE conn_id = ?" (1000000 :: Int64, d2)
+    disposeAgentClient a1'
+    a1'' <- getSMPAgentClient' 1 aCfg initAgentServers testDB
+    runRight_ $ subscribeAllConnections a1'' False Nothing >> resumeLeaseGrants a1''
+    threadDelay 2000000
+    connSndDeliveries a1'' d2 `shouldReturn` 2
+    disposeAgentClient a1''
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+
+-- | E8, F11, Q4 (E9f3): a device that leaves the profile cancels its forced takeovers (abandonConnections), and the
+-- notices of these takeovers that no router accepted are deleted: they do not expire, and the device that they were
+-- for would get them when it comes back, for a takeover that never ended. Here it comes back and gets none.
+testForcedNoticeCancelled :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testForcedNoticeCancelled (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_ ->
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      (bId, d2) <- forcedNoticeWaits a1 b
+      gone <- runRight $ abandonConnections a1 1 []
+      gone `shouldBe` [bId]
+      connSndDeliveries a1 d2 `shouldReturn` 0
+      -- the delivery that was trying the notice stops
+      threadDelay 2000000
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2' -> do
+        runRight_ $ subscribeAllConnections a2' False Nothing
+        -- it reads what filled its queue, and nothing comes after it
+        filled <- timeout 30000000 $ untilEvt a2' $ \case ("", _, AEvt SAEConn (Msg' _ _ "fills the queue")) -> True; _ -> False
+        filled `shouldBe` Just ()
+        threadDelay 3000000
+        withTransaction (store $ agentEnv a2') (\db -> getLeaseNotice db 1 bId) `shouldReturn` noEpoch
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
+    untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+    untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
+
+-- | E8, F16, 2 (E9f3): the older rotation of the queues (QKEY, QUSE, QTEST: agent version 7) is refused on a
+-- connection to another device of the user. A lease message that is sent during it goes to the old queue only, and it
+-- is lost or comes after later messages of the device. The device that would start it refuses (both commands), and the
+-- device that would send to the new queue refuses the QADD of a peer that started it anyway: here the second agent has
+-- the connection as a device connection, the first one does not, and the first one starts the rotation.
+testDeviceRotationV7 :: HasTestEnv => IO ()
+testDeviceRotationV7 = withAgentClientsCfgServers2 agentCfgV7 agentCfgV7 initAgentServers $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  -- the first agent gets the confirmation of the second one as a message (as in testDeviceMessages)
+  setDeviceConnection b aId
+  get b ##> ("", aId, SENT 2)
+  receiveMsg a bId 2 "LK"
+  Left (A.CMD PROHIBITED _) <- tryError $ switchConnectionAsync b "" aId
+  Left (A.CMD PROHIBITED _) <- tryError $ switchConnection b NRMInteractive aId
+  stats <- switchConnectionAsync a "" bId
+  liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Just RSSwitchStarted]
+  phaseRcv a bId SPStarted [Just RSSendingQADD, Nothing]
+  get b =##> \case
+    ("", c, ERR AGENT {agentErr = A_QUEUE {queueErr = "QADD: a connection to a device rotates only with agent version 8"}}) -> c == aId
+    _ -> False
+
+-- | E8, F16, 2 (E9f3): the lease fence of a device covers every receive queue of its device connections, the old one
+-- too during a rotation. A message that the router of the old queue accepted before the rotation is in that queue only
+-- (it can be a notice of a forced takeover), so the old queue is not given up while its router cannot be reached, as
+-- it is on other connections (testFastSwitchDeadOldServer): the first device's old queue is on the first router, which
+-- stops; the rotation completes over the second router, and the old queue stays. When the first router is back, the
+-- old queue is read and removed.
+testDeviceSwitchDeadOldServer :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
+  let bServers = initAgentServers {smp = userServers [testSMPServer2]}
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfg initAgentServers testDB $ \a ->
+      withAgent 2 agentCfg bServers testDB2 $ \b -> do
+        (aId, bId) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+          (aId, bId) <- makeConnection a b
+          confirmDevices a bId b aId
+          -- the new queue is made on the second router
+          liftIO $ setProtocolServers a 1 [noAuthSrvCfg testSMPServer2]
+          pure (aId, bId)
+        nGet a =##> \case ("", "", DOWN _ cs) -> bId `elem` cs; _ -> False
+        runRight_ $ do
+          _ <- switchConnectionAsync a "" bId
+          waitRcvStatuses a bId [Nothing, Just RSSendingQADD]
+          -- The cleanup gives an ended queue up after 3 rounds here (a round takes about 0.15 s): it does not.
+          -- E8, F18, Q2 (E9f3): the new queue is not read while the old one is not finished (QEND was not read on it):
+          -- its confirmation and QEND stay at the router. The other device keeps the old queue until QEND was sent
+          -- to it (it sent QEND to the new queue at once).
+          replicateM_ 25 $ do
+            liftIO $ threadDelay 200000
+            stats <- getConnectionServers a bId
+            liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Nothing, Just RSSendingQADD]
+            bStats <- getConnectionServers b aId
+            liftIO $ length (sndSwchStatuses' bStats) `shouldBe` 2
+        -- the first router is back: the old queue is subscribed, read out and removed, and then the new one is read
+        withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ do
+          drainSwitchCompleted a bId QDRcv
+          waitOneRcvQueue a bId
+          waitOneSndQueue b aId
+  where
+    aCfg = agentCfg {initialCleanupDelay = 10000, cleanupInterval = 10000, cleanupStepInterval = 10000, deleteErrorCount = 3}
+    waitRcvStatuses c connId statuses = go (100 :: Int)
+      where
+        go n = do
+          ss <- rcvSwchStatuses' <$> getConnectionServers c connId
+          case () of
+            _
+              | sortOn show ss == sortOn show statuses -> pure ()
+              | n > 0 -> liftIO (threadDelay 100000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure $ "receive queue statuses: " <> show ss
+    waitOneSndQueue c connId = go (300 :: Int)
+      where
+        go n = do
+          ss <- sndSwchStatuses' <$> getConnectionServers c connId
+          case () of
+            _
+              | length ss == 1 -> pure ()
+              | n > 0 -> liftIO (threadDelay 100000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure $ "old send queue was not deleted: " <> show ss
+
+-- E8, F18, Q1 (E9f3): a message of the other device that could not be decrypted here can have been a notice of a
+-- forced takeover. The holder does not send on its leased connections until the other device sent what it knows of
+-- the leases again and then its end (LMStateEnd; here the other device confirms this one again, which sends them
+-- too, after the end and before the confirmation: two messages). The message that cannot be decrypted is not made
+-- here: the test records the loss as the agent does at A_CRYPTO (markDeviceRcvLost).
+testDeviceRcvLost :: HasTestEnv => IO ()
+testDeviceRcvLost = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 True
+  (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "the holder that lost a message of a device must not send"
+  setDeviceConnection a2 d1
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
+  get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+
+-- E8, F19, (i) (E9f3): an older build of the fork sends its confirmation without the leases that it knows before it
+-- (and sends nothing at a resync). Such a confirmation does not end the loss of a message of that device: the holder
+-- still does not send. The end of the leases (LMStateEnd) does. Both are sent here by the client as raw lease
+-- messages, as an older build would send the first one.
+testDeviceRcvLostOldConfirm :: HasTestEnv => IO ()
+testDeviceRcvLostOldConfirm = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 True
+  _ <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "a confirmation without the leases of the device must not end the loss"
+  -- E8, F20, Q1: the agent does not send a request with an empty ID, which the other device reads as LMStateEnd
+  Left (A.CMD PROHIBITED _) <- tryError $ requestConnection a2 1 ""
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "a request with an empty ID must not end the loss"
+  _ <- A.sendMessage a2 d1 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMStateEnd
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
+  get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+
+-- E8, F22, Q2 (a) (E9f3): after this device forgot a device (it was removed or lost), it does not take a grant from it:
+-- the chat takes such conversations by force instead (takeForgotten). Here the second device has the connection and
+-- gives it back after the first one forgot it, which it does not know: the first device does not hold it.
+testForgottenGrantDropped :: HasTestEnv => IO ()
+testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  giveConn a1 d2 bId
+  untilLease a1 bId False
+  untilLease a2 bId True
+  forgetDeviceConnection a1 d2
+  giveConn a2 d1 bId
+  untilLease a2 bId False
+  liftIO $ threadDelay 3000000
+  ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  liftIO $ holds `shouldBe` False
+  where
+    -- the fence of the device that gives can be closed for a moment after it got the connection
+    giveConn c deviceConnId connId = go (20 :: Int)
+      where
+        go n =
+          releaseConnections c deviceConnId [connId] >>= \case
+            [_] -> pure ()
+            _
+              | n > 0 -> liftIO (threadDelay 500000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure "the connection was not given"
+    untilLease :: HasCallStack => AgentClient -> ConnId -> Bool -> ExceptT AgentErrorType IO ()
+    untilLease c connId v = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no LEASE event in 30 seconds") pure
+      where
+        loop = pGet c >>= \case
+          ("", c', AEvt SAEConn (LEASE v')) | c' == connId && v' == v -> pure ()
+          _ -> loop
+
+-- E8, F19, (ii) (E9f3): a connection that another device holds is deleted here only (its queues stay at the routers
+-- for that device). What its lease knows of a forced takeover is kept as a notice for the user, and the leases that
+-- this device sends again to a device after a resync carry it (getUserForcedEpochs, for the user of a connection).
+testDeletedConnTombstone :: HasTestEnv => IO ()
+testDeletedConnTombstone = withAgentClients2 $ \a b -> runRight_ $ do
+  (_, bId) <- makeConnection a b
+  (_, bId') <- makeConnection a b
+  let e = Epoch 3 "device"
+  liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnLease db bId ConnLease {holds = False, epoch = e, fe = Epoch 2 "device", fs = e}
+  deleteConnection a bId
+  liftIO $ do
+    withTransaction (store $ agentEnv a) (\db -> getLeaseNotice db 1 bId) `shouldReturn` e
+    withTransaction (store $ agentEnv a) (`getUserForcedEpochs` bId') `shouldReturn` [(bId, e)]
+
+-- E8, F19, Q2 (E9f3): a message of the other device that cannot be decrypted with an error that upstream lets pass
+-- without a resync (RSAllowed) asks for the resync on a connection to a device: only after a resync the other device
+-- sends its leases again. The second device is restored from a backup of its database, so that it sends with a message
+-- number that the first device used already in the same chain (RATCHET_EARLIER, RSAllowed upstream).
+testDeviceRcvLostResync :: HasTestEnv => IO ()
+testDeviceRcvLostResync =
+  withAgent 1 agentCfg initAgentServers testDB $ \a1 -> do
+    a2 <- getSMPAgentClient' 2 agentCfg initAgentServers testDB2
+    (d1, d2) <- runRight $ do
+      (d1, d2) <- makeConnection a1 a2
+      confirmDevices a1 d2 a2 d1
+      -- the second device gets a message of the first one: its next messages are in a new chain, which the backup has
+      _ <- sendDeviceMessage a1 d2 SMP.noMsgFlags "zero"
+      get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
+      get a2 =##> \case ("", c, Msg' _ _ "zero") -> c == d1; _ -> False
+      pure (d1, d2)
+    threadDelay 500000
+    copyFile testDB2 (testDB2 <> ".bak")
+    runRight_ $ forM_ (["one", "two"] :: [MsgBody]) $ \m -> do
+      _ <- sendDeviceMessage a2 d1 SMP.noMsgFlags m
+      get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+      get a1 =##> \case ("", c, Msg' _ _ m') -> c == d2 && m' == m; _ -> False
+    disposeAgentClient a2
+    threadDelay 250000
+    renameFile (testDB2 <> ".bak") testDB2
+    a2' <- getSMPAgentClient' 3 agentCfg initAgentServers testDB2
+    runRight_ $ do
+      subscribeConnection a2' d1
+      _ <- sendDeviceMessage a2' d1 SMP.noMsgFlags "three"
+      get a2' =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+      get a1 =##> \case ("", c, RSYNC RSRequired (Just (RATCHET_EARLIER _)) _) -> c == d2; _ -> False
+    disposeAgentClient a2'
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

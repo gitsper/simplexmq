@@ -34,6 +34,10 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserDeviceConnsConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
+    setDeviceRcvLost,
+    getDevicesRcvLost,
+    getUserForcedEpochs,
+    keepConnLeaseTombstone,
     setUserLeft,
     getUserConnIdsAll,
     getUnackedRcvMsgIds,
@@ -41,6 +45,11 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
+    sndNoticeState,
+    getSndPendingNotice,
+    getUndeliveredMsgIdsWith,
+    getPendingSndMsgs,
+    getLastInternalId,
     getSndTakenAfter,
     setSndTaken,
     watchSndTaken,
@@ -57,6 +66,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     LeaseGrant (..),
     createLeaseGrant,
     getLeaseGrants,
+    getLeaseGrant,
     deleteLeaseGrant,
     deleteLeaseGrantTo,
     LeaseGrantState (..),
@@ -81,6 +91,7 @@ import Data.ByteString.Char8 (ByteString)
 import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
+import qualified Data.Map.Strict as M
 import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -90,7 +101,7 @@ import qualified Data.Set as S
 import Database.SQLite.Simple (Only (..), Query (..))
 import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
-import Simplex.Messaging.Agent.Protocol (ConnId, UserId)
+import Simplex.Messaging.Agent.Protocol (AMessage, ConnId, UserId)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
 import Simplex.Messaging.Agent.Store.SQLite.DB (BoolInt (..))
@@ -112,7 +123,9 @@ schemaMigrations =
     ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
     ("l20261224_lease_snd_taken", l20261224_lease_snd_taken, Just down_l20261224_lease_snd_taken),
     ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices),
-    ("l20261226_lease_grant_sent", l20261226_lease_grant_sent, Just down_l20261226_lease_grant_sent)
+    ("l20261226_lease_grant_sent", l20261226_lease_grant_sent, Just down_l20261226_lease_grant_sent),
+    ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg),
+    ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -184,6 +197,43 @@ down_l20261224_lease_snd_taken :: Query
 down_l20261224_lease_snd_taken =
   [sql|
 DROP TABLE lease_snd_taken;
+|]
+
+-- | The last message of the connection to the device (sent or received) when the device confirmed this one
+-- (LMConfirmed): a message of this device with a later number was put into the queue after the device confirmed,
+-- so every copy of it reaches the device when the device processes lease messages of this one. A notice of a forced
+-- takeover that waits in the queue is used again only then (E9f3; E8, F11, Q3: a copy that the router accepted
+-- before the confirmation was dropped by the device, and the same message sent again is dropped as a duplicate).
+-- The devices that confirmed before this migration get the last message of now: what waits for them is not used
+-- again, a new notice is sent once.
+l20261227_device_peer_confirmed_msg :: Query
+l20261227_device_peer_confirmed_msg =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN peer_confirmed_msg_id INTEGER;
+UPDATE device_conns
+SET peer_confirmed_msg_id = COALESCE((SELECT c.last_internal_msg_id FROM connections c WHERE c.conn_id = device_conns.conn_id), 0)
+WHERE peer_confirmed = 1;
+|]
+
+down_l20261227_device_peer_confirmed_msg :: Query
+down_l20261227_device_peer_confirmed_msg =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN peer_confirmed_msg_id;
+|]
+
+-- | A message of the device was lost here: it could not be decrypted (E9f3; E8, F18, Q1). It can have been a notice
+-- of a forced takeover or of a removal, so the lease fence of the user stays closed until the device sent what it
+-- knows of the leases again and then its confirmation (deviceLeaseState), after the ratchet is agreed again.
+l20261228_device_rcv_lost :: Query
+l20261228_device_rcv_lost =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN rcv_lost INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20261228_device_rcv_lost :: Query
+down_l20261228_device_rcv_lost =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN rcv_lost;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -456,7 +506,17 @@ getUserMemberDeviceConnIds db userId =
 -- did not confirm it yet.
 setDevicePeerConfirmed :: DB.Connection -> ConnId -> IO ()
 setDevicePeerConfirmed db connId =
-  DB.execute db "INSERT INTO device_conns (conn_id, lease_version, peer_confirmed) VALUES (?, 0, 1) ON CONFLICT (conn_id) DO UPDATE SET peer_confirmed = 1" (Only connId)
+  -- with the last message of the connection at the first confirmation (see l20261227_device_peer_confirmed_msg)
+  DB.execute
+    db
+    [sql|
+      INSERT INTO device_conns (conn_id, lease_version, peer_confirmed, peer_confirmed_msg_id)
+      VALUES (?, 0, 1, COALESCE((SELECT c.last_internal_msg_id FROM connections c WHERE c.conn_id = ?), 0))
+      ON CONFLICT (conn_id) DO UPDATE SET
+        peer_confirmed_msg_id = CASE WHEN peer_confirmed = 1 AND peer_confirmed_msg_id IS NOT NULL THEN peer_confirmed_msg_id ELSE EXCLUDED.peer_confirmed_msg_id END,
+        peer_confirmed = 1
+    |]
+    (connId, connId)
 
 -- | Every device of the user that this device confirmed (and did not forget) confirmed this device too.
 userDevicesConfirmed :: DB.Connection -> UserId -> IO Bool
@@ -498,6 +558,56 @@ getUserDeviceConnsConfirmed db userId =
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
 setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgotten = 1 WHERE conn_id = ?" (Only connId)
 
+-- | A message of the device was lost (True), or the device confirmed this one after it sent what it knows of the
+-- leases again (False). See l20261228_device_rcv_lost.
+setDeviceRcvLost :: DB.Connection -> ConnId -> Bool -> IO ()
+setDeviceRcvLost db connId lost = DB.execute db "UPDATE device_conns SET rcv_lost = ? WHERE conn_id = ?" (BI lost, connId)
+
+-- | A message of one of these devices was lost and they did not send their leases again yet.
+getDevicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
+getDevicesRcvLost db = fmap or . mapM lost
+  where
+    lost connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_lost = 1" (Only connId) :: IO [Only Int])
+
+-- | The connections of the user of a device connection with the epoch of a forced takeover in their lease (the start
+-- of the chain of the holder, or the newest notice that was read), the newest of the two, and the notices that this
+-- device keeps for connections that it does not have (read from other devices, or kept when a connection was deleted
+-- here, keepConnLeaseTombstone): what this device sends again to the other device (deviceLeaseState), in the order of
+-- the connection IDs. Also a connection that is marked as deleted and waits for its deliveries.
+getUserForcedEpochs :: DB.Connection -> ConnId -> IO [(ConnId, Epoch)]
+getUserForcedEpochs db deviceConnId = do
+  rows :: [(ConnId, Int64, ByteString, Int64, ByteString)] <-
+    DB.query
+      db
+      [sql|
+        SELECT l.conn_id, l.fe_n, l.fe_dev, l.fs_n, l.fs_dev FROM conn_leases l JOIN connections c ON c.conn_id = l.conn_id
+        WHERE c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+      |]
+      (Only deviceConnId)
+  notices :: [(ConnId, Int64, ByteString)] <-
+    DB.query
+      db
+      "SELECT conn_id, epoch_n, epoch_dev FROM lease_notices WHERE user_id = (SELECT user_id FROM connections WHERE conn_id = ?)"
+      (Only deviceConnId)
+  let leased = [(connId, max (Epoch fen fed) (Epoch fsn fsd)) | (connId, fen, fed, fsn, fsd) <- rows]
+      noticed = [(connId, Epoch en ed) | (connId, en, ed) <- notices]
+  pure $ filter ((/= noEpoch) . snd) $ M.toAscList $ M.fromListWith max $ leased <> noticed
+
+-- | A connection is deleted on this device: the newest epoch of a forced takeover that its lease knows is kept for its
+-- user as a notice (lease_notices), and this device sends it again with its leases (getUserForcedEpochs). The
+-- queues of a connection that another device holds are not deleted at the routers (deleteConnQueues), so that device
+-- goes on writing in the chain of the takeover. A device that lost the notice of the takeover (it could not decrypt
+-- it) would otherwise never get it again, and it could take a grant of the older chain while that device writes: two
+-- writers (E8, F19, (ii)). The notice also refuses such a grant here if the connection comes back with one
+-- (acceptGrant). Called before the connection record is deleted.
+keepConnLeaseTombstone :: DB.Connection -> ConnId -> IO ()
+keepConnLeaseTombstone db connId = do
+  users :: [Only UserId] <- DB.query db "SELECT user_id FROM connections WHERE conn_id = ?" (Only connId)
+  forM_ users $ \(Only userId) -> do
+    ConnLease {fe, fs} <- getConnLease db connId
+    let e = max fe fs
+    when (e /= noEpoch) $ setLeaseNotice db userId connId e
+
 -- | The messages of the connection that the client did not acknowledge, in order.
 getUnackedRcvMsgIds :: DB.Connection -> ConnId -> IO [Int64]
 getUnackedRcvMsgIds db connId =
@@ -533,9 +643,88 @@ deviceConnForgotten db connId =
   not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND forgotten = 1" (Only connId) :: IO [Only Int])
 
 -- | The message is not delivered yet, and did not fail: the router did not accept it.
+-- For a notice of the lease protocol to a device (LMForced, LMRemoved) the delivery ends only when the router
+-- accepted it or refused it for good because the device deleted its queue, or with the connection: it does not
+-- expire (E9f3, leaseNotice in runSmpQueueMsgDelivery).
 sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
+
+-- | The delivery of a notice of the lease protocol: Nothing when there is none (the router accepted the notice, or
+-- refused it because the queue is deleted, or the connection is deleted), Just False while it waits, Just True
+-- when it is marked as failed (the store could not read the message: it is not tried again, and the router did
+-- not accept it; E8, F11, Q5).
+sndNoticeState :: DB.Connection -> ConnId -> Int64 -> IO (Maybe Bool)
+sndNoticeState db connId internalId = state <$> DB.query db "SELECT COALESCE(failed, 0) FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ?" (connId, internalId)
+  where
+    state :: [Only Int] -> Maybe Bool
+    state rs
+      | null rs = Nothing
+      | otherwise = Just $ all (\(Only failed) -> failed /= 0) rs
+
+-- | The first message with this content that waits for delivery on the connection to a device, and that was put
+-- into the queue after the device confirmed this one (a notice of a forced takeover that was given before: it is
+-- not given a second time, E9f3; see l20261227_device_peer_confirmed_msg for the condition).
+getSndPendingNotice :: DB.Connection -> ConnId -> AMessage -> IO (Maybe Int64)
+getSndPendingNotice db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
+  where
+    firstId = \case
+      Only internalId : _ -> Just internalId
+      [] -> Nothing
+    q =
+      [sql|
+        SELECT d.internal_id
+        FROM snd_message_deliveries d
+        JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+        JOIN snd_message_bodies b ON b.snd_message_body_id = s.snd_message_body_id
+        JOIN device_conns dc ON dc.conn_id = d.conn_id
+        WHERE d.conn_id = ? AND d.failed = 0 AND b.agent_msg = ?
+          AND dc.peer_confirmed = 1 AND d.internal_id > dc.peer_confirmed_msg_id
+        ORDER BY d.internal_id
+        LIMIT 1
+      |]
+
+-- | The IDs of the messages with this content that have a delivery on the connection, waiting or failed (the notices
+-- of a forced takeover that is cancelled: they are deleted, E9f3).
+getUndeliveredMsgIdsWith :: DB.Connection -> ConnId -> AMessage -> IO [Int64]
+getUndeliveredMsgIdsWith db connId aMsg =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT DISTINCT d.internal_id
+        FROM snd_message_deliveries d
+        JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+        JOIN snd_message_bodies b ON b.snd_message_body_id = s.snd_message_body_id
+        WHERE d.conn_id = ? AND b.agent_msg = ?
+        ORDER BY d.internal_id
+      |]
+      (connId, aMsg)
+
+-- | The messages of the connection that wait to be delivered (not failed), in the order of their delivery, with
+-- their bodies as they are stored (an encoded AMessage; none for a message that has its body in its own row).
+getPendingSndMsgs :: DB.Connection -> ConnId -> IO [(Int64, Maybe ByteString)]
+getPendingSndMsgs db connId =
+  DB.query
+    db
+    [sql|
+      SELECT d.internal_id, sb.agent_msg
+      FROM snd_message_deliveries d
+      JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+      LEFT JOIN snd_message_bodies sb ON sb.snd_message_body_id = s.snd_message_body_id
+      WHERE d.conn_id = ? AND d.failed = 0
+      ORDER BY d.internal_id
+    |]
+    (Only connId)
+
+-- | The number of the last message of the connection, sent or received (0 for a connection that is not there).
+getLastInternalId :: DB.Connection -> ConnId -> IO Int64
+getLastInternalId db connId =
+  lastId <$> DB.query db "SELECT last_internal_msg_id FROM connections WHERE conn_id = ?" (Only connId)
+  where
+    lastId = \case
+      Only n : _ -> n
+      [] -> 0
 
 -- | The messages of the client that the agent of this device took for the connection since the client began to
 -- watch it, with a number after this one, in their order (E9d2). For a client that stopped between the call that gave
@@ -680,6 +869,16 @@ getLeaseGrants db toConnId =
   where
     grant (connId, en, ed, fen, fed, snapshot) = LeaseGrant {connId, toConnId, epoch = Epoch en ed, fe = Epoch fen fed, snapshot}
 
+-- | The grant of the connection that is not sent yet (a connection has one grant at most): the device connection
+-- that it is for, its epoch and the snapshot.
+getLeaseGrant :: DB.Connection -> ConnId -> IO (Maybe (ConnId, Epoch, ByteString))
+getLeaseGrant db connId =
+  grant <$> DB.query db "SELECT to_conn_id, epoch_n, epoch_dev, snapshot FROM lease_grants WHERE conn_id = ?" (Only connId)
+  where
+    grant = \case
+      (toConnId, en, ed, snapshot) : _ -> Just (toConnId, Epoch en ed, snapshot)
+      [] -> Nothing
+
 deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
 deleteLeaseGrant db connId (Epoch en ed) =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
@@ -777,6 +976,8 @@ data LeaseLogEvent
     LLForcing
   | -- | this device stopped holding without giving the connection: it left the profile
     LLAbandoned
+  | -- | this device holds again, with the epoch: it took back its grant, whose last part no router got (E9g3)
+    LLWithdrawn
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
@@ -791,6 +992,7 @@ leaseLogEventText = \case
   LLForcedAway -> "forced-away"
   LLForcing -> "forcing"
   LLAbandoned -> "abandoned"
+  LLWithdrawn -> "withdrawn"
 
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
@@ -803,6 +1005,7 @@ leaseLogEvent = \case
   "forced-away" -> Just LLForcedAway
   "forcing" -> Just LLForcing
   "abandoned" -> Just LLAbandoned
+  "withdrawn" -> Just LLWithdrawn
   t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 

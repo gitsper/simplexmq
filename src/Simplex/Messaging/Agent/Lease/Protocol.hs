@@ -19,6 +19,7 @@ where
 
 import qualified Data.Attoparsec.ByteString.Char8 as A
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import Data.Int (Int64)
 import Data.Word (Word16)
 import Simplex.Messaging.Encoding
@@ -66,6 +67,12 @@ data LeaseMsg
     -- every device that it confirmed, it does not ask for connections or take one by force (E8, #199 comment 521,
     -- (b'): a notice of a device that the other device did not confirm yet is dropped there)
     LMConfirmed
+  | -- | the end of what the sender knows of the leases, sent again after the ratchet of the connection was agreed
+    -- again (and after the user confirmed the receiving device again): a message of the sender that the receiving
+    -- device could not decrypt is no longer missed there after this (E9f3; E8, F18 and F19). Sent as a request for
+    -- the connection with an empty ID, which builds of the fork without it ignore (no connection has that ID): a
+    -- plain LMConfirmed of such a build does not say that the leases were sent again.
+    LMStateEnd
   deriving (Eq, Show)
 
 instance Encoding LeaseMsg where
@@ -75,9 +82,10 @@ instance Encoding LeaseMsg where
     LMForced connId epoch -> smpEncode ('F', connId, epoch)
     LMRemoved -> smpEncode 'X'
     LMConfirmed -> smpEncode 'K'
+    LMStateEnd -> smpEncode ('R', B.empty)
   smpP =
     A.anyChar >>= \case
-      'R' -> LMReq <$> smpP
+      'R' -> (\cId -> if B.null cId then LMStateEnd else LMReq cId) <$> smpP
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
       'F' -> LMForced <$> smpP <*> smpP
       'X' -> pure LMRemoved
