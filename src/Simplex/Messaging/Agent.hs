@@ -1215,6 +1215,7 @@ switchConnectionAsync' c corrId connId =
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnectionAsync: already switching"
         | otherwise -> do
             when (ratchetSyncSendProhibited cData) $ throwE $ CMD PROHIBITED "switchConnectionAsync: send prohibited"
+            checkDeviceRotation c cData
             rq1 <- withStore' c $ \db -> setRcvSwitchStatus db rq $ Just RSSwitchStarted
             enqueueCommand c corrId connId Nothing $ AClientCommand SWCH
             let rqs' = updatedQs rq1 rqs
@@ -2992,13 +2993,10 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                               checkSQSwchStatus sq' SSSendingQTEST
                               -- remove the delivery from the map to stop the thread when the delivery loop is complete
                               atomically $ TM.delete (qAddress sq') $ smpDeliveryWorkers c
-                              moved <- withStore' c $ \db -> do
+                              withStore' c $ \db -> do
                                 when primary $ setSndQueuePrimary db connId sq
-                                moved <- moveDeviceDeliveries db sq' sq
                                 deletePendingMsgs db connId sq'
                                 deleteConnSndQueue db connId sq'
-                                pure moved
-                              replicateM_ moved $ lift $ submitPendingMsg c sq
                               let sqs'' = sq'' :| sqs'
                                   conn' = DuplexConnection cData' rqs sqs''
                               cStats <- connectionStats c conn'
@@ -3013,12 +3011,13 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                       forM (removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs) $ \case
                         (oldSq, sq'' : sqs') -> do
                           atomically $ TM.delete (qAddress oldSq) $ smpDeliveryWorkers c
-                          moved <- withStore' c $ \db -> do
-                            moved <- moveDeviceDeliveries db oldSq sq''
+                          -- On a connection to another device of the user every message that waits for the old queue
+                          -- waits for the new one too, in the same order (copied at QADD, or sent to both): deleting
+                          -- these deliveries loses no lease message (E9f3; E8, F11, Q5 and F16, 2). The older rotation
+                          -- is refused there (checkDeviceRotation).
+                          withStore' c $ \db -> do
                             deletePendingMsgs db connId oldSq
                             deleteConnSndQueue db connId oldSq
-                            pure moved
-                          replicateM_ moved $ lift $ submitPendingMsg c sq''
                           cStats <- connectionStats c $ DuplexConnection cData' rqs (sq'' :| sqs')
                           pure ("", connId, AEvt SAEConn $ SWITCH QDSnd SPCompleted cStats)
                         (_, []) -> pure ("", connId, AEvt SAEConn $ ERR $ INTERNAL "sent QEND: no remaining queue in connection")
@@ -3034,16 +3033,6 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                     setSndQueueStatus db sq status
                     when (isJust rq_) $ removeConfirmations db connId
   where
-    -- On a connection to another device of the user, what still waits for the queue that is replaced and was not
-    -- given to the queue that replaces it moves there, before the deliveries to the replaced queue are deleted: a
-    -- notice of the lease protocol is not lost in a rotation, and nobody takes it for accepted (E9f3; E8, F11, Q5).
-    -- Returns how many messages moved (their delivery is started by the caller).
-    moveDeviceDeliveries :: DB.Connection -> SndQueue -> SndQueue -> IO Int
-    moveDeviceDeliveries db fromSq toSq =
-      ifM
-        (connIsDevice db connId)
-        (getSndDeliveriesMissing db fromSq toSq >>= \msgIds -> length msgIds <$ mapM_ (createSndMsgDelivery db toSq) msgIds)
-        (pure 0)
     notifyDelMsgs :: InternalId -> AgentErrorType -> UTCTime -> AM ()
     notifyDelMsgs msgId err expireTs = do
       notifyDel msgId $ MERR (unId msgId) err
@@ -3144,9 +3133,25 @@ switchConnection' c nm connId =
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnection: already switching"
         | otherwise -> do
             when (ratchetSyncSendProhibited cData) $ throwE $ CMD PROHIBITED "switchConnection: send prohibited"
+            checkDeviceRotation c cData
             rq' <- withStore' c $ \db -> setRcvSwitchStatus db rq $ Just RSSwitchStarted
             switchDuplexConnection c nm Nothing conn rq'
       _ -> throwE $ CMD PROHIBITED "switchConnection: not duplex"
+
+-- | A connection to another device of the user rotates its queues only in the rotation of agent version 8 and above,
+-- where the sender secures the new queue: what waits for the old queue is copied to the new one at QADD, and every
+-- later message goes to both, so each queue has the messages in their order. In the older rotation (QKEY, QUSE,
+-- QTEST) a message that is sent between QADD and QUSE goes to the old queue only: its delivery is deleted when QTEST
+-- is sent, and the receiver deletes the old queue when the first message comes to the new one. A notice of the lease
+-- protocol (E9f3) would be lost and count as accepted, and moved to the new queue it would come after later messages of
+-- the same device: the lease messages of a device are read in their order (E8, F16, 2: PARK-DONE, F13, F15). The
+-- devices of a user run agents of this version, so the older rotation is refused there; the device that sends to the
+-- new queue refuses it too (qAddMsg).
+checkDeviceRotation :: AgentClient -> ConnData -> AM ()
+checkDeviceRotation c ConnData {connId, connAgentVersion} =
+  when (connAgentVersion < rpcAddressSMPAgentVersion) $
+    whenM (withStore' c (`connIsDevice` connId)) $
+      throwE $ CMD PROHIBITED "switchConnection: a connection to a device rotates only with agent version 8"
 
 switchDuplexConnection :: AgentClient -> NetworkRequestMode -> Maybe AsyncCmdId -> Connection 'CDuplex -> RcvQueue -> AM ConnectionStats
 switchDuplexConnection c nm cmdId_ (DuplexConnection cData@ConnData {connId, userId} rqs sqs) rq@RcvQueue {server, dbQueueId = DBEntityId dbQueueId, sndId} = do
@@ -3534,7 +3539,7 @@ abandonConnections' c userId connIds = do
       getConn db deviceConnId >>= \case
         Right (SomeConn _ (DuplexConnection _ _ sqs)) ->
           forM_ cancelled $ \(connId, epoch) -> do
-            mIds <- getSndPendingMsgs db deviceConnId $ A_MSG $ smpEncode $ DMLease $ LMForced connId epoch
+            mIds <- getUndeliveredMsgIdsWith db deviceConnId $ A_MSG $ smpEncode $ DMLease $ LMForced connId epoch
             forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
         _ -> pure ()
   pure $ held <> map fst cancelled
@@ -4512,8 +4517,18 @@ cleanupManager c@AgentClient {subQ} = do
           withStore c (`getConn` connId) >>= \case
             SomeConn _ (DuplexConnection _ rqs _) -> do
               let (ended, current) = L.partition ((Just RSReceivedQEND ==) . rcvSwchStatus) rqs
+              -- On a connection to another device of the user an old queue is given up only while it is subscribed
+              -- and none of its messages waits for its acknowledgement: its router delivered what it had. A message
+              -- that its router accepted before the rotation is in this queue only, and it can be a notice of a
+              -- forced takeover: while the router cannot be reached the queue stays, and the lease fence, which waits
+              -- for the subscriptions of all queues of the device connections, stays closed (deviceFenceOpen; E9f3;
+              -- E8, F16, 2).
+              isDevice <- withStore' c (`connIsDevice` connId)
+              let readOut rq =
+                    atomically $
+                      (&&) <$> hasActiveSubscription c rq <*> (not <$> TM.member (qServer rq, queueId rq) (deviceUnacked c))
               whenM (anyM $ map (atomically . hasActiveSubscription c) current) $
-                forM_ ended $ \rq ->
+                forM_ ended $ \rq -> whenM (if isDevice then readOut rq else pure True) $
                   if deleteErrors rq + 1 < maxErrs
                     then withStore' c (`incRcvDeleteErrors` rq)
                     else deleteRcvQueueAsync c rq
@@ -5087,6 +5102,10 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
           qAddMsg _ ((_, Nothing) :| _) _ = qError "adding queue without switching is not supported"
           qAddMsg srvMsgId ((qUri, Just addr) :| _) (DuplexConnection cData'@ConnData {connAgentVersion} rqs sqs) = do
             when (ratchetSyncSendProhibited cData') $ throwE $ AGENT (A_QUEUE "ratchet is not synchronized")
+            -- the older rotation is refused on a connection to another device of the user (checkDeviceRotation)
+            when (connAgentVersion < rpcAddressSMPAgentVersion) $
+              whenM (withStore' c (`connIsDevice` connId)) $
+                qError "QADD: a connection to a device rotates only with agent version 8"
             clientVRange <- asks $ smpClientVRange . config
             case qUri `compatibleVersion` clientVRange of
               Just qInfo@(Compatible sqInfo@SMPQueueInfo {queueAddress}) ->

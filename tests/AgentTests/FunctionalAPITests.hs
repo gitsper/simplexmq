@@ -595,6 +595,8 @@ functionalAPITests ps = do
     it "should not end a forced takeover while the notice of a device that cannot be reached waits" $ testForcedNoticeNotAged ps
     it "should use the waiting notice of a forced takeover after a restart only when the device had confirmed before it" $ testForcedNoticeReuse ps
     it "should delete the waiting notices of a forced takeover that is cancelled" $ testForcedNoticeCancelled ps
+    it "should not rotate the queues of a connection to a device with agent version 7" $ withSmpServer ps testDeviceRotationV7
+    it "should keep the old queue of a connection to a device after a rotation while its router cannot be reached" $ testDeviceSwitchDeadOldServer ps
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -4980,6 +4982,59 @@ testForcedNoticeCancelled (t, msType) = withSmpServerConfigOn t cfg' testPort $ 
     cfg' = updateCfg (cfgMS msType) $ \cfg_ -> cfg_ {msgQueueQuota = 1}
     untilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
     untilEvt c p = pGet c >>= \evt -> unless (p evt) (untilEvt c p)
+
+-- | E8, F16, 2 (E9f3): the older rotation of the queues (QKEY, QUSE, QTEST: agent version 7) is refused on a
+-- connection to another device of the user. A lease message that is sent during it goes to the old queue only, and it
+-- is lost or comes after later messages of the device. The device that would start it refuses (both commands), and the
+-- device that would send to the new queue refuses the QADD of a peer that started it anyway: here the second agent has
+-- the connection as a device connection, the first one does not, and the first one starts the rotation.
+testDeviceRotationV7 :: HasTestEnv => IO ()
+testDeviceRotationV7 = withAgentClientsCfgServers2 agentCfgV7 agentCfgV7 initAgentServers $ \a b -> runRight_ $ do
+  (aId, bId) <- makeConnection a b
+  -- the first agent gets the confirmation of the second one as a message (as in testDeviceMessages)
+  setDeviceConnection b aId
+  get b ##> ("", aId, SENT 2)
+  receiveMsg a bId 2 "LK"
+  Left (CMD PROHIBITED _) <- tryError $ switchConnectionAsync b "" aId
+  Left (CMD PROHIBITED _) <- tryError $ switchConnection b NRMInteractive aId
+  stats <- switchConnectionAsync a "" bId
+  liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Just RSSwitchStarted]
+  phaseRcv a bId SPStarted [Just RSSendingQADD, Nothing]
+  get b =##> \case
+    ("", c, ERR AGENT {agentErr = A_QUEUE {queueErr = "QADD: a connection to a device rotates only with agent version 8"}}) -> c == aId
+    _ -> False
+
+-- | E8, F16, 2 (E9f3): the lease fence of a device covers every receive queue of its device connections, the old one
+-- too during a rotation. A message that the router of the old queue accepted before the rotation is in that queue only
+-- (it can be a notice of a forced takeover), so the old queue is not given up while its router cannot be reached, as
+-- it is on other connections (testFastSwitchDeadOldServer): the first device's old queue is on the first router, which
+-- stops; the rotation completes over the second router, and the old queue stays. When the first router is back, the
+-- old queue is read and removed.
+testDeviceSwitchDeadOldServer :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
+  let bServers = initAgentServers {smp = userServers [testSMPServer2]}
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfg initAgentServers testDB $ \a ->
+      withAgent 2 agentCfg bServers testDB2 $ \b -> do
+        bId <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+          (aId, bId) <- makeConnection a b
+          confirmDevices a bId b aId
+          -- the new queue is made on the second router
+          liftIO $ setProtocolServers a 1 [noAuthSrvCfg testSMPServer2]
+          pure bId
+        nGet a =##> \case ("", "", DOWN _ cs) -> bId `elem` cs; _ -> False
+        runRight_ $ do
+          _ <- switchConnectionAsync a "" bId
+          drainSwitchCompleted a bId QDRcv
+          -- the cleanup gives an ended queue up after 3 rounds here (a round takes about 0.15 s): it does not
+          forM_ [1 .. 25 :: Int] $ \_ -> do
+            liftIO $ threadDelay 200000
+            stats <- getConnectionServers a bId
+            liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Nothing, Just RSReceivedQEND]
+        -- the first router is back: the old queue is subscribed, read out and removed
+        withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ waitOneRcvQueue a bId
+  where
+    aCfg = agentCfg {initialCleanupDelay = 10000, cleanupInterval = 10000, cleanupStepInterval = 10000, deleteErrorCount = 3}
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

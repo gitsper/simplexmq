@@ -43,7 +43,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     sndMsgPending,
     sndNoticeState,
     getSndPendingNotice,
-    getSndPendingMsgs,
+    getUndeliveredMsgIdsWith,
     getSndTakenAfter,
     setSndTaken,
     watchSndTaken,
@@ -588,10 +588,10 @@ getSndPendingNotice db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
         LIMIT 1
       |]
 
--- | The messages with this content that have a delivery on the connection, waiting or failed (the notices of a
--- forced takeover that is cancelled: they are deleted, E9f3).
-getSndPendingMsgs :: DB.Connection -> ConnId -> AMessage -> IO [Int64]
-getSndPendingMsgs db connId aMsg =
+-- | The IDs of the messages with this content that have a delivery on the connection, waiting or failed (the notices
+-- of a forced takeover that is cancelled: they are deleted, E9f3).
+getUndeliveredMsgIdsWith :: DB.Connection -> ConnId -> AMessage -> IO [Int64]
+getUndeliveredMsgIdsWith db connId aMsg =
   map fromOnly
     <$> DB.query
       db
