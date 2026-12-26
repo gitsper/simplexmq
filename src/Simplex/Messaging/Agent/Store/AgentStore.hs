@@ -64,6 +64,8 @@ module Simplex.Messaging.Agent.Store.AgentStore
     connHeld,
     getNotHeldConns,
     connIsDevice,
+    markDeviceRcvLost,
+    devicesRcvLost,
     getDeviceConns,
     getUserDeviceConns,
     getConnDeviceConns,
@@ -141,6 +143,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     updateSndMsgHash,
     createSndMsgDelivery,
     copyPendingSndDeliveries,
+    leaseNoticeWaits,
     countSndQueueDeliveries,
     getSndMsgViaRcpt,
     updateSndMsgRcpt,
@@ -363,7 +366,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getNotHeldConnIds, getUserDeviceConnIds)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -597,7 +600,12 @@ createConnRecord db connId ConnData {userId, connAgentVersion, enableNtfs, pqSup
     (userId, connId, cMode, connAgentVersion, BI enableNtfs, pqSupport, serviceRequestExpiresAt, BI True, createdAt)
 
 deleteConnRecord :: DB.Connection -> ConnId -> IO ()
-deleteConnRecord db connId = DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
+deleteConnRecord db connId = do
+#if !defined(dbPostgres)
+  -- what the lease of the connection knows of forced takeovers is kept for its user (E9f3; E8, F19, (ii))
+  keepConnLeaseTombstone db connId
+#endif
+  DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
 
 checkConfirmedSndQueueExists_ :: DB.Connection -> NewSndQueue -> IO Bool
 checkConfirmedSndQueueExists_ db SndQueue {server, sndId} =
@@ -1077,6 +1085,12 @@ copyPendingSndDeliveries db SndQueue {connId, dbQueueId = fromQueueId} SndQueue 
       WHERE conn_id = ? AND snd_queue_id = ? AND failed = 0
     |]
     (toQueueId, connId, fromQueueId)
+
+-- | The delivery of the message still waits (it was not deleted: the notices of a forced takeover that was
+-- cancelled are, E9f3).
+leaseNoticeWaits :: DB.Connection -> ConnId -> InternalId -> IO Bool
+leaseNoticeWaits db connId msgId =
+  not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, msgId) :: IO [Only Int])
 
 countSndQueueDeliveries :: DB.Connection -> SndQueue -> IO Int
 countSndQueueDeliveries db SndQueue {connId, dbQueueId} =
@@ -2653,6 +2667,23 @@ connIsDevice :: DB.Connection -> ConnId -> IO Bool
 connIsDevice _ _ = pure False
 #else
 connIsDevice db connId = isJust <$> getDeviceConn db connId
+#endif
+
+-- | A message of another device of the user could not be decrypted here (E9f3; E8, F18, Q1).
+markDeviceRcvLost :: DB.Connection -> ConnId -> IO ()
+#if defined(dbPostgres)
+markDeviceRcvLost _ _ = pure ()
+#else
+markDeviceRcvLost db connId = setDeviceRcvLost db connId True
+#endif
+
+-- | A message of one of these devices was lost here, and the device did not send its leases again yet: the lease
+-- fence is closed (E9f3).
+devicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesRcvLost _ _ = pure False
+#else
+devicesRcvLost = getDevicesRcvLost
 #endif
 
 -- | The connections to the other devices of the user.
