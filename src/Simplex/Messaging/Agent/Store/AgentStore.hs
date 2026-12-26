@@ -141,6 +141,8 @@ module Simplex.Messaging.Agent.Store.AgentStore
     updateSndMsgHash,
     createSndMsgDelivery,
     copyPendingSndDeliveries,
+    getSndDeliveriesMissing,
+    leaseNoticeWaits,
     countSndQueueDeliveries,
     getSndMsgViaRcpt,
     updateSndMsgRcpt,
@@ -1077,6 +1079,32 @@ copyPendingSndDeliveries db SndQueue {connId, dbQueueId = fromQueueId} SndQueue 
       WHERE conn_id = ? AND snd_queue_id = ? AND failed = 0
     |]
     (toQueueId, connId, fromQueueId)
+
+-- | The undelivered messages of one snd queue that have no delivery to the other one, in their order: on a
+-- connection to another device of the user they move to the queue that replaces theirs before their deliveries
+-- are deleted with it (E9f3; E8, F11, Q5: a notice of the lease protocol must not be lost in a rotation).
+getSndDeliveriesMissing :: DB.Connection -> SndQueue -> SndQueue -> IO [InternalId]
+getSndDeliveriesMissing db SndQueue {connId, dbQueueId = fromQueueId} SndQueue {dbQueueId = toQueueId} =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT d.internal_id
+        FROM snd_message_deliveries d
+        WHERE d.conn_id = ? AND d.snd_queue_id = ? AND d.failed = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM snd_message_deliveries n
+            WHERE n.conn_id = d.conn_id AND n.snd_queue_id = ? AND n.internal_id = d.internal_id
+          )
+        ORDER BY d.internal_id
+      |]
+      (connId, fromQueueId, toQueueId)
+
+-- | The delivery of the message still waits (it was not deleted: the notices of a forced takeover that was
+-- cancelled are, E9f3).
+leaseNoticeWaits :: DB.Connection -> ConnId -> InternalId -> IO Bool
+leaseNoticeWaits db connId msgId =
+  not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, msgId) :: IO [Only Int])
 
 countSndQueueDeliveries :: DB.Connection -> SndQueue -> IO Int
 countSndQueueDeliveries db SndQueue {connId, dbQueueId} =

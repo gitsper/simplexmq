@@ -2927,8 +2927,12 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                       ifM leaseNotice (notify (MWARN (unId msgId) e) >> retrySndMsg RISlow) (notifyDel msgId err)
               where
                 retrySndMsg riMode = do
-                  withStore' c $ \db -> updatePendingMsgRIState db connId msgId riState
-                  retrySndOp c $ loop riMode
+                  -- a notice of a forced takeover that was cancelled is deleted from the queue while it is tried
+                  -- here (abandonConnections): it is not tried again
+                  dropped <- ifM leaseNotice (not <$> withStore' c (\db -> leaseNoticeWaits db connId msgId)) (pure False)
+                  unless dropped $ do
+                    withStore' c $ \db -> updatePendingMsgRIState db connId msgId riState
+                    retrySndOp c $ loop riMode
             Right proxySrv_ -> do
               case msgType of
                 AM_CONN_INFO
@@ -2988,10 +2992,13 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                               checkSQSwchStatus sq' SSSendingQTEST
                               -- remove the delivery from the map to stop the thread when the delivery loop is complete
                               atomically $ TM.delete (qAddress sq') $ smpDeliveryWorkers c
-                              withStore' c $ \db -> do
+                              moved <- withStore' c $ \db -> do
                                 when primary $ setSndQueuePrimary db connId sq
+                                moved <- moveDeviceDeliveries db sq' sq
                                 deletePendingMsgs db connId sq'
                                 deleteConnSndQueue db connId sq'
+                                pure moved
+                              replicateM_ moved $ lift $ submitPendingMsg c sq
                               let sqs'' = sq'' :| sqs'
                                   conn' = DuplexConnection cData' rqs sqs''
                               cStats <- connectionStats c conn'
@@ -3006,9 +3013,12 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                       forM (removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs) $ \case
                         (oldSq, sq'' : sqs') -> do
                           atomically $ TM.delete (qAddress oldSq) $ smpDeliveryWorkers c
-                          withStore' c $ \db -> do
+                          moved <- withStore' c $ \db -> do
+                            moved <- moveDeviceDeliveries db oldSq sq''
                             deletePendingMsgs db connId oldSq
                             deleteConnSndQueue db connId oldSq
+                            pure moved
+                          replicateM_ moved $ lift $ submitPendingMsg c sq''
                           cStats <- connectionStats c $ DuplexConnection cData' rqs (sq'' :| sqs')
                           pure ("", connId, AEvt SAEConn $ SWITCH QDSnd SPCompleted cStats)
                         (_, []) -> pure ("", connId, AEvt SAEConn $ ERR $ INTERNAL "sent QEND: no remaining queue in connection")
@@ -3024,6 +3034,16 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                     setSndQueueStatus db sq status
                     when (isJust rq_) $ removeConfirmations db connId
   where
+    -- On a connection to another device of the user, what still waits for the queue that is replaced and was not
+    -- given to the queue that replaces it moves there, before the deliveries to the replaced queue are deleted: a
+    -- notice of the lease protocol is not lost in a rotation, and nobody takes it for accepted (E9f3; E8, F11, Q5).
+    -- Returns how many messages moved (their delivery is started by the caller).
+    moveDeviceDeliveries :: DB.Connection -> SndQueue -> SndQueue -> IO Int
+    moveDeviceDeliveries db fromSq toSq =
+      ifM
+        (connIsDevice db connId)
+        (getSndDeliveriesMissing db fromSq toSq >>= \msgIds -> length msgIds <$ mapM_ (createSndMsgDelivery db toSq) msgIds)
+        (pure 0)
     notifyDelMsgs :: InternalId -> AgentErrorType -> UTCTime -> AM ()
     notifyDelMsgs msgId err expireTs = do
       notifyDel msgId $ MERR (unId msgId) err
@@ -3368,20 +3388,40 @@ finishForce c userId connId e = do
     -- not be put into the queue of its connection: the device could come back, find no notice and go on holding.
     notifyForced deviceConnIds = do
       sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId -> do
-        -- the notice of this takeover that waits in the queue already (the agent was started again, or the device
-        -- confirmed this one again): not a second one, a takeover that waits for a device for long would fill its
-        -- queue with them
-        waiting <- withStore' c $ \db -> getSndPendingMsg db deviceConnId forcedMsg
-        case waiting of
+        -- The notice of this takeover that waits in the queue already (the agent was started again): not a second
+        -- one, a takeover that waits for a device for long would fill its queue with them. Only a notice that was
+        -- put into the queue after the device confirmed this one (getSndPendingNotice; E8, F11, Q3): the router can
+        -- have accepted a notice whose delivery is still recorded here (the agent stopped before it recorded it),
+        -- a device that had not confirmed this one dropped that copy, and the same message sent again is dropped
+        -- there as a duplicate. Otherwise a new notice, with a new message: at most one more for a confirmation.
+        queued <- withStore' c $ \db -> getSndPendingNotice db deviceConnId forcedMsg
+        case queued of
           Just mId -> pure $ Just (deviceConnId, mId)
-          Nothing -> either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags forcedBody)
-      let accepted = withStore' c $ \db -> not . or <$> mapM (uncurry $ sndMsgPending db) sent
-          waitAccepted =
-            ifM accepted (pure True) $
-              ifM (forcing <$> withStore' c (`getConnLease` connId)) (liftIO (threadDelay 500000) >> waitAccepted) (pure False)
-      ifM waitAccepted (Just (map fst sent) <$ unless (null sent) waitAged) (pure Nothing)
+          Nothing -> giveForced deviceConnId
+      ifM (waitAccepted sent []) (Just (map fst sent) <$ unless (null sent) waitAged) (pure Nothing)
+    giveForced deviceConnId =
+      either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags forcedBody)
     forcedBody = smpEncode $ DMLease $ LMForced connId e
     forcedMsg = A_MSG forcedBody
+    -- Waits until no notice waits for its router; False when this is not the takeover of the connection any more.
+    -- A delivery that is marked as failed (the store could not read the message) is not accepted and is not tried
+    -- again by the delivery (E8, F11, Q5): the notice is given again, once for a device in this wait. When that
+    -- fails too the takeover waits (it is started again with the agent).
+    waitAccepted notices givenAgain = do
+      states <- withStore' c $ \db -> forM notices $ \n@(deviceConnId, mId) -> (n,) <$> sndNoticeState db deviceConnId mId
+      let waits = [n | (n, Just False) <- states]
+          (toGive, stuck) = partition ((`notElem` givenAgain) . fst) [n | (n, Just True) <- states]
+      if null waits && null toGive && null stuck
+        then pure True
+        else
+          ifM
+            (forcing <$> withStore' c (`getConnLease` connId))
+            ( do
+                given <- forM toGive $ \n -> fromMaybe n <$> giveForced (fst n)
+                liftIO $ threadDelay 500000
+                waitAccepted (waits <> stuck <> given) (givenAgain <> map fst toGive)
+            )
+            (pure False)
     -- the wait after the routers accepted the notices
     waitAged = do
       FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
@@ -3481,9 +3521,23 @@ abandonConnections' c userId connIds = do
       then do
         setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
         createLeaseLog db connId LLAbandoned epoch
-        pure $ Just connId
+        pure $ Just (connId, epoch)
       else pure Nothing
-  pure $ held <> cancelled
+  -- The notices of the cancelled takeovers that no router accepted yet are deleted (E8, F11, Q4): they do not
+  -- expire (E9f3), and one that came to a device late would stop a device that took the connection later with an
+  -- epoch that is lower in its own count; the connection would have no holder. It is safe: this device never held
+  -- by these takeovers, so their notices protect nobody. A notice that is being sent at this moment is not tried
+  -- again (retrySndMsg); a device that got one already is as after a takeover of a device that was lost.
+  unless (null cancelled) $ do
+    deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
+    forM_ deviceConnIds $ \deviceConnId -> void . tryAllErrors . withStore' c $ \db ->
+      getConn db deviceConnId >>= \case
+        Right (SomeConn _ (DuplexConnection _ _ sqs)) ->
+          forM_ cancelled $ \(connId, epoch) -> do
+            mIds <- getSndPendingMsgs db deviceConnId $ A_MSG $ smpEncode $ DMLease $ LMForced connId epoch
+            forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+        _ -> pure ()
+  pure $ held <> map fst cancelled
 
 -- | The queues of a connection that this device does not hold any more are not subscribed by it again.
 stopHolding :: AgentClient -> ConnId -> AM ()

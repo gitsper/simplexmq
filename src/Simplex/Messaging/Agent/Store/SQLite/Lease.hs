@@ -41,7 +41,9 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
-    getSndPendingMsg,
+    sndNoticeState,
+    getSndPendingNotice,
+    getSndPendingMsgs,
     getSndTakenAfter,
     setSndTaken,
     watchSndTaken,
@@ -108,7 +110,8 @@ schemaMigrations =
     ("l20261221_lease_left", l20261221_lease_left, Just down_l20261221_lease_left),
     ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
     ("l20261224_lease_snd_taken", l20261224_lease_snd_taken, Just down_l20261224_lease_snd_taken),
-    ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices)
+    ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices),
+    ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -180,6 +183,28 @@ down_l20261224_lease_snd_taken :: Query
 down_l20261224_lease_snd_taken =
   [sql|
 DROP TABLE lease_snd_taken;
+|]
+
+-- | The last message of the connection to the device (sent or received) when the device confirmed this one
+-- (LMConfirmed): a message of this device with a later number was put into the queue after the device confirmed,
+-- so every copy of it reaches the device when the device processes lease messages of this one. A notice of a forced
+-- takeover that waits in the queue is used again only then (E9f3; E8, F11, Q3: a copy that the router accepted
+-- before the confirmation was dropped by the device, and the same message sent again is dropped as a duplicate).
+-- The devices that confirmed before this migration get the last message of now: what waits for them is not used
+-- again, a new notice is sent once.
+l20261227_device_peer_confirmed_msg :: Query
+l20261227_device_peer_confirmed_msg =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN peer_confirmed_msg_id INTEGER;
+UPDATE device_conns
+SET peer_confirmed_msg_id = COALESCE((SELECT c.last_internal_msg_id FROM connections c WHERE c.conn_id = device_conns.conn_id), 0)
+WHERE peer_confirmed = 1;
+|]
+
+down_l20261227_device_peer_confirmed_msg :: Query
+down_l20261227_device_peer_confirmed_msg =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN peer_confirmed_msg_id;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -435,7 +460,17 @@ getUserMemberDeviceConnIds db userId =
 -- did not confirm it yet.
 setDevicePeerConfirmed :: DB.Connection -> ConnId -> IO ()
 setDevicePeerConfirmed db connId =
-  DB.execute db "INSERT INTO device_conns (conn_id, lease_version, peer_confirmed) VALUES (?, 0, 1) ON CONFLICT (conn_id) DO UPDATE SET peer_confirmed = 1" (Only connId)
+  -- with the last message of the connection at the first confirmation (see l20261227_device_peer_confirmed_msg)
+  DB.execute
+    db
+    [sql|
+      INSERT INTO device_conns (conn_id, lease_version, peer_confirmed, peer_confirmed_msg_id)
+      VALUES (?, 0, 1, COALESCE((SELECT c.last_internal_msg_id FROM connections c WHERE c.conn_id = ?), 0))
+      ON CONFLICT (conn_id) DO UPDATE SET
+        peer_confirmed_msg_id = CASE WHEN peer_confirmed = 1 AND peer_confirmed_msg_id IS NOT NULL THEN peer_confirmed_msg_id ELSE EXCLUDED.peer_confirmed_msg_id END,
+        peer_confirmed = 1
+    |]
+    (connId, connId)
 
 -- | Every device of the user that this device confirmed (and did not forget) confirmed this device too.
 userDevicesConfirmed :: DB.Connection -> UserId -> IO Bool
@@ -519,10 +554,23 @@ sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
 
--- | The first message with this content that waits for delivery on the connection (a notice of a forced takeover
--- that was given before: it is not given a second time, E9f3).
-getSndPendingMsg :: DB.Connection -> ConnId -> AMessage -> IO (Maybe Int64)
-getSndPendingMsg db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
+-- | The delivery of a notice of the lease protocol: Nothing when there is none (the router accepted the notice, or
+-- refused it because the queue is deleted, or the connection is deleted), Just False while it waits, Just True
+-- when it is marked as failed (the store could not read the message: it is not tried again, and the router did
+-- not accept it; E8, F11, Q5).
+sndNoticeState :: DB.Connection -> ConnId -> Int64 -> IO (Maybe Bool)
+sndNoticeState db connId internalId = state <$> DB.query db "SELECT COALESCE(failed, 0) FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ?" (connId, internalId)
+  where
+    state :: [Only Int] -> Maybe Bool
+    state rs
+      | null rs = Nothing
+      | otherwise = Just $ all (\(Only failed) -> failed /= 0) rs
+
+-- | The first message with this content that waits for delivery on the connection to a device, and that was put
+-- into the queue after the device confirmed this one (a notice of a forced takeover that was given before: it is
+-- not given a second time, E9f3; see l20261227_device_peer_confirmed_msg for the condition).
+getSndPendingNotice :: DB.Connection -> ConnId -> AMessage -> IO (Maybe Int64)
+getSndPendingNotice db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
   where
     firstId = \case
       Only internalId : _ -> Just internalId
@@ -533,10 +581,29 @@ getSndPendingMsg db connId aMsg = firstId <$> DB.query db q (connId, aMsg)
         FROM snd_message_deliveries d
         JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
         JOIN snd_message_bodies b ON b.snd_message_body_id = s.snd_message_body_id
+        JOIN device_conns dc ON dc.conn_id = d.conn_id
         WHERE d.conn_id = ? AND d.failed = 0 AND b.agent_msg = ?
+          AND dc.peer_confirmed = 1 AND d.internal_id > dc.peer_confirmed_msg_id
         ORDER BY d.internal_id
         LIMIT 1
       |]
+
+-- | The messages with this content that have a delivery on the connection, waiting or failed (the notices of a
+-- forced takeover that is cancelled: they are deleted, E9f3).
+getSndPendingMsgs :: DB.Connection -> ConnId -> AMessage -> IO [Int64]
+getSndPendingMsgs db connId aMsg =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT DISTINCT d.internal_id
+        FROM snd_message_deliveries d
+        JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+        JOIN snd_message_bodies b ON b.snd_message_body_id = s.snd_message_body_id
+        WHERE d.conn_id = ? AND b.agent_msg = ?
+        ORDER BY d.internal_id
+      |]
+      (connId, aMsg)
 
 -- | The messages of the client that the agent of this device took for the connection since the client began to
 -- watch it, with a number after this one, in their order (E9d2). For a client that stopped between the call that gave
