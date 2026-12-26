@@ -151,7 +151,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setConnLease, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLastInternalId, getLeaseLog, getLeaseNotice, setConnHolds, setConnLease, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
@@ -586,8 +586,9 @@ functionalAPITests ps = do
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
     it "should not take a connection by force on a device that left the profile" $ withSmpServer ps testForcedTakeoverLeft
-    it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False
-    it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True
+    it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False False
+    it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True False
+    it "should get a connection back when asked for while its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False True
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
@@ -4823,8 +4824,12 @@ testForcedTakeoverLeft =
 -- Its forced takeover starts and does not end while the second device is offline (the limit that stays, see
 -- research/E9g-grant-size.md in the planning repo): its notice is not at the router. When the second device comes
 -- back it gets the grant, then the notice, and stops; the first device holds after the wait of the takeover.
-testForcedGrantQueued :: HasTestEnv => Int -> Bool -> IO ()
-testForcedGrantQueued notSent lastPartWaits =
+--
+-- byRequest = True (with lastPartWaits = False): the first device asks for the connection (requestConnection, as the
+-- chat does for a send in a conversation that this device gave away) instead of taking it by force. It takes the
+-- grant back as above, and sends no request to the second device (E8, F16): nothing is put into that queue.
+testForcedGrantQueued :: HasTestEnv => Int -> Bool -> Bool -> IO ()
+testForcedGrantQueued notSent lastPartWaits byRequest =
   withAgent 1 aCfg initAgentServers testDB $ \a1 ->
     withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
       (aId, bId, d2) <- withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> runRight $ do
@@ -4868,14 +4873,23 @@ testForcedGrantQueued notSent lastPartWaits =
       (mId, _) <- runRight $ A.sendMessage b aId PQEncOn SMP.noMsgFlags "while no device holds"
       getUntil b $ \case ("", c, AEvt SAEConn (A.SENT mId' _)) -> c == aId && mId' == mId; _ -> False
       t0 <- getCurrentTime
-      started <- runRight $ takeConnectionForced a1 1 bId
-      started `shouldBe` True
+      -- the last message of the device connection to the second device: a request or a notice would come after it
+      lastD2 <- withTransaction (store $ agentEnv a1) (`getLastInternalId` d2)
+      if byRequest
+        then runRight_ $ requestConnection a1 1 bId
+        else do
+          started <- runRight $ takeConnectionForced a1 1 bId
+          started `shouldBe` True
       -- the first device has the connection again while the second device is offline
       r <- timeout 30_000000 $ untilEvt a1 $ isLease bId True
       t1 <- getCurrentTime
       putStrLn $ "DIAG forced, grant queued: " <> maybe "the first device does not have the connection" (const "the first device has the connection") r <> " " <> show (diffUTCTime t1 t0) <> " after it took it, the second device offline"
       r `shouldBe` Just ()
       held a1 bId True
+      -- nothing was put into the queue of the second device: no request, no notice of a takeover
+      sentAfter <- sentToDeviceAfter a1 d2 lastD2
+      putStrLn $ "DIAG forced, grant queued: " <> show sentAfter <> " messages to the second device after it was taken back"
+      sentAfter `shouldBe` 0
       -- without a forced takeover: the keys are the keys that the contact has
       log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
       putStrLn $ "DIAG forced, grant queued: log of the first device " <> show (map logEvent log1)
@@ -4940,6 +4954,12 @@ testForcedGrantQueued notSent lastPartWaits =
     pendingParts c deviceConn = do
       rows :: [(Int, Int64)] <- withTransaction (store $ agentEnv c) $ \db ->
         DB.query db "SELECT COUNT(1), COALESCE(MIN(internal_id), 0) FROM snd_message_deliveries WHERE conn_id = ? AND failed = ?" (deviceConn, 0 :: Int)
+      pure $ sum $ map fst rows
+    -- the messages to the device that were sent (or wait to be) after this one
+    sentToDeviceAfter :: AgentClient -> ConnId -> Int64 -> IO Int
+    sentToDeviceAfter c deviceConn lastId = do
+      rows :: [(Int, Int64)] <- withTransaction (store $ agentEnv c) $ \db ->
+        DB.query db "SELECT COUNT(1), COALESCE(MAX(internal_id), 0) FROM snd_messages WHERE conn_id = ? AND internal_id > ?" (deviceConn, lastId)
       pure $ sum $ map fst rows
     drain :: AgentClient -> IO ()
     drain c = forever $ void $ pGet' c False

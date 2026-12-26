@@ -3246,7 +3246,18 @@ requestConnection' c userId connId = do
   -- a device drops can end with a forced takeover that it does not read. The client asks again when a device
   -- message comes (the confirmation comes before the first one after it).
   confirmed <- withStore' c (`userDevicesConfirmed` userId)
-  unless (held || not confirmed) $ do
+  -- A connection that this device gave with a grant that no device can get (its last part reached no router) comes
+  -- back at once, as in takeConnectionForced' (E9g3; E8, F16): this device holds it again, subscribes behind the
+  -- fence and the client gets LEASE True (withdrawGrant). Then no request is sent: the request would wait behind
+  -- the parts of the grant in the same queue, and no device has the connection to give. No device learns of it,
+  -- so it is done also before the devices confirmed this one.
+  taken <- if held then pure False else fromRight False <$> tryAllErrors (withdrawGrant c connId)
+  -- as after a grant that this device asked for (acceptGrant): the connection is given to another device only after
+  -- this device sent, or after 10 seconds (grantConnection)
+  when taken $ do
+    ts <- liftIO getCurrentTime
+    atomically $ modifyTVar' (leaseWanted c) $ M.insert connId (Just ts)
+  unless (held || taken || not confirmed) $ do
     unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
     forM_ deviceConnIds $ \deviceConnId ->
       sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
