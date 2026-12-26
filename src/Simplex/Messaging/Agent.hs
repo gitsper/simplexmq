@@ -3531,7 +3531,10 @@ processLeaseMsg c deviceConn leaseMsg =
   -- request is a request that is read later). Under the lock of the device connection, as the request is kept.
   -- The same for a request of the device that this device tries to answer (retryGrant, E9q2b): without this, a
   -- device that got the connection from the device that asked gave it back to it after it sent.
-  unless isReq (atomically $ modifyTVar' (leaseReqs c) (M.filter ((/= deviceConnId) . fst)) >> modifyTVar' (leaseAsked c) (M.filter ((/= deviceConnId) . fst))) >>
+  -- Only a message about the same connection, or about the whole user, drops them (E8, F26): the leases are one
+  -- instance for each connection, and the order of the messages of a device holds for each one. A device that was
+  -- asked for one connection and got another one from the device that asked still answers the request.
+  atomically (modifyTVar' (leaseReqs c) (M.filterWithKey $ \(_, k) (d, _) -> requestStays k d) >> modifyTVar' (leaseAsked c) (M.filterWithKey $ \k (d, _) -> requestStays k d)) >>
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
   if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
   -- the lease messages of a device that the user did not confirm are ignored
@@ -3567,8 +3570,11 @@ processLeaseMsg c deviceConn leaseMsg =
   where
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId
-    isReq = case leaseMsg of
+    -- a request for connection k that came by device connection d; a message that names no connection is about the user
+    requestStays k d = d /= deviceConnId || case leaseMsg of
       LMReq _ -> True
+      LMGrant {connId} -> k /= connId
+      LMForced {connId} -> k /= connId
       _ -> False
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
 
@@ -3586,11 +3592,11 @@ processLeaseMsg c deviceConn leaseMsg =
 -- when it had it the next time, seconds later, to a device that did not want it any more.
 -- A device that never had the connection has no record of it and cannot tell whose it is: it keeps such a request
 -- apart (keepLeaseRequest), and this starts when the grant brought the connection (acceptGrant).
--- It stops when the device that asked sends another lease message (processLeaseMsg), as a kept request. When this
--- device gets the connection while it tries, it tries until a second after it stops keeping the connection for
--- itself (leaseWantedFor, grantConnection), not only for 10 seconds from the request: the end of the trying and the
--- end of the keeping were both 10 seconds, and the connection was given only when the last try came after the end
--- of the keeping (E9q2b).
+-- It stops when the device that asked sends another lease message about this connection or the user
+-- (processLeaseMsg), as a kept request. When this device gets the connection while it tries, it tries until a
+-- second after it stops keeping the connection for itself (leaseWantedFor, grantConnection), not only for 10
+-- seconds from the request: the end of the trying and the end of the keeping were both 10 seconds, and the
+-- connection was given only when the last try came after the end of the keeping (E9q2b).
 retryGrant :: AgentClient -> ConnId -> ConnId -> AM ()
 retryGrant c deviceConnId connId = do
   retryStart <- liftIO getCurrentTime

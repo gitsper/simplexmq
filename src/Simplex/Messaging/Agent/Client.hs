@@ -370,7 +370,8 @@ data AgentClient = AgentClient
     leaseKept :: TVar (Set ConnId),
     -- The connections that another device asked for and that this device could not give at that moment: one thread
     -- for a connection tries again for a short time (see retryGrant), for the device connection that the request
-    -- came by, with the time when the thread started. Any other lease message of that device stops it (E9q2b).
+    -- came by, with the time when the thread started. A lease message of that device about the connection or about
+    -- the user stops it (E9q2b, processLeaseMsg).
     leaseAsked :: TVar (Map ConnId (ConnId, UTCTime)),
     -- | the connections that this device takes by force: it waits until its notices have aged
     leaseForcing :: TVar (Set ConnId),
