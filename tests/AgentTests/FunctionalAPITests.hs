@@ -4826,12 +4826,12 @@ testRemovalNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \
         confirmDevices a1 d2 a2 d1
         exchangeGreetings a2 bId b aId
         pure (bId, d1, d2)
-      threadDelay 500000
+      deliveredToDevice a1 d2
       disposeAgentClient a2
       -- its queue is full, and the first device removes it
       runRight_ $ do
         (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
-        get a1 =##> \case ("", c, A.SENT mId _) -> c == d2 && mId == fillId; _ -> False
+        liftIO $ fillMsgSent a1 d2 fillId
         sendDeviceRemoved a1 d2
       -- four times the time after which a message to a full queue fails: the notice did not fail, it waits
       failed <- timeout 4000000 $ untilEvt a1 $ \case
@@ -4876,13 +4876,13 @@ testForcedNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_
         confirmDevices a1 d2 a2 d1
         exchangeGreetings a1 bId b aId
         pure (bId, d2)
-      threadDelay 500000
+      deliveredToDevice a1 d2
       disposeAgentClient a2
       withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
       -- the queue of the second device is full, and the first device takes the connection by force
       runRight_ $ do
         (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
-        get a1 =##> \case ("", c, A.SENT mId _) -> c == d2 && mId == fillId; _ -> False
+        liftIO $ fillMsgSent a1 d2 fillId
         True <- takeConnectionForced a1 1 bId
         pure ()
       -- more than the time after which a message to a full queue fails and the wait of the takeover: it did not end
@@ -4926,17 +4926,49 @@ forcedNoticeWaits a1 b = do
     confirmDevices a1 d2 a2 d1
     exchangeGreetings a1 bId b aId
     pure (bId, d2)
-  threadDelay 500000
+  deliveredToDevice a1 d2
   disposeAgentClient a2
   withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
   runRight_ $ do
     (fillId, _) <- sendDeviceMessage a1 d2 SMP.noMsgFlags "fills the queue"
-    get a1 =##> \case ("", c, A.SENT mId _) -> c == d2 && mId == fillId; _ -> False
+    liftIO $ fillMsgSent a1 d2 fillId
     True <- takeConnectionForced a1 1 bId
     pure ()
   threadDelay 1500000
   connSndDeliveries a1 d2 `shouldReturn` 1
   pure (bId, d2)
+
+-- | Before the second device stops in the tests of a full queue (E9f3): the first device delivered what it had for
+-- it, and the device read it. The router's queue takes one message there, so a message of the setup can meet the
+-- full queue: it is delivered when the device read the queue and sent QCONT, which can take longer than the setup
+-- under load. Then the message that fills the queue would meet a queue that is still full. Waits at most 10 seconds
+-- for the deliveries (the test goes on then, and fails in fillMsgSent if the queue stayed full).
+deliveredToDevice :: AgentClient -> ConnId -> IO ()
+deliveredToDevice c deviceConnId = do
+  threadDelay 500000
+  void $ timeout 10000000 loop
+  threadDelay 500000
+  where
+    loop = do
+      hasWork <- runRight $ connectionHasWork c deviceConnId
+      when hasWork $ threadDelay 100000 >> loop
+
+-- | The SENT of the message that fills the queue of a device that stopped (E9f3), within 30 seconds. Skipped before
+-- it: a QCONT of the device connection and the SENT of an earlier message to the device (a message of the setup that
+-- met the full queue, delivered when the device read it), and the events of other connections. Any other event of
+-- the device connection (a MERR of the fill message) fails the test.
+fillMsgSent :: HasCallStack => AgentClient -> ConnId -> AgentMsgId -> IO ()
+fillMsgSent c deviceConnId fillId =
+  timeout 30000000 loop >>= maybe (expectationFailure "no SENT of the message that fills the queue in 30 seconds") pure
+  where
+    loop =
+      pGet c >>= \case
+        ("", connId, AEvt SAEConn (A.SENT mId _))
+          | connId == deviceConnId && mId == fillId -> pure ()
+          | connId == deviceConnId && mId < fillId -> loop
+        ("", connId, AEvt SAEConn QCONT) | connId == deviceConnId -> loop
+        (_, connId, _) | connId /= deviceConnId -> loop
+        evt -> expectationFailure $ "unexpected event before the SENT of the message that fills the queue: " <> show evt
 
 -- the number of the deliveries of the connection that are recorded (waiting or failed)
 connSndDeliveries :: AgentClient -> ConnId -> IO Int
