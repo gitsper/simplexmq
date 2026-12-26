@@ -3525,6 +3525,11 @@ releaseConnections' c deviceConnId connIds =
 -- The lock of the leased connection is taken inside this lock, never the other way.
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg c deviceConn leaseMsg =
+  -- A request of this device that is kept for a connection that is not here yet (keepLeaseRequest) is the last
+  -- message that was read from it, or it is dropped: any other lease message of the device after it drops it, as
+  -- if the request was never sent (E8, F13: the model reads the messages of a device in their order, and a kept
+  -- request is a request that is read later). Under the lock of the device connection, as the request is kept.
+  unless isReq (atomically $ modifyTVar' (leaseReqs c) $ M.filter ((/= deviceConnId) . fst)) >>
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
   if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
   -- the lease messages of a device that the user did not confirm are ignored
@@ -3560,6 +3565,9 @@ processLeaseMsg c deviceConn leaseMsg =
   where
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId
+    isReq = case leaseMsg of
+      LMReq _ -> True
+      _ -> False
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
 
 -- | The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
@@ -3616,14 +3624,14 @@ keepLeaseRequest c userId deviceConnId connId =
       _ -> (deviceConnId, now)
 
 -- | The request that was kept for the connection before this device had it, to answer now: the grant that brought
--- the connection was accepted for this user. Not a request of the device that gave the connection: it had the
--- connection after it asked. Not a request that is older than 10 seconds: the device asked again, or gave up.
-takeLeaseRequest :: AgentClient -> UserId -> ConnId -> ConnId -> UTCTime -> STM (Maybe ConnId)
-takeLeaseRequest c userId fromDeviceConnId connId now =
+-- the connection was accepted for this user. Not a request that is older than 10 seconds: the device asked again,
+-- or gave up. A request of the device that gave the connection is not here: its grant dropped it (processLeaseMsg).
+takeLeaseRequest :: AgentClient -> UserId -> ConnId -> UTCTime -> STM (Maybe ConnId)
+takeLeaseRequest c userId connId now =
   stateTVar (leaseReqs c) $ \m -> (M.lookup (userId, connId) m >>= fresh, M.delete (userId, connId) m)
   where
     fresh (deviceConnId, t)
-      | deviceConnId /= fromDeviceConnId && diffUTCTime now t < leaseRequestKept = Just deviceConnId
+      | diffUTCTime now t < leaseRequestKept = Just deviceConnId
       | otherwise = Nothing
 
 leaseRequestKept :: NominalDiffTime
@@ -3746,7 +3754,7 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
       -- The request of another device that came before this grant (keepLeaseRequest): this device gives the
       -- connection to it when it has sent, or after 10 seconds (grantConnection), without another request.
       -- After the lock of the connection: a request is kept only under it, while the connection is not here.
-      atomically (takeLeaseRequest c userId deviceConnId connId ts) >>= mapM_ (\reqDeviceConnId -> retryGrant c reqDeviceConnId connId)
+      atomically (takeLeaseRequest c userId connId ts) >>= mapM_ (\reqDeviceConnId -> retryGrant c reqDeviceConnId connId)
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
     when accepted . void . lift . forkIO $ do
       -- R-FENCE is checked in full before the lock is taken, and under the lock only its window is checked: the

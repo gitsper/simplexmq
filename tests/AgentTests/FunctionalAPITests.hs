@@ -569,6 +569,10 @@ functionalAPITests ps = do
     it "should send messages between devices in the device message envelope" $ withSmpServer ps testDeviceMessages
     it "should give a connection to the device that asks for it" $ withSmpServer ps testRequestConnection
     it "should give a connection to the device that asked while the connection was on its way to this device" $ withSmpServer ps testRequestBeforeGrant
+    it "should drop a kept request when the device that asked sends another lease message" $ withSmpServer ps $ testKeptRequestNotAnswered KeptThenLater
+    it "should not answer a kept request of the device that gave the connection" $ withSmpServer ps $ testKeptRequestNotAnswered KeptFromGranter
+    it "should not answer a kept request after 10 seconds" $ withSmpServer ps $ testKeptRequestNotAnswered KeptOld
+    it "should keep the request of a device of another user apart" $ withSmpServer ps testKeptRequestOtherUser
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -4588,6 +4592,136 @@ testRequestBeforeGrant =
     getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
       where
         loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E9q2: the requests that a device keeps for a connection that it does not have yet and does not answer.
+data KeptRequest
+  = -- | the device that asked sent another lease message after the request (E8, F13)
+    KeptThenLater
+  | -- | the request is of the device that the grant comes from
+    KeptFromGranter
+  | -- | the request is older than 10 seconds when the grant comes
+    KeptOld
+  deriving (Eq)
+
+-- As testRequestBeforeGrant up to the kept request. Then the second device gets the connection, sends, and keeps
+-- the connection: it does not give it to the device whose request it kept.
+testKeptRequestNotAnswered :: HasTestEnv => KeptRequest -> IO ()
+testKeptRequestNotAnswered kept =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath dbName) $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      (d31, d13) <- makeConnection a1 a3
+      (d32, d23) <- makeConnection a2 a3
+      confirmDevices a1 d12 a2 d21
+      confirmDevices a1 d13 a3 d31
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      -- the request that the second device keeps: of the third device, or of the first one (which has the connection
+      -- and does not ask: the request is sent as the agent sends it)
+      if kept == KeptFromGranter
+        then void $ A.sendMessage a1 d12 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+        else requestConnection a3 1 bId
+      liftIO $ threadDelay 1000000
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((1, bId), if kept == KeptFromGranter then d21 else d23)]
+      case kept of
+        KeptThenLater -> do
+          -- any lease message that is not a request; the confirmation changes nothing else
+          void $ A.sendMessage a3 d32 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
+          liftIO $ threadDelay 1000000
+          keptReqs a2 >>= \r -> liftIO $ r `shouldBe` []
+          liftIO $ keepConnection a1 bId False
+        -- the grant of the first device is its next lease message: it drops the request
+        KeptFromGranter -> liftIO $ keepConnection a1 bId False
+        KeptOld -> do
+          liftIO $ threadDelay 11500000
+          liftIO $ keepConnection a1 bId False
+          -- the first device may have stopped trying for the second one after 10 seconds: it asks again (a device
+          -- that has the connection by now does not ask)
+          requestConnection a2 1 bId
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` []
+      leaseSendRecv a2 bId b aId "from the second device"
+      -- a request that is answered is answered within 0.1 seconds after the delivery
+      liftIO $ threadDelay 2000000
+      ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+      liftIO $ holds `shouldBe` True
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      liftIO $ leaseMoves log2 `shouldBe` [LLAccepted]
+      known3 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a3) (`getConn` bId)
+      liftIO $ known3 `shouldBe` False
+      leaseSendRecv b aId a2 bId "to the second device"
+  where
+    dbName = case kept of
+      KeptThenLater -> "smp-agent4-kept-later.test.protocol.db"
+      KeptFromGranter -> "smp-agent4-kept-granter.test.protocol.db"
+      KeptOld -> "smp-agent4-kept-old.test.protocol.db"
+
+-- | E9q2: without a record of the connection its user is not known, so a request is kept for the user of the
+-- device connection that it came by. The second device has two users. Its user 1 waits for a connection, and a
+-- device of its user 2 asks for the same connection id: the request is kept for user 2, the grant that is accepted
+-- for user 1 does not read it, and the device of user 2 does not get the connection of user 1.
+testKeptRequestOtherUser :: HasTestEnv => IO ()
+testKeptRequestOtherUser =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath "smp-agent4-kept-user.test.protocol.db") $ \a3 -> runRight_ $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      confirmDevices a1 d12 a2 d21
+      user2 <- createUser a2 False [noAuthSrvCfg testSMPServer] [noAuthSrvCfg testXFTPServer]
+      (d32, d23) <- makeConnectionForUsers a2 user2 a3 1
+      confirmDevices a2 d23 a3 d32
+      exchangeGreetings a1 bId b aId
+      liftIO $ keepConnection a1 bId True
+      requestConnection a2 1 bId
+      liftIO $ threadDelay 1000000
+      void $ A.sendMessage a3 d32 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq bId
+      liftIO $ threadDelay 1000000
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((user2, bId), d23)]
+      liftIO $ keepConnection a1 bId False
+      leaseGetUntil a1 $ \case ("", c, AEvt SAEConn (LEASE False)) -> c == bId; _ -> False
+      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
+      -- the grant was accepted for user 1: the request of the device of user 2 was not read
+      keptReqs a2 >>= \r -> liftIO $ r `shouldBe` [((user2, bId), d23)]
+      leaseSendRecv a2 bId b aId "from the second device"
+      liftIO $ threadDelay 2000000
+      ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+      liftIO $ holds `shouldBe` True
+      log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+      liftIO $ leaseMoves log2 `shouldBe` [LLAccepted]
+      known3 <- liftIO $ isRight <$> withTransaction (store $ agentEnv a3) (`getConn` bId)
+      liftIO $ known3 `shouldBe` False
+      leaseSendRecv b aId a2 bId "to the second device"
+
+-- the requests that the device keeps, without their times
+keptReqs :: AgentClient -> ExceptT AgentErrorType IO [((UserId, ConnId), ConnId)]
+keptReqs c = map (\(k, (d, _)) -> (k, d)) . M.toList <$> readTVarIO (leaseReqs c)
+
+-- the lease log without the refusals
+leaseMoves :: [LeaseLogEntry] -> [LeaseLogEvent]
+leaseMoves = filter (`elem` ([LLGranted, LLAccepted, LLRejected, LLForced] :: [LeaseLogEvent])) . map logEvent
+
+-- the next event that matches, within 30 seconds; the others are skipped
+leaseGetUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+leaseGetUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
+  where
+    loop = pGet c >>= \t -> unless (p t) loop
+
+leaseSendRecv :: HasCallStack => AgentClient -> ConnId -> AgentClient -> ConnId -> MsgBody -> ExceptT AgentErrorType IO ()
+leaseSendRecv from fromConn to toConn body = do
+  (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+  leaseGetUntil from $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId; _ -> False
+  rId <- liftIO $ timeout 30000000 received >>= maybe (expectationFailure "no message in 30 seconds" >> pure 0) pure
+  ackMessage to toConn rId Nothing
+  where
+    received =
+      pGet to >>= \case
+        ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == toConn && body' == body -> pure rId
+        _ -> received
 
 testLeftRefusesGrant :: HasTestEnv => IO ()
 testLeftRefusesGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
