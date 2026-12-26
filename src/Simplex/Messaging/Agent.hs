@@ -3377,9 +3377,22 @@ withdrawGrant c connId =
           modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) (leased, _) -> not (d == deviceConnId && leased == connId))
           -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
           replicateM_ deleted $ endAgentOperation c AOMsgDelivery
-        -- with a temporary error the queues are subscribed later
-        void $ tryAllErrors $ subscribeConnection' c connId
-        atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+        -- As when a grant is accepted (acceptGrant; E8, F12, Q3): a holder subscribes only while its fence is open.
+        -- A device that has not read the notice of a takeover of another device would end the subscription of the
+        -- device that holds the connection. The fence is checked in full before the lock is taken, and under the
+        -- lock only its window is checked (subscribeQueues_); the queues are subscribed under the lock of the
+        -- connection and only while this device has it.
+        void . lift . forkIO $ do
+          void $ leaseFenceOpen c fenceSend connId
+          r <- tryAllErrors' $ withConnLock c connId "withdrawGrant subscribe" $
+            ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
+          -- with a temporary error (also a closed fence) the queues are subscribed later
+          let leaseEvt_ = case r of
+                Right True -> Just $ LEASE True
+                -- the connection was given or taken before this thread started
+                Right False -> Nothing
+                Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
+          forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
       pure $ isJust withdrawn_
   where
     singleSndQueue :: SomeConn -> Maybe SndQueue
