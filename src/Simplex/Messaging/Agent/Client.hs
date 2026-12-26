@@ -2110,9 +2110,15 @@ leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c ge
 deviceFenceOpen :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
 deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
   cfg <- asks $ leaseFence . config
-  deviceQueues c deviceConnIds >>= \case
-    Just rqs -> liftIO $ check cfg rqs fencePing
-    Nothing -> why "queues" $> False
+  -- A message of a device that could not be decrypted here can have been a notice of a forced takeover: closed until
+  -- the device sent what it knows of the leases again (E9f3; E8, F18, Q1). A store error closes it too.
+  lost <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvLost` deviceConnIds))
+  if lost
+    then why "lost" $> False
+    else
+      deviceQueues c deviceConnIds >>= \case
+        Just rqs -> liftIO $ check cfg rqs fencePing
+        Nothing -> why "queues" $> False
   where
     why :: MonadIO m => Text -> m ()
     why = liftIO . atomically . writeTVar (leaseFenceWhy c)

@@ -151,7 +151,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 #else
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLeaseLog, getLeaseNotice, setConnHolds, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 #endif
 #if defined(dbServerPostgres)
@@ -597,6 +597,7 @@ functionalAPITests ps = do
     it "should delete the waiting notices of a forced takeover that is cancelled" $ testForcedNoticeCancelled ps
     it "should not rotate the queues of a connection to a device with agent version 7" $ withSmpServer ps testDeviceRotationV7
     it "should keep the old queue of a connection to a device after a rotation while its router cannot be reached" $ testDeviceSwitchDeadOldServer ps
+    it "should not send on a leased connection after a message of a device was lost until the device confirmed again" $ withSmpServer ps testDeviceRcvLost
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -5016,25 +5017,70 @@ testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
   withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
     withAgent 1 aCfg initAgentServers testDB $ \a ->
       withAgent 2 agentCfg bServers testDB2 $ \b -> do
-        bId <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+        (aId, bId) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
           (aId, bId) <- makeConnection a b
           confirmDevices a bId b aId
           -- the new queue is made on the second router
           liftIO $ setProtocolServers a 1 [noAuthSrvCfg testSMPServer2]
-          pure bId
+          pure (aId, bId)
         nGet a =##> \case ("", "", DOWN _ cs) -> bId `elem` cs; _ -> False
         runRight_ $ do
           _ <- switchConnectionAsync a "" bId
-          drainSwitchCompleted a bId QDRcv
-          -- the cleanup gives an ended queue up after 3 rounds here (a round takes about 0.15 s): it does not
+          waitRcvStatuses a bId [Nothing, Just RSSendingQADD]
+          -- The cleanup gives an ended queue up after 3 rounds here (a round takes about 0.15 s): it does not.
+          -- E8, F18, Q2 (E9f3): the new queue is not read while the old one is not finished (QEND was not read on it):
+          -- its confirmation and QEND stay at the router. The other device keeps the old queue until QEND was sent
+          -- to it (it sent QEND to the new queue at once).
           forM_ [1 .. 25 :: Int] $ \_ -> do
             liftIO $ threadDelay 200000
             stats <- getConnectionServers a bId
-            liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Nothing, Just RSReceivedQEND]
-        -- the first router is back: the old queue is subscribed, read out and removed
-        withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ waitOneRcvQueue a bId
+            liftIO $ rcvSwchStatuses' stats `shouldMatchList` [Nothing, Just RSSendingQADD]
+            bStats <- getConnectionServers b aId
+            liftIO $ length (sndSwchStatuses' bStats) `shouldBe` 2
+        -- the first router is back: the old queue is subscribed, read out and removed, and then the new one is read
+        withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ do
+          drainSwitchCompleted a bId QDRcv
+          waitOneRcvQueue a bId
+          waitOneSndQueue b aId
   where
     aCfg = agentCfg {initialCleanupDelay = 10000, cleanupInterval = 10000, cleanupStepInterval = 10000, deleteErrorCount = 3}
+    waitRcvStatuses c connId statuses = go (100 :: Int)
+      where
+        go n = do
+          ss <- rcvSwchStatuses' <$> getConnectionServers c connId
+          case () of
+            _
+              | sortOn show ss == sortOn show statuses -> pure ()
+              | n > 0 -> liftIO (threadDelay 100000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure $ "receive queue statuses: " <> show ss
+    waitOneSndQueue c connId = go (300 :: Int)
+      where
+        go n = do
+          ss <- sndSwchStatuses' <$> getConnectionServers c connId
+          case () of
+            _
+              | length ss == 1 -> pure ()
+              | n > 0 -> liftIO (threadDelay 100000) >> go (n - 1)
+              | otherwise -> liftIO $ expectationFailure $ "old send queue was not deleted: " <> show ss
+
+-- E8, F18, Q1 (E9f3): a message of the other device that could not be decrypted here can have been a notice of a
+-- forced takeover. The holder does not send on its leased connections until the other device sent what it knows of
+-- the leases again and then its confirmation (here it confirms this device again). The message that cannot be
+-- decrypted is not made here: the test records the loss as the agent does at A_CRYPTO (markDeviceRcvLost).
+testDeviceRcvLost :: HasTestEnv => IO ()
+testDeviceRcvLost = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 True
+  (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+  liftIO $ threadDelay 1500000
+  liftIO $ noMessages b "the holder that lost a message of a device must not send"
+  setDeviceConnection a2 d1
+  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  get a1 =##> \case ("", c, A.SENT m _) -> c == bId && m == mId; _ -> False
+  get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

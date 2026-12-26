@@ -3007,8 +3007,16 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                 AM_QEND_ -> withConnLockNotify c connId "runSmpQueueMsgDelivery AM_QEND_" $ do
                   SomeConn _ conn <- withStore c (`getConn` connId)
                   case conn of
-                    DuplexConnection cData' rqs sqs ->
-                      forM (removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs) $ \case
+                    DuplexConnection cData' rqs sqs -> do
+                      let oldSq_ = removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs
+                      -- On a connection to another device of the user the old queue is removed only when QEND was sent
+                      -- to it, after all that it had: the other device reads the new queue only after QEND came on the
+                      -- old one (holdForOldQueue), so that it reads the messages of this device in their order (E9f3;
+                      -- E8, F18, Q2). Upstream removes it when QEND was sent to either queue.
+                      sentToNew <- case oldSq_ of
+                        Just (oldSq, _) | dbQId oldSq /= dbQId sq -> withStore' c (`connIsDevice` connId)
+                        _ -> pure False
+                      if sentToNew then pure Nothing else forM oldSq_ $ \case
                         (oldSq, sq'' : sqs') -> do
                           atomically $ TM.delete (qAddress oldSq) $ smpDeliveryWorkers c
                           -- On a connection to another device of the user every message that waits for the old queue
@@ -3234,7 +3242,8 @@ setDeviceConnection' c connId = do
     withStore' c $ \db -> setDeviceConn db connId currentLeaseVersion
   -- the other device asks for connections and takes them by force only after this (E8, #199 comment 521); not under
   -- the lock of the connection, which sending takes
-  void $ sendMessage' c connId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMConfirmed
+  -- the confirmation comes after what this device knows of the leases (deviceLeaseState, E9f3)
+  deviceLeaseState c connId >>= mapM_ (void . sendMessage' c connId PQEncOn SMP.noMsgFlags . smpEncode . DMLease)
 
 sendDeviceMessage' :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AM (AgentMsgId, PQEncryption)
 sendDeviceMessage' c connId msgFlags msg =
@@ -3285,7 +3294,22 @@ redeliverDeviceMsgs _ = pure ()
 
 releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
 releaseConnections' _ _ _ = pure []
+
+deviceLeaseState :: AgentClient -> ConnId -> AM [LeaseMsg]
+deviceLeaseState _ _ = pure [LMConfirmed]
 #else
+-- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
+-- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
+-- takeovers (the start of the chain of the holder, or the newest notice that was read), the removal of the other
+-- device when it was removed here, and then the confirmation. The other device can have lost a notice of a forced
+-- takeover or of the removal that it could not decrypt; its lease fence stays closed until the confirmation comes.
+-- They never expire (as every notice, see runSmpQueueMsgDelivery).
+deviceLeaseState :: AgentClient -> ConnId -> AM [LeaseMsg]
+deviceLeaseState c deviceConnId = withStore' c $ \db -> do
+  forced <- getUserForcedEpochs db deviceConnId
+  removed <- deviceConnForgotten db deviceConnId
+  pure $ map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMConfirmed]
+
 requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
 requestConnection' c userId connId = do
   -- the devices of this user only: the devices of another user of the agent must not learn of the connection
@@ -3635,7 +3659,9 @@ releaseConnections' c deviceConnId connIds =
 processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
 processLeaseMsg c deviceConn leaseMsg =
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
-  if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
+  -- It comes after the leases that the other device knows (deviceLeaseState): a message of it that was lost here is
+  -- no longer missed (E9f3; E8, F18, Q1).
+  if leaseMsg == LMConfirmed then withStore' c (\db -> setDevicePeerConfirmed db deviceConnId >> setDeviceRcvLost db deviceConnId False) else
   -- the lease messages of a device that the user did not confirm are ignored
   whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
     LMReq connId ->
@@ -4637,7 +4663,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
         withConnLock c connId "processSMP" $ case smpMsg of
           -- a message to a connection held by another device stays at the router for the holder:
           -- it is not processed and not acknowledged
-          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ whenM rcvFenceOpen $ do
+          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ whenM rcvFenceOpen $ unlessM holdForOldQueue $ do
             incSMPServerStat c userId srv recvMsgs
             void . handleNotifyAck $ do
               msg' <- decryptSMPMessage rq msg
@@ -4654,6 +4680,21 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                   (withStore' c (`connIsDevice` connId))
                   (True <$ atomically (TM.insert (srv, rId) srvMsgId $ deviceUnacked c))
                   (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ (lift (logFenceClosed c connId "receive") >> subscribeLater)))
+              -- E8, F18, Q2 (E9f3): on a connection to another device of the user the messages of a new queue are read
+              -- only when the queue that it replaces is finished (QEND was read on it, and it is deleted). A message
+              -- that the router of the old queue accepted before the other device processed QADD is only in the old
+              -- queue, and the later messages are in the new one too: read first, they would be processed before it.
+              -- The lease messages of a device are read in their order (PARK-DONE, F13, F15). The message stays at the
+              -- router (subscribeLater), and it is not acknowledged: it closes the lease fence meanwhile
+              -- (rcvFenceOpen). The device that sends removes the old queue only when QEND was sent to it (AM_QEND_).
+              holdForOldQueue = case conn of
+                DuplexConnection _ rqs _
+                  | any (\q -> dbQId q /= dbQId rq && isJust (rcvSwchStatus q)) rqs ->
+                      ifM
+                        (withStore' c (`connIsDevice` connId))
+                        (True <$ (logServer "<--" c srv rId "MSG held: the replaced queue is not finished" >> subscribeLater))
+                        (pure False)
+                _ -> pure False
               -- The message stays at the router: it is delivered again when the queue is subscribed again.
               -- That is done a moment later and whatever the state of the subscription is now: when this message
               -- came during another subscription of the queue, the answer to it marks the queue as subscribed after
@@ -4743,6 +4784,15 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                     cStats <- connectionStats c conn''
                                     notify $ RSYNC RSOk Nothing cStats
                                     withStore' c $ \db -> setConnRatchetSync db connId RSOk
+                                    -- the ratchet is agreed again: on a connection to another device of the user, what
+                                    -- this device knows of the leases is sent again, then the confirmation. The other
+                                    -- device can have lost a message of this one (E9f3; E8, F18, Q1). Both devices come
+                                    -- here, each at the first message of the other after the ratchet was agreed.
+                                    case conn'' of
+                                      DuplexConnection cData3 _ sqs ->
+                                        whenM (withStore' c (`connIsDevice` connId)) $
+                                          deviceLeaseState c connId >>= mapM_ (enqueueMessages c cData3 sqs SMP.noMsgFlags . A_MSG . smpEncode . DMLease)
+                                      _ -> pure ()
                                     pure conn''
                                 | otherwise = pure conn'
                           Right Nothing -> prohibited "msg: bad agent msg" >> ack
@@ -4757,7 +4807,10 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                     let firstTs = snd $ recipient msgMeta
                                         brokerTs = snd $ broker msgMeta
                                     now <- liftIO getCurrentTime
-                                    if attempts >= rcvExpireCount && diffUTCTime now firstTs >= rcvExpireInterval
+                                    -- not on a connection to another device of the user: a lease message that is
+                                    -- not processed is not dropped (E9f3; E8, F18, Q1)
+                                    isDevice <- withStore' c (`connIsDevice` connId)
+                                    if not isDevice && attempts >= rcvExpireCount && diffUTCTime now firstTs >= rcvExpireInterval
                                       then do
                                         notify $ ERR (AGENT $ A_DUPLICATE $ Just DroppedMsg {brokerTs, attempts})
                                         ackDel internalId
@@ -4782,6 +4835,11 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                           Left (AGENT (A_CRYPTO e)) -> do
                             incSMPServerStat c userId srv recvCryptoErrs
                             exists <- withStore' c $ \db -> checkRcvMsgHashExists db connId encryptedMsgHash
+                            -- E8, F18, Q1 (E9f3): a message of another device of the user that is lost here can have
+                            -- been a notice of a forced takeover or of a removal. The lease fence of the user is closed
+                            -- (deviceFenceOpen) until the device sent what it knows of the leases again after the
+                            -- ratchet was agreed again (deviceLeaseState); recorded before it is acknowledged.
+                            unless exists $ whenM (withStore' c (`connIsDevice` connId)) $ withStore' c (`markDeviceRcvLost` connId)
                             unless exists notifySync
                             ack
                             where
@@ -4852,8 +4910,16 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
               ackDevice = ifM (withStore' c (`connIsDevice` connId)) ack (pure ACKPending)
               ackDel :: InternalId -> AM ACKd
               ackDel aId = enqueueCmd (ICAckDel rId srvMsgId aId) $> ACKd
+              -- E8, F18, Q1 (E9f3): a message of another device of the user that was not processed is not acknowledged.
+              -- It can be a notice of a forced takeover or of a removal: it stays at the router, and in deviceUnacked,
+              -- which keeps the lease fence closed, and it is processed again a moment later (subscribeLater), as a
+              -- duplicate when it was stored (the lease messages that were not acknowledged are processed again then).
               handleNotifyAck :: AM ACKd -> AM ACKd
-              handleNotifyAck m = m `catchAllOwnErrors` \e -> notify (ERR e) >> ack
+              handleNotifyAck m =
+                m `catchAllOwnErrors` \e -> do
+                  notify (ERR e)
+                  isDevice <- either (const True) id <$> tryAllErrors (withStore' c (`connIsDevice` connId))
+                  if isDevice then ACKPending <$ subscribeLater else ack
           SMP.END ->
             atomically (clearFenceWindows c >> ifM (activeClientSession c tSess sessId) (removeSubscription c tSess connId rq $> True) (pure False))
               >>= notifyEnd

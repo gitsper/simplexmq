@@ -34,6 +34,9 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserDeviceConnsConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
+    setDeviceRcvLost,
+    getDevicesRcvLost,
+    getUserForcedEpochs,
     setUserLeft,
     getUserConnIdsAll,
     getUnackedRcvMsgIds,
@@ -111,7 +114,8 @@ schemaMigrations =
     ("l20261222_device_peer_confirmed", l20261222_device_peer_confirmed, Just down_l20261222_device_peer_confirmed),
     ("l20261224_lease_snd_taken", l20261224_lease_snd_taken, Just down_l20261224_lease_snd_taken),
     ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices),
-    ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg)
+    ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg),
+    ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -205,6 +209,21 @@ down_l20261227_device_peer_confirmed_msg :: Query
 down_l20261227_device_peer_confirmed_msg =
   [sql|
 ALTER TABLE device_conns DROP COLUMN peer_confirmed_msg_id;
+|]
+
+-- | A message of the device was lost here: it could not be decrypted (E9f3; E8, F18, Q1). It can have been a notice
+-- of a forced takeover or of a removal, so the lease fence of the user stays closed until the device sent what it
+-- knows of the leases again and then its confirmation (deviceLeaseState), after the ratchet is agreed again.
+l20261228_device_rcv_lost :: Query
+l20261228_device_rcv_lost =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN rcv_lost INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20261228_device_rcv_lost :: Query
+down_l20261228_device_rcv_lost =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN rcv_lost;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -511,6 +530,33 @@ getUserDeviceConnsConfirmed db userId =
 -- | The device was forgotten or removed (see l20261220_device_forgotten).
 setDeviceConnForgotten :: DB.Connection -> ConnId -> IO ()
 setDeviceConnForgotten db connId = DB.execute db "UPDATE device_conns SET forgotten = 1 WHERE conn_id = ?" (Only connId)
+
+-- | A message of the device was lost (True), or the device confirmed this one after it sent what it knows of the
+-- leases again (False). See l20261228_device_rcv_lost.
+setDeviceRcvLost :: DB.Connection -> ConnId -> Bool -> IO ()
+setDeviceRcvLost db connId lost = DB.execute db "UPDATE device_conns SET rcv_lost = ? WHERE conn_id = ?" (BI lost, connId)
+
+-- | A message of one of these devices was lost and they did not send their leases again yet.
+getDevicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
+getDevicesRcvLost db = fmap or . mapM lost
+  where
+    lost connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_lost = 1" (Only connId) :: IO [Only Int])
+
+-- | The connections of the user of a device connection with the epoch of a forced takeover in their lease (the start
+-- of the chain of the holder, or the newest notice that was read), the newest of the two: what this device sends again
+-- to the other device (deviceLeaseState).
+getUserForcedEpochs :: DB.Connection -> ConnId -> IO [(ConnId, Epoch)]
+getUserForcedEpochs db deviceConnId = do
+  rows :: [(ConnId, Int64, ByteString, Int64, ByteString)] <-
+    DB.query
+      db
+      [sql|
+        SELECT l.conn_id, l.fe_n, l.fe_dev, l.fs_n, l.fs_dev FROM conn_leases l JOIN connections c ON c.conn_id = l.conn_id
+        WHERE c.deleted = 0 AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+        ORDER BY l.conn_id
+      |]
+      (Only deviceConnId)
+  pure [(connId, e) | (connId, fen, fed, fsn, fsd) <- rows, let e = max (Epoch fen fed) (Epoch fsn fsd), e /= noEpoch]
 
 -- | The messages of the connection that the client did not acknowledge, in order.
 getUnackedRcvMsgIds :: DB.Connection -> ConnId -> IO [Int64]
