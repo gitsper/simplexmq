@@ -3290,6 +3290,9 @@ takeConnectionForced' c userId connId = do
   -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): its notice would be
   -- dropped there
   unlessM (withStore' c (`userDevicesConfirmed` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a device did not confirm this one yet"
+  -- not on a device that left the profile (it read its removal, abandonConnections): it has no devices to notify,
+  -- and what it does not have is on the devices of the profile
+  whenM (withStore' c (`userLeft` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: this device left the profile"
   -- A connection that this device gave with a grant that no device can get comes back without a takeover: this
   -- device holds it then, and nothing is started below (E9g3).
   withdrawn <- fromRight False <$> tryAllErrors (withdrawGrant c connId)

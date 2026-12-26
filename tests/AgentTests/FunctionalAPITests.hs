@@ -585,6 +585,7 @@ functionalAPITests ps = do
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
     it "should notify a device of a forced takeover when it confirmed this device during the takeover" $ withSmpServer ps $ testForcedTakeoverWaits forcedConfirmedLate
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
+    it "should not take a connection by force on a device that left the profile" $ withSmpServer ps testForcedTakeoverLeft
     it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False
     it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
@@ -4784,6 +4785,27 @@ testForcedTakeoverNotHad =
       liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
       log' <- liftIO $ withTransaction (store $ agentEnv c) (`getLeaseLog` connId)
       liftIO $ map logEvent log' `shouldBe` []
+
+-- | A device that left the profile (it read its removal) takes no connection by force: the takeover is refused and
+-- nothing changes. When it is a device of the profile again, the takeover starts.
+testForcedTakeoverLeft :: HasTestEnv => IO ()
+testForcedTakeoverLeft =
+  withAgentClients2 $ \a b -> runRight_ $ do
+    (aId, bId) <- makeConnection a b
+    exchangeGreetings a bId b aId
+    -- the connection is not held by this device, as after it gave it away
+    liftIO $ withTransaction (store $ agentEnv a) $ \db -> setConnHolds db bId False
+    setLeaseUserLeft a 1 True
+    Left (A.CMD PROHIBITED _) <- tryError $ takeConnectionForced a 1 bId
+    liftIO $ threadDelay 500000
+    ConnLease {holds, epoch, fe} <- liftIO $ withTransaction (store $ agentEnv a) (`getConnLease` bId)
+    liftIO $ (holds, epoch, fe) `shouldBe` (False, noEpoch, noEpoch)
+    log1 <- liftIO $ withTransaction (store $ agentEnv a) (`getLeaseLog` bId)
+    liftIO $ map logEvent log1 `shouldBe` []
+    setLeaseUserLeft a 1 False
+    True <- takeConnectionForced a 1 bId
+    log1' <- liftIO $ withTransaction (store $ agentEnv a) (`getLeaseLog` bId)
+    liftIO $ take 1 (map logEvent log1') `shouldBe` [LLForcing]
 
 -- | E9g3 (#228): the first device gave the connection to the second device, which is offline, and takes it back by
 -- force. The router keeps 4 messages in a queue (128 at the routers).
