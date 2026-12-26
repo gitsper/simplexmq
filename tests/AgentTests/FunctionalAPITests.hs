@@ -4818,7 +4818,7 @@ testForcedGrantQueued notSent lastPartWaits =
       -- without a forced takeover: the keys are the keys that the contact has
       log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
       putStrLn $ "DIAG forced, grant queued: log of the first device " <> show (map logEvent log1)
-      filter (\e -> e == LLForcing || e == LLForced) (map logEvent log1) `shouldBe` []
+      map logEvent log1 `shouldBe` [LLGranted, LLWithdrawn]
       Just rId <- timeout 60_000000 $ untilMsg a1 bId "while no device holds"
       runRight_ $ ackMessage a1 bId rId Nothing
       sendRecv a1 bId b aId "after the grant was taken back"

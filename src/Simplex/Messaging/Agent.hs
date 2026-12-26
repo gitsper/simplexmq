@@ -3288,6 +3288,9 @@ takeConnectionForced' c userId connId = do
   -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): its notice would be
   -- dropped there
   unlessM (withStore' c (`userDevicesConfirmed` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a device did not confirm this one yet"
+  -- A connection that this device gave with a grant that no device can get comes back without a takeover: this
+  -- device holds it then, and nothing is started below (E9g3).
+  withdrawn <- fromRight False <$> tryAllErrors (withdrawGrant c connId)
   g <- asks random
   newDeviceId <- atomically $ C.randomBytes 16 g
   started <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
@@ -3308,7 +3311,91 @@ takeConnectionForced' c userId connId = do
         createLeaseLog db connId LLForcing epoch'
         pure $ Just epoch'
   forM_ started $ startForce c userId connId
-  pure $ isJust started
+  pure $ withdrawn || isJust started
+
+-- | E9g3 (#228). Takes back the grant of the connection that this device made, when the device that it is for
+-- cannot get it: the last part of the grant was not given to a router and is not being sent. This device then
+-- holds the connection again, with the state that the grant carries (its own state when it made the grant: no
+-- device used the connection since) and with a new epoch, as if it had not made the grant. No notice and no
+-- wait are needed: the other device has some parts at most, and a grant is accepted only with all its parts.
+--
+-- Why this is needed: the parts wait behind the full queue of a device that is offline (QUOTA), the notice of a
+-- forced takeover would wait behind them, and a takeover ends only when the routers accepted its notices and they
+-- aged (finishForce; E8, F10). So a takeover could not end before the other device was online.
+--
+-- The grant is taken back only when all of this holds, in one transaction and under the locks of the device
+-- connection (as everything that puts a grant into its queue) and of the connection:
+-- - the grant is still in the store (its last part is not recorded as sent), and it was made in this run of the
+--   agent (leaseGrantsOwn): after a restart the parts can be in the queue twice (resumeLeaseGrants), and what was
+--   sent of the first copy is not known;
+-- - the lease is as the grant left it: not held, the epoch of the grant, and no forced takeover of another device
+--   was seen since (fs <= fe);
+-- - this device did not leave the profile;
+-- - the device connection has one queue to send to, and its first message that waits to be delivered has a number
+--   below lastId + parts, where lastId is the last message of the device connection when the grant was made. The
+--   messages are delivered in the order of their numbers and the worker has the first waiting one at most, so
+--   fewer than `parts` messages after lastId were given to the router, counting the one that is being tried now:
+--   some part of the grant was given to no router in any of its copies, and it is not the one being tried.
+-- Then the deliveries of all parts of the grant that wait are deleted with the grant. The part that the worker has
+-- in memory, if any, is still sent: it is not the last one.
+withdrawGrant :: AgentClient -> ConnId -> AM Bool
+withdrawGrant c connId =
+  M.lookup connId <$> readTVarIO (leaseGrantsOwn c) >>= \case
+    Nothing -> pure False
+    Just (deviceConnId, ownEpoch, lastId) -> do
+      g <- asks random
+      newDeviceId <- atomically $ C.randomBytes 16 g
+      withdrawn_ <- withConnLock c deviceConnId "withdrawGrant" $ withConnLock c connId "withdrawGrant" $ withStore c $ \db -> runExceptT $ do
+        grant_ <- liftIO $ getLeaseGrant db connId
+        lease@ConnLease {holds, epoch = known, fe, fs} <- liftIO $ getConnLease db connId
+        pending <- liftIO $ getPendingSndMsgs db deviceConnId
+        sq_ <- singleSndQueue <$> ExceptT (getConn db deviceConnId)
+        case (grant_, sq_, pending) of
+          (Just (toConnId, grantEpoch@(Epoch n _), snapshot), Just sq, (headId, _) : _)
+            | toConnId == deviceConnId && grantEpoch == ownEpoch && not holds && known == grantEpoch && fs <= fe && headId < lastId + grantParts snapshot -> do
+                SomeConn _ conn <- ExceptT $ getConn db connId
+                let ConnData {userId} = toConnData conn
+                left <- liftIO $ userLeft db userId
+                case smpDecode snapshot of
+                  Right snap | not left -> do
+                    ExceptT $ importConnSnapshot db userId snap
+                    liftIO $ do
+                      let partIds = map fst $ filter (isPart grantEpoch . snd) pending
+                      forM_ partIds $ \mId -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+                      deleteLeaseGrant db connId grantEpoch
+                      deviceId <- getOrCreateDeviceId db userId newDeviceId
+                      let epoch' = Epoch (n + 1) deviceId
+                      setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
+                      createLeaseLog db connId LLWithdrawn epoch'
+                      -- the worker took the first waiting message from the queue already (or will not find it)
+                      pure $ Just $ length $ filter (/= headId) partIds
+                  _ -> pure Nothing
+          _ -> pure Nothing
+      forM_ withdrawn_ $ \deleted -> do
+        atomically $ do
+          modifyTVar' (leaseGrantsOwn c) $ M.delete connId
+          modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) (leased, _) -> not (d == deviceConnId && leased == connId))
+          -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
+          replicateM_ deleted $ endAgentOperation c AOMsgDelivery
+        -- with a temporary error the queues are subscribed later
+        void $ tryAllErrors $ subscribeConnection' c connId
+        atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+      pure $ isJust withdrawn_
+  where
+    singleSndQueue :: SomeConn -> Maybe SndQueue
+    singleSndQueue = \case
+      SomeConn _ (DuplexConnection _ _ (sq :| sqs)) | null sqs -> Just sq
+      _ -> Nothing
+    -- the number of the messages that carry the grant (sendLeaseGrants)
+    grantParts :: ByteString -> Int64
+    grantParts s = fromIntegral $ max 1 $ (B.length s + grantPartSize - 1) `div` grantPartSize
+    isPart :: Epoch -> Maybe ByteString -> Bool
+    isPart grantEpoch = \case
+      Just s
+        | Right (A_MSG body) <- smpDecode s,
+          Right (DMLease LMGrant {connId = leased, epoch = e}) <- smpDecode body ->
+            leased == connId && e == grantEpoch
+      _ -> False
 
 -- | The second part of a forced takeover, in its own thread (once for a connection).
 startForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
@@ -3629,6 +3716,10 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
               createLeaseLog db connId LLGranted epoch'
             pure True
       when granted $ do
+        -- For withdrawGrant: the parts of this grant are put into the queue of the device connection after this,
+        -- by the thread that has the lock of the device connection (sendLeaseGrants), so each has a later number.
+        (ConnLease {epoch = granted'}, lastId) <- withStore' c $ \db -> (,) <$> getConnLease db connId <*> getLastInternalId db deviceConnId
+        atomically $ modifyTVar' (leaseGrantsOwn c) $ M.insert connId (deviceConnId, granted', lastId)
         atomically $ removeSubscriptions c [connId] (L.toList rqs)
         atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
       pure granted

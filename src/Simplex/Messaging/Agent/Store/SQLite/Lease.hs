@@ -41,6 +41,8 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnGrantedTo,
     getGrantedTo,
     sndMsgPending,
+    getPendingSndMsgs,
+    getLastInternalId,
     getSndTakenAfter,
     setSndTaken,
     watchSndTaken,
@@ -57,6 +59,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     LeaseGrant (..),
     createLeaseGrant,
     getLeaseGrants,
+    getLeaseGrant,
     deleteLeaseGrant,
     deleteLeaseGrantTo,
     deviceConnLive,
@@ -515,6 +518,31 @@ sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
 sndMsgPending db connId internalId =
   not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
 
+-- | The messages of the connection that wait to be delivered (not failed), in the order of their delivery, with
+-- their bodies as they are stored (an encoded AMessage; none for a message that has its body in its own row).
+getPendingSndMsgs :: DB.Connection -> ConnId -> IO [(Int64, Maybe ByteString)]
+getPendingSndMsgs db connId =
+  DB.query
+    db
+    [sql|
+      SELECT d.internal_id, sb.agent_msg
+      FROM snd_message_deliveries d
+      JOIN snd_messages s ON s.conn_id = d.conn_id AND s.internal_id = d.internal_id
+      LEFT JOIN snd_message_bodies sb ON sb.snd_message_body_id = s.snd_message_body_id
+      WHERE d.conn_id = ? AND d.failed = 0
+      ORDER BY d.internal_id
+    |]
+    (Only connId)
+
+-- | The number of the last message of the connection, sent or received (0 for a connection that is not there).
+getLastInternalId :: DB.Connection -> ConnId -> IO Int64
+getLastInternalId db connId =
+  lastId <$> DB.query db "SELECT last_internal_msg_id FROM connections WHERE conn_id = ?" (Only connId)
+  where
+    lastId = \case
+      Only n : _ -> n
+      [] -> 0
+
 -- | The messages of the client that the agent of this device took for the connection since the client began to
 -- watch it, with a number after this one, in their order (E9d2). For a client that stopped between the call that gave
 -- a message to the agent and its own record of it: it sent the message again. The messages table cannot say it:
@@ -658,6 +686,16 @@ getLeaseGrants db toConnId =
   where
     grant (connId, en, ed, fen, fed, snapshot) = LeaseGrant {connId, toConnId, epoch = Epoch en ed, fe = Epoch fen fed, snapshot}
 
+-- | The grant of the connection that is not sent yet (a connection has one grant at most): the device connection
+-- that it is for, its epoch and the snapshot.
+getLeaseGrant :: DB.Connection -> ConnId -> IO (Maybe (ConnId, Epoch, ByteString))
+getLeaseGrant db connId =
+  grant <$> DB.query db "SELECT to_conn_id, epoch_n, epoch_dev, snapshot FROM lease_grants WHERE conn_id = ?" (Only connId)
+  where
+    grant = \case
+      (toConnId, en, ed, snapshot) : _ -> Just (toConnId, Epoch en ed, snapshot)
+      [] -> Nothing
+
 deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
 deleteLeaseGrant db connId (Epoch en ed) =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
@@ -717,6 +755,8 @@ data LeaseLogEvent
     LLForcing
   | -- | this device stopped holding without giving the connection: it left the profile
     LLAbandoned
+  | -- | this device holds again, with the epoch: it took back its grant, whose last part no router got (E9g3)
+    LLWithdrawn
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
@@ -731,6 +771,7 @@ leaseLogEventText = \case
   LLForcedAway -> "forced-away"
   LLForcing -> "forcing"
   LLAbandoned -> "abandoned"
+  LLWithdrawn -> "withdrawn"
 
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
@@ -743,6 +784,7 @@ leaseLogEvent = \case
   "forced-away" -> Just LLForcedAway
   "forcing" -> Just LLForcing
   "abandoned" -> Just LLAbandoned
+  "withdrawn" -> Just LLWithdrawn
   t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 

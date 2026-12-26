@@ -379,6 +379,11 @@ data AgentClient = AgentClient
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
+    -- The last grant of a connection that this device made in this run of the agent: the device connection, the
+    -- epoch of the grant, and the last message of the device connection when the grant was made (every message
+    -- that carries the grant has a later one). Not stored: a grant of an earlier run can be in the queue more than
+    -- once, and how much of it was sent is not known. See withdrawGrant.
+    leaseGrantsOwn :: TVar (Map ConnId (ConnId, Epoch, Int64)),
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -581,6 +586,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseForcing <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
+  leaseGrantsOwn <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -640,6 +646,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseForcing,
         leaseWanted,
         leaseGrantMsgs,
+        leaseGrantsOwn,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
