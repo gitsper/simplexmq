@@ -3390,35 +3390,52 @@ requestConnection' c userId connId = do
 -- - at most leaseRequestsUnheard requests go to the device (16): a group is a request for each member. The ones
 --   that do not go are deferred, and they go when a message of the device comes within 30 seconds
 --   (leaseRequestDeferred, deviceHeard): the device that has the group gives the first connections, and the next
---   ones are asked for then; after a longer time the client asks again (it asks when a message of a device comes).
+--   ones are asked for then; after a longer time the client asks again (it asks when a message of a device comes);
+-- - past that limit a request goes as a probe, 15 minutes after the last request to the device, then twice as long
+--   after each probe, 24 hours at most (leaseRequestProbeAfter; E9v5): a holder that is online, could not give the
+--   connections when the requests came and sends nothing else to this device is asked again, so the requests of the
+--   model stay fair (it sends a requester nothing but grants), at about 7 messages a day for a device that is offline.
 -- A device that comes back reads the requests in its queue, and answers each one for a connection that it holds as
 -- before (it gives it, or tries for 10 seconds, retryGrant); when it does not answer, the next request of this device
 -- goes to it after the time above, or after the first message of it. The client asks again by its timers as before.
 -- Not stored: after a restart the requests go again, once for each connection and device until a message comes.
 sendLeaseRequest :: AgentClient -> ConnId -> ConnId -> AM ()
 sendLeaseRequest c deviceConnId connId = do
-  AgentConfig {leaseRequestsUnheard} <- asks config
+  AgentConfig {leaseRequestsUnheard, leaseRequestProbe} <- asks config
   now <- liftIO getCurrentTime
-  goes <- atomically $ leaseRequestSlot c leaseRequestsUnheard now deviceConnId connId
+  goes <- atomically $ leaseRequestSlot c leaseRequestsUnheard leaseRequestProbe now deviceConnId connId
   when goes $ void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
 
 -- | Whether the request for the connection goes to the device now, recorded when it goes; or deferred, when the
--- device got as many requests as it may get without a message of it (see sendLeaseRequest).
-leaseRequestSlot :: AgentClient -> Int -> UTCTime -> ConnId -> ConnId -> STM Bool
-leaseRequestSlot c maxUnheard now deviceConnId connId = do
+-- device got as many requests as it may get without a message of it and no probe is due (see sendLeaseRequest).
+leaseRequestSlot :: AgentClient -> Int -> NominalDiffTime -> UTCTime -> ConnId -> ConnId -> STM Bool
+leaseRequestSlot c maxUnheard probe now deviceConnId connId = do
   sent <- M.findWithDefault M.empty deviceConnId <$> readTVar (leaseReqsSent c)
+  probes <- M.findWithDefault 0 deviceConnId <$> readTVar (leaseReqsProbes c)
   let prev = M.lookup connId sent
       due = maybe True (\(t, n) -> diffUTCTime now t >= leaseRequestRepeat n) prev
       unheard = sum $ map snd $ M.elems sent
+      lastSent = maximum $ map fst $ M.elems sent
+      probeDue = not (M.null sent) && diffUTCTime now lastSent >= leaseRequestProbeAfter probe probes
+      record = do
+        modifyTVar' (leaseReqsSent c) $ M.insert deviceConnId $ M.insert connId (now, maybe 1 ((+ 1) . snd) prev) sent
+        modifyTVar' (leaseReqsDeferred c) $ M.adjust (M.delete connId) deviceConnId
+        pure True
   if not due
     then pure False
     else
-      if unheard >= maxUnheard
-        then False <$ modifyTVar' (leaseReqsDeferred c) (M.insertWith M.union deviceConnId $ M.singleton connId now)
-        else do
-          modifyTVar' (leaseReqsSent c) $ M.insert deviceConnId $ M.insert connId (now, maybe 1 ((+ 1) . snd) prev) sent
-          modifyTVar' (leaseReqsDeferred c) $ M.adjust (M.delete connId) deviceConnId
-          pure True
+      if unheard < maxUnheard
+        then record
+        else
+          if probeDue
+            then modifyTVar' (leaseReqsProbes c) (M.insert deviceConnId $ probes + 1) >> record
+            else False <$ modifyTVar' (leaseReqsDeferred c) (M.insertWith M.union deviceConnId $ M.singleton connId now)
+
+-- | The time after the last request to a device after which a request goes to it as a probe, past the limit of the
+-- requests without a message of the device, by the number of the probes since then (E9v5): the configured time
+-- (15 minutes) after the last request, then twice as long after each probe, 24 hours at most.
+leaseRequestProbeAfter :: NominalDiffTime -> Int -> NominalDiffTime
+leaseRequestProbeAfter probe n = min nominalDay $ probe * 2 ^ n
 
 -- | The time after which a request for a connection goes to a device again while no message of the device came
 -- since the request before it, by the number of the requests (E9q): 10 seconds after each of the first three, as
@@ -3440,6 +3457,7 @@ deviceHeard :: AgentClient -> ConnId -> AM ()
 deviceHeard c deviceConnId = do
   deferred <- atomically $ do
     modifyTVar' (leaseReqsSent c) $ M.delete deviceConnId
+    modifyTVar' (leaseReqsProbes c) $ M.delete deviceConnId
     stateTVar (leaseReqsDeferred c) $ \m -> (maybe [] M.assocs $ M.lookup deviceConnId m, M.delete deviceConnId m)
   now <- liftIO getCurrentTime
   let connIds = [connId | (connId, t) <- deferred, diffUTCTime now t < leaseRequestDeferred]
