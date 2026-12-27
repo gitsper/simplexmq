@@ -5215,6 +5215,8 @@ testRequestProbes =
           runRight_ $ requestConnection a2 1 bId3
           -- check 3: 2 seconds after the last request, a probe goes
           sentTo a2 d21 500000 `shouldReturn` 1
+          -- 3 seconds after the probe: a probe time that stays 2 seconds would send now, the doubled one (4 s) does not
+          atSecond 5.5
           runRight_ $ requestConnection a2 1 bId2
           -- check 4: the next probe only 4 seconds after that one
           sentTo a2 d21 500000 `shouldReturn` 0
