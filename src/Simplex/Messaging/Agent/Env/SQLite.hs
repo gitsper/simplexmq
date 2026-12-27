@@ -164,6 +164,9 @@ data AgentConfig = AgentConfig
     helloTimeout :: NominalDiffTime,
     quotaExceededTimeout :: NominalDiffTime,
     leaseFence :: FenceConfig,
+    -- | how many requests for connections go to another device of the user while no message of it comes (E9q):
+    -- a device that is offline reads them when it comes back, and its queue at the router holds 128 messages
+    leaseRequestsUnheard :: Int,
     commandQuotaRetryInterval :: RetryInterval,
     persistErrorInterval :: NominalDiffTime,
     initialCleanupDelay :: Int64,
@@ -243,6 +246,7 @@ defaultAgentConfig =
       helloTimeout = 2 * nominalDay,
       quotaExceededTimeout = 7 * nominalDay,
       leaseFence = defaultFenceConfig,
+      leaseRequestsUnheard = 16,
       commandQuotaRetryInterval = RetryInterval {initialInterval = 30_000000, increaseAfter = 0, maxInterval = 3600_000000},
       persistErrorInterval = 3, -- seconds
       initialCleanupDelay = 30 * 1000000, -- 30 seconds
