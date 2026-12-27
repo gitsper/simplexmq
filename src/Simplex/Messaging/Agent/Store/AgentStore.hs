@@ -66,6 +66,8 @@ module Simplex.Messaging.Agent.Store.AgentStore
     connIsDevice,
     markDeviceRcvLost,
     devicesRcvLost,
+    markDeviceRcvAuth,
+    devicesRcvAuth,
     getDeviceConns,
     getUserDeviceConns,
     getConnDeviceConns,
@@ -366,7 +368,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvAuth, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2684,6 +2686,24 @@ devicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
 devicesRcvLost _ _ = pure False
 #else
 devicesRcvLost = getDevicesRcvLost
+#endif
+
+-- | The router of this receive queue of a connection to another device of the user answered AUTH (E9f3b; E8, F11,
+-- Q1 (b)). Nothing for other connections.
+markDeviceRcvAuth :: DB.Connection -> ConnId -> SMP.RecipientId -> IO ()
+#if defined(dbPostgres)
+markDeviceRcvAuth _ _ _ = pure ()
+#else
+markDeviceRcvAuth db connId (EntityId rcvId) = setDeviceRcvAuth db connId rcvId
+#endif
+
+-- | The router of a receive queue of one of these device connections answered AUTH: the lease fence is closed for good
+-- while they are there (E9f3b).
+devicesRcvAuth :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesRcvAuth _ _ = pure False
+#else
+devicesRcvAuth = getDevicesRcvAuth
 #endif
 
 -- | The connections to the other devices of the user.

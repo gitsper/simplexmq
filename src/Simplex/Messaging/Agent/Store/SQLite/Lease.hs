@@ -36,6 +36,9 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deviceConnForgotten,
     setDeviceRcvLost,
     getDevicesRcvLost,
+    setDeviceRcvAuth,
+    getDevicesRcvAuth,
+    getUserDevicesRcvAuth,
     getUserForcedEpochs,
     keepConnLeaseTombstone,
     setUserLeft,
@@ -125,7 +128,8 @@ schemaMigrations =
     ("l20261225_lease_notices", l20261225_lease_notices, Just down_l20261225_lease_notices),
     ("l20261226_lease_grant_sent", l20261226_lease_grant_sent, Just down_l20261226_lease_grant_sent),
     ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg),
-    ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost)
+    ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost),
+    ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -234,6 +238,26 @@ down_l20261228_device_rcv_lost :: Query
 down_l20261228_device_rcv_lost =
   [sql|
 ALTER TABLE device_conns DROP COLUMN rcv_lost;
+|]
+
+-- | The router of a receive queue of this device connection answered AUTH to this device (E9f3b; E8, F11, Q1 (b)): the
+-- queue is not at the router, and this device did not delete it. The other device counts a notice that its router
+-- refused with AUTH as read (the device deleted its queue, it left), and a router that lost its queues (reset, or
+-- restored from a backup) refuses it while this device lives. So what was in the queue and what came since is lost,
+-- and messages read from the queue later, when the router has it again, can be older than the loss. The model's
+-- quarantine (LeaseX, AuthFail): the lease fence of the user stays closed and this device asks for no connection and
+-- takes none by force while the device connection is there. It is not cleared by a message of the device: a message
+-- in a queue restored from a backup can have been sent before the loss.
+l20261229_device_rcv_auth :: Query
+l20261229_device_rcv_auth =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN rcv_auth INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20261229_device_rcv_auth :: Query
+down_l20261229_device_rcv_auth =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN rcv_auth;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -568,6 +592,26 @@ getDevicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
 getDevicesRcvLost db = fmap or . mapM lost
   where
     lost connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_lost = 1" (Only connId) :: IO [Only Int])
+
+-- | The router answered AUTH for the receive queue with this ID of the connection (see l20261229_device_rcv_auth).
+-- Only while the queue is in the connection and not deleted here: this device marks a queue deleted before it deletes
+-- it at the router (a rotation), and that AUTH is no loss. Nothing for a connection that is not to a device.
+setDeviceRcvAuth :: DB.Connection -> ConnId -> ByteString -> IO ()
+setDeviceRcvAuth db connId rcvId =
+  DB.execute
+    db
+    "UPDATE device_conns SET rcv_auth = 1 WHERE conn_id = ? AND EXISTS (SELECT 1 FROM rcv_queues WHERE conn_id = ? AND rcv_id = ? AND deleted = 0)"
+    (connId, connId, rcvId)
+
+-- | The router of a receive queue of one of these device connections answered AUTH.
+getDevicesRcvAuth :: DB.Connection -> [ConnId] -> IO Bool
+getDevicesRcvAuth db = fmap or . mapM refused
+  where
+    refused connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_auth = 1" (Only connId) :: IO [Only Int])
+
+-- | The router of a receive queue of a connection to a device of the user answered AUTH, and the connection is there.
+getUserDevicesRcvAuth :: DB.Connection -> UserId -> IO Bool
+getUserDevicesRcvAuth db userId = getUserDeviceConnIds db userId >>= getDevicesRcvAuth db
 
 -- | The connections of the user of a device connection with the epoch of a forced takeover in their lease (the start
 -- of the chain of the holder, or the newest notice that was read), the newest of the two, and the notices that this

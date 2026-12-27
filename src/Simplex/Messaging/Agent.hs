@@ -3350,6 +3350,9 @@ requestConnection' c userId connId = do
   -- A request with an empty ID is read as LMStateEnd by the other devices (E9f3; E8, F20, Q1): it would end the loss
   -- of a message of this device there without the leases sent again. No connection has an empty ID.
   when (B.null connId) $ throwE $ CMD PROHIBITED "requestConnection: empty connection ID"
+  -- the model's quarantine (E9f3b; E8, F11, Q1 (b)): a device whose router answered AUTH for a queue of a device does
+  -- not ask for connections (Want, Request) while that device connection is there
+  whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "requestConnection: a queue of a device connection is not at its router"
   -- the devices of this user only: the devices of another user of the agent must not learn of the connection
   (held, deviceConnIds) <- withStore' c $ \db -> do
     exists <- isRight <$> getConn db connId
@@ -3418,6 +3421,9 @@ takeConnectionForced' c userId connId = do
   -- not on a device that left the profile (it read its removal, abandonConnections): it has no devices to notify,
   -- and what it does not have is on the devices of the profile
   whenM (withStore' c (`userLeft` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: this device left the profile"
+  -- the model's quarantine (E9f3b; E8, F11, Q1 (b), ForceTake needs ~quar): its epochs can be stale, a notice of
+  -- another device may be lost
+  whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a queue of a device connection is not at its router"
   -- A connection that this device gave with a grant that no device can get comes back without a takeover: this
   -- device holds it then, and nothing is started below (E9g3).
   withdrawn <- fromRight False <$> tryAllErrors (withdrawGrant c connId)
@@ -4204,6 +4210,10 @@ ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvId, rcvSwchStatus} srv
     Left (SMP _ SMP.NO_MSG) -> deviceAcked >> sendMsgNtf ackNoMsgErrs False
     Left e -> do
       unless (temporaryOrHostError e) $ incSMPServerStat c userId server ackOtherErrs
+      -- the queue of a device is not at its router: the lease fence of the user is closed for good (E9f3b)
+      case e of
+        SMP _ SMP.AUTH -> withStore' c $ \db -> markDeviceRcvAuth db connId rcvId
+        _ -> pure ()
       throwE e
   where
     -- the lease fence: the router answered, the next message from this device, if there is one, is received

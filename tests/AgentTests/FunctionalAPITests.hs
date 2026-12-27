@@ -152,7 +152,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getLastInternalId, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getDevicesRcvAuth, getLastInternalId, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
 #endif
@@ -620,6 +620,7 @@ functionalAPITests ps = do
     it "should not send on a leased connection after a message of a device was lost until the device confirmed again" $ withSmpServer ps testDeviceRcvLost
     it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
     it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
+    it "should not send, ask for or take connections after the router of a device connection answered AUTH, until the device connection is deleted" $ testDeviceRcvAuth ps
     it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
     it "should not take a grant from a device that this device forgot" $ withSmpServer ps testForgottenGrantDropped
 #endif
@@ -6009,6 +6010,62 @@ testDeviceRcvLostResync =
       get a2' =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
       get a1 =##> \case ("", c, RSYNC RSRequired (Just (RATCHET_EARLIER _)) _) -> c == d2; _ -> False
     disposeAgentClient a2'
+
+-- E8, F11, Q1 (b) (E9f3b): the router of the device connection loses its queues (it starts without its store) and
+-- answers AUTH when the holder subscribes. The other device would count a notice that this router refuses with AUTH as
+-- read. Then the router is restored from its store log: the queue is there again and the holder subscribes it, but
+-- what was sent to it in between is not. The holder does not send on its leased connection, does not ask for a
+-- connection and does not take one by force (the model's quarantine) until the device connection is deleted.
+testDeviceRcvAuth :: HasTestEnv => (ASrvTransport, AStoreType) -> IO ()
+testDeviceRcvAuth (t, ASType qsType _) =
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 a1Cfg servers2 testDB $ \a1 ->
+      withAgent 2 agentCfg servers2 testDB2 $ \b ->
+        withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> do
+          -- the conversation is on the second router, the device connection on the first one
+          (aId, bId, d2) <- withSmpServerConfigOn t storeLogCfg testPort $ \_ -> runRight $ do
+            (aId, bId) <- makeConnection a1 b
+            liftIO $ setProtocolServers a1 1 [noAuthSrvCfg testSMPServer]
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            -- check 1: the fence is open
+            exchangeGreetings a1 bId b aId
+            pure (aId, bId, d2)
+          -- the first router starts without its queues
+          withSmpServerConfigOn t lostCfg testPort $ \_ -> do
+            -- check 2: AUTH to the subscription is recorded
+            refused <- timeout 30000000 $ untilRefused a1 d2
+            refused `shouldBe` Just ()
+          -- the first router is restored from its store log
+          withSmpServerConfigOn t storeLogCfg testPort $ \_ -> runRight_ $ do
+            subscribeConnection a1 d2
+            liftIO $ threadDelay 1000000
+            (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+            liftIO $ threadDelay 3000000
+            -- check 3: not sent while the device connection is there
+            liftIO $ noMessages b "the holder must not send after the router of a device answered AUTH"
+            -- check 4: no request
+            Left (A.CMD PROHIBITED _) <- tryError $ requestConnection a1 1 bId
+            -- check 5: no forced takeover
+            Left (A.CMD PROHIBITED _) <- tryError $ takeConnectionForced a1 1 bId
+            -- check 6: the device connection is deleted (it is set up again): the fence of the device connection is gone
+            deleteConnection a1 d2
+            sent <- liftIO $ timeout 30000000 $ untilSent a1 bId mId
+            liftIO $ sent `shouldBe` Just ()
+            get b =##> \case ("", c, Msg' _ _ "held back") -> c == aId; _ -> False
+  where
+    a1Cfg = agentCfg {messageRetryInterval = fastMessageRetryInterval}
+    servers2 = initAgentServers {smp = userServers [testSMPServer2]}
+    storeLogCfg = withServerCfg cfg $ \cfg_ -> ASrvCfg SQSMemory SMSMemory cfg_ {serverStoreCfg = SSCMemory $ Just $ StorePaths testStoreLogFile Nothing}
+    lostCfg = withServerCfg cfg $ \cfg_ -> ASrvCfg SQSMemory SMSMemory cfg_ {serverStoreCfg = SSCMemory Nothing}
+    untilRefused c connId =
+      withTransaction (store $ agentEnv c) (`getDevicesRcvAuth` [connId]) >>= \case
+        True -> pure ()
+        False -> threadDelay 100000 >> untilRefused c connId
+    untilSent c connId mId =
+      pGet c >>= \case
+        ("", c', AEvt SAEConn (A.SENT m _)) | c' == connId && m == mId -> pure ()
+        _ -> untilSent c connId mId
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

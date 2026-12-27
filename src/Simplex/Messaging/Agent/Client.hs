@@ -1770,6 +1770,7 @@ subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
       -- after the queues of the device connections. Otherwise they stay pending and are subscribed later.
       let (dqs, lqs) = maybe ([], L.toList qs) (\ids -> L.partition ((`elem` ids) . qConnId) qs) deviceConnIds_
       drs <- maybe (pure []) (\dqs' -> atomically (clearFenceWindows c) >> L.toList <$> subscribe dqs') $ L.nonEmpty dqs
+      markDevicesRcvAuth c drs
       lrs <- case L.nonEmpty lqs of
         Nothing -> pure []
         Just lqs' ->
@@ -1831,7 +1832,7 @@ resubscribeSessQueues c tSess qs = do
       -- R-FENCE: as in subscribeQueues_, the queues that are not subscribed stay pending
       let (dqs, lqs) = maybe ([], qs_) (\ids -> partition ((`elem` ids) . qConnId) qs_) deviceConnIds_
       unless (null dqs) $ atomically (clearFenceWindows c)
-      subscribeChunks $ toChunks batchSize dqs
+      subscribeChunksWith (markDevicesRcvAuth c . L.toList) $ toChunks batchSize dqs
       -- The fence is checked in full before the locks are taken: the thread that processes the messages takes the
       -- locks of the connections, and the check waits for it. Under the locks only its window is checked.
       unless (null lqs) $ forM_ deviceConnIds_ $ void . deviceFenceOpen c fenceSend
@@ -1852,10 +1853,23 @@ resubscribeSessQueues c tSess qs = do
             Left (_ :: AgentErrorType) -> pure ()
   forM_ (L.nonEmpty errs) $ notifySub c . ERRS . L.map (first qConnId)
   where
-    subscribeChunks [] = pure ()
-    subscribeChunks (qs' : rest) = do
-      (_, active) <- subscribeSessQueues_ c True (tSess, qs')
-      when active $ subscribeChunks rest
+    subscribeChunks = subscribeChunksWith (\_ -> pure ())
+    subscribeChunksWith _ [] = pure ()
+    subscribeChunksWith onResults (qs' : rest) = do
+      (rs, active) <- subscribeSessQueues_ c True (tSess, qs')
+      onResults rs
+      when active $ subscribeChunksWith onResults rest
+
+-- | E9f3b (E8, F11, Q1 (b)): the router answered AUTH to the subscription of a receive queue of a connection to another
+-- device of the user. This device did not delete the queue, so the router lost it, with what the other device sent to
+-- it, and the other device counts a notice that the router refused with AUTH as read. The lease fence of the user stays
+-- closed (deviceFenceOpen) while the device connection is there. Nothing for other connections.
+markDevicesRcvAuth :: AgentClient -> [(RcvQueueSub, Either AgentErrorType a)] -> AM' ()
+markDevicesRcvAuth c rs =
+  forM_ [rq | (rq, Left (SMP _ SMP.AUTH)) <- rs] $ \rq ->
+    runExceptT (withStore' c $ \db -> markDeviceRcvAuth db (qConnId rq) (queueId rq)) >>= \case
+      Right () -> pure ()
+      Left e -> logError $ "markDevicesRcvAuth error: " <> tshow e
 
 subscribeSessQueues_ :: AgentClient -> Bool -> (SMPTransportSession, NonEmpty RcvQueueSub) -> AM' (BatchResponses RcvQueueSub AgentErrorType (Maybe ServiceId), Bool)
 subscribeSessQueues_ c withEvents qs = sendClientBatch_ "SUB" False subscribe_ c NRMBackground qs
@@ -2164,12 +2178,19 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowO
   -- A message of a device that could not be decrypted here can have been a notice of a forced takeover: closed until
   -- the device sent what it knows of the leases again (E9f3; E8, F18, Q1). A store error closes it too.
   lost <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvLost` deviceConnIds))
+  -- The router of a queue of a device answered AUTH here: the device may have sent a notice that the router refused,
+  -- and the device counts it as read. Closed while the device connection is there (E9f3b; E8, F11, Q1 (b): the
+  -- model's quarantine). A store error closes it too.
+  refused <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvAuth` deviceConnIds))
   if lost
     then why "lost" $> False
     else
-      deviceQueues c deviceConnIds >>= \case
-        Just rqs -> liftIO $ check cfg rqs fencePing
-        Nothing -> why "queues" $> False
+      if refused
+        then why "auth" $> False
+        else
+          deviceQueues c deviceConnIds >>= \case
+            Just rqs -> liftIO $ check cfg rqs fencePing
+            Nothing -> why "queues" $> False
   where
     why :: MonadIO m => Text -> m ()
     why = liftIO . atomically . writeTVar (leaseFenceWhy c)
