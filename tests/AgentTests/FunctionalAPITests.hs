@@ -5040,6 +5040,7 @@ testRequestsToOfflineDevice =
         liftIO $ threadDelay 500000
         pure ((bId1, bId2, bId3, (aId4, bId4)), d21)
       let (bId1, bId2, bId3, (aId4, bId4)) = conns
+          bIds = [bId1, bId2, bId3, bId4] :: [ConnId]
       -- the first device is offline; the events of the second device until now are skipped
       void $ sentTo a2 d21 1000000
       runRight_ $ replicateM_ 3 $ requestConnection a2 1 bId1
@@ -5050,21 +5051,41 @@ testRequestsToOfflineDevice =
       sentTo a2 d21 2000000 `shouldReturn` 2
       -- check 3: the requests that went, and the deferred one
       runRight (deviceReqs a2 d21) `shouldReturn` (S.fromList [(bId1, 1), (bId2, 1), (bId3, 1)], S.fromList [bId4])
-      withAgent 1 cfg1 initAgentServers testDB $ \a1 -> runRight_ $ do
-        subscribeAllConnections a1 False Nothing
-        -- check 4: the second device gets the four connections, the fourth one after the deferred request
-        liftIO $ timeout 60000000 (leasesTrue a2 $ S.fromList [bId1, bId2, bId3, bId4]) `shouldReturn` Just ()
+      deferredAt <- getCurrentTime
+      withAgent 1 cfg1 initAgentServers testDB $ \a1 -> do
+        runRight_ $ subscribeAllConnections a1 False Nothing
+        startedAt <- getCurrentTime
+        putStrLn $ "DIAG e9q offline: the first device started " <> show (diffUTCTime startedAt deferredAt) <> " after the request was deferred"
+        let diag = do
+              forM_ bIds $ \bId -> do
+                log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+                log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+                putStrLn $ "DIAG e9q offline: lease log of " <> show bId <> ": first device " <> show (map logEvent log1) <> ", second device " <> show (map logEvent log2)
+              reqs <- runRight $ deviceReqs a2 d21
+              putStrLn $ "DIAG e9q offline: requests of the second device " <> show reqs
+            got cs stepName = do
+              r <- timeout 30000000 $ leasesTrue a2 $ S.fromList cs
+              now <- getCurrentTime
+              putStrLn $ "DIAG e9q offline: " <> stepName <> " after " <> show (diffUTCTime now startedAt) <> ": " <> maybe "not all" (const "all") r
+              when (isNothing r) $ diag >> expectationFailure (stepName <> ": no LEASE True for all of " <> show cs <> " in 30 seconds")
+        -- check 4a: the second device gets the three connections that it asked for while the first device was offline
+        got [bId1, bId2, bId3] "check 4a"
+        -- check 4b: and the fourth one, after the deferred request, without another request of the client
+        got [bId4] "check 4b"
         -- check 5: the grants of the first device came after the last request: nothing is recorded for it
-        liftIO $ threadDelay 500000
-        deviceReqs a2 d21 >>= \r -> liftIO $ r `shouldBe` (S.empty, S.empty)
-        -- check 6: one grant of each connection, and the second device writes to the peer on the fourth one
-        forM_ ([bId1, bId2, bId3, bId4] :: [ConnId]) $ \bId -> do
-          log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
-          liftIO $ leaseMoves log1 `shouldBe` [LLGranted]
-        leaseSendRecv a2 bId4 b aId4 "from the second device"
+        threadDelay 500000
+        runRight (deviceReqs a2 d21) `shouldReturn` (S.empty, S.empty)
+        -- check 6: one grant of each connection
+        forM_ bIds $ \bId -> do
+          log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+          leaseMoves log1 `shouldBe` [LLGranted]
+        -- check 7: the second device writes to the peer on the fourth connection
+        putStrLn "DIAG e9q offline: check 7"
+        runRight_ $ leaseSendRecv a2 bId4 b aId4 "from the second device"
   where
     cfg1 = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
     cfg2 = agentCfg {leaseRequestsUnheard = 3}
+    -- a LEASE True of the other connections does not stop the wait
     leasesTrue :: AgentClient -> S.Set ConnId -> IO ()
     leasesTrue c cs =
       unless (S.null cs) $
@@ -5103,11 +5124,22 @@ testRequestRepeatedToQuietDevice =
     -- check 3: the first device stopped trying and still holds the connection
     ConnLease {holds} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
     holds `shouldBe` True
-    runRight_ $ do
-      requestConnection a2 1 bId
-      -- check 4: the request went again, and the first device gives the connection
-      leaseGetUntil a2 $ \case ("", c, AEvt SAEConn (LEASE True)) -> c == bId; _ -> False
-      leaseSendRecv a2 bId b aId "from the second device"
+    runRight_ $ requestConnection a2 1 bId
+    -- check 4: the request went again, and the first device gives the connection
+    r <- timeout 30000000 $ untilLease a2 bId
+    when (isNothing r) $ do
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      putStrLn $ "DIAG e9q quiet: lease log of the first device " <> show (map logEvent log1)
+      expectationFailure "check 4: no LEASE True in 30 seconds"
+    -- check 5: the second device writes to the peer
+    putStrLn "DIAG e9q quiet: check 5"
+    runRight_ $ leaseSendRecv a2 bId b aId "from the second device"
+  where
+    untilLease :: AgentClient -> ConnId -> IO ()
+    untilLease c connId =
+      pGet c >>= \case
+        ("", c', AEvt SAEConn (LEASE True)) | c' == connId -> pure ()
+        _ -> untilLease c connId
 
 -- the number of messages of the connection that the router took (SENT), until no event comes for the time (in
 -- microseconds); the other events are skipped

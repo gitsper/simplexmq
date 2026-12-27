@@ -3445,18 +3445,17 @@ deviceHeard c deviceConnId = do
   let connIds = [connId | (connId, t) <- deferred, diffUTCTime now t < leaseRequestDeferred]
   unless (null connIds) $ void . lift . forkIO . void . tryAllErrors' $ resendLeaseRequests c deviceConnId connIds
 
--- | The deferred requests to the device, as requestConnection' sends them: only to a device of the profile that was
--- not removed, after every device confirmed this one, for the connections that this device still waits for.
+-- | The deferred requests: for the connections that this device still waits for (it asked and did not get them),
+-- requestConnection' asks again, with all its checks (the connection is not held here, the devices confirmed this
+-- one, the device is a device of the profile and was not removed). The other devices get the request too, by the
+-- same limits (sendLeaseRequest), as when the client asks again.
 resendLeaseRequests :: AgentClient -> ConnId -> [ConnId] -> AM ()
 resendLeaseRequests c deviceConnId connIds =
   withStore c (`getConn` deviceConnId) >>= \(SomeConn _ deviceConn) -> do
     let ConnData {userId} = toConnData deviceConn
-    isMember <- withStore' c $ \db -> elem deviceConnId <$> getUserMemberDeviceConnIds db userId
-    confirmed <- withStore' c (`userDevicesConfirmed` userId)
-    when (isMember && confirmed) $ forM_ connIds $ \connId -> do
+    forM_ connIds $ \connId -> do
       wanted <- M.lookup connId <$> readTVarIO (leaseWanted c)
-      held <- withStore' c $ \db -> (&&) . isRight <$> getConn db connId <*> getConnHolds db connId
-      when (wanted == Just Nothing && not held) $ sendLeaseRequest c deviceConnId connId
+      when (wanted == Just Nothing) $ void $ tryAllErrors $ requestConnection' c userId connId
 
 -- | The connection to another device of the user is deleted (the device left the profile, or was removed): the
 -- connections that this device gave to it with grants that were not sent come back to this device, with the
