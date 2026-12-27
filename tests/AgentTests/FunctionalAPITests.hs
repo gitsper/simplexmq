@@ -5026,7 +5026,7 @@ testRequestsToOfflineDevice :: HasTestEnv => IO ()
 testRequestsToOfflineDevice =
   withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
     withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
-      (conns, d21) <- withAgent 1 cfg1 initAgentServers testDB $ \a1 -> runRight $ do
+      (conns, (d21, d12)) <- withAgent 1 cfg1 initAgentServers testDB $ \a1 -> runRight $ do
         (aId1, bId1) <- makeConnection a1 b
         (aId2, bId2) <- makeConnection a1 b
         (aId3, bId3) <- makeConnection a1 b
@@ -5038,7 +5038,7 @@ testRequestsToOfflineDevice =
         exchangeGreetings a1 bId3 b aId3
         exchangeGreetings a1 bId4 b aId4
         liftIO $ threadDelay 500000
-        pure ((bId1, bId2, bId3, (aId4, bId4)), d21)
+        pure ((bId1, bId2, bId3, (aId4, bId4)), (d21, d12))
       let (bId1, bId2, bId3, (aId4, bId4)) = conns
           bIds = [bId1, bId2, bId3, bId4] :: [ConnId]
       -- the first device is offline; the events of the second device until now are skipped
@@ -5063,6 +5063,22 @@ testRequestsToOfflineDevice =
                 putStrLn $ "DIAG e9q offline: lease log of " <> show bId <> ": first device " <> show (map logEvent log1) <> ", second device " <> show (map logEvent log2)
               reqs <- runRight $ deviceReqs a2 d21
               putStrLn $ "DIAG e9q offline: requests of the second device " <> show reqs
+              -- the fate of the grants: the parts that the second device has (it accepts a grant with all its parts and
+              -- deletes them then), the grants that the first device did not send in full, and its deliveries to the
+              -- second device that wait
+              parts <- withTransaction (store $ agentEnv a2) $ \db ->
+                DB.query db "SELECT conn_id, epoch_n, part_no FROM lease_grant_parts WHERE from_conn_id = ? ORDER BY conn_id, part_no" (Only d21) :: IO [(ConnId, Int64, Int64)]
+              putStrLn $ "DIAG e9q offline: grant parts on the second device " <> show parts
+              grants <- withTransaction (store $ agentEnv a1) $ \db ->
+                DB.query_ db "SELECT conn_id, last_msg_id FROM lease_grants" :: IO [(ConnId, Maybe Int64)]
+              putStrLn $ "DIAG e9q offline: grants not sent in full on the first device " <> show grants
+              waiting <- withTransaction (store $ agentEnv a1) $ \db ->
+                DB.query db "SELECT internal_id FROM snd_message_deliveries WHERE conn_id = ?" (Only d12) :: IO [Only Int64]
+              putStrLn $ "DIAG e9q offline: deliveries to the second device that wait on the first device " <> show (length waiting)
+              -- the events of the first device since it started: the SENT of its messages to the second device, errors
+              evts1 <- eventsOf a1 1000000
+              putStrLn $ "DIAG e9q offline: SENT to the second device on the first device " <> show (length [() | ("", c', AEvt SAEConn (A.SENT _ _)) <- evts1, c' == d12])
+              forM_ [t | t@(_, _, AEvt _ e) <- evts1, isErrEvt e] $ \t -> putStrLn $ "DIAG e9q offline: first device " <> show t
             got cs stepName = do
               r <- timeout 30000000 $ leasesTrue a2 $ S.fromList cs
               now <- getCurrentTime
@@ -5085,13 +5101,23 @@ testRequestsToOfflineDevice =
   where
     cfg1 = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
     cfg2 = agentCfg {leaseRequestsUnheard = 3}
-    -- a LEASE True of the other connections does not stop the wait
+    -- a LEASE True of the other connections does not stop the wait; the errors of the agent are shown
     leasesTrue :: AgentClient -> S.Set ConnId -> IO ()
     leasesTrue c cs =
       unless (S.null cs) $
         pGet c >>= \case
           ("", c', AEvt SAEConn (LEASE True)) -> leasesTrue c (S.delete c' cs)
-          _ -> leasesTrue c cs
+          t@(_, _, AEvt _ e) -> do
+            when (isErrEvt e) $ putStrLn $ "DIAG e9q offline: second device " <> show t
+            leasesTrue c cs
+    eventsOf :: AgentClient -> Int -> IO [ATransmission]
+    eventsOf c t = timeout t (pGet c) >>= maybe (pure []) (\e -> (e :) <$> eventsOf c t)
+    isErrEvt :: AEvent e -> Bool
+    isErrEvt = \case
+      ERR _ -> True
+      MERR _ _ -> True
+      MWARN _ _ -> True
+      _ -> False
 
 -- | E9q: a request goes again to a device that did not answer it and sent nothing since, 10 seconds after the first
 -- one, not earlier. The first device keeps the connection (as during a call) while the second device asks; it tries
