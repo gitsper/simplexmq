@@ -6058,10 +6058,12 @@ testDeviceRcvAuth (t, ASType qsType _) =
     servers2 = initAgentServers {smp = userServers [testSMPServer2]}
     storeLogCfg = withServerCfg cfg $ \cfg_ -> ASrvCfg SQSMemory SMSMemory cfg_ {serverStoreCfg = SSCMemory $ Just $ StorePaths testStoreLogFile Nothing}
     lostCfg = withServerCfg cfg $ \cfg_ -> ASrvCfg SQSMemory SMSMemory cfg_ {serverStoreCfg = SSCMemory Nothing}
+    untilRefused :: AgentClient -> ConnId -> IO ()
     untilRefused c connId =
       withTransaction (store $ agentEnv c) (`getDevicesRcvAuth` [connId]) >>= \case
         True -> pure ()
         False -> threadDelay 100000 >> untilRefused c connId
+    untilSent :: AgentClient -> ConnId -> AgentMsgId -> IO ()
     untilSent c connId mId =
       pGet c >>= \case
         ("", c', AEvt SAEConn (A.SENT m _)) | c' == connId && m == mId -> pure ()
