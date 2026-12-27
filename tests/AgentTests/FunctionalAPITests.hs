@@ -5077,8 +5077,8 @@ testRequestsToOfflineDevice =
               putStrLn $ "DIAG e9q offline: deliveries to the second device that wait on the first device " <> show (length waiting)
               -- the events of the first device since it started: the SENT of its messages to the second device, errors
               evts1 <- eventsOf a1 1000000
-              putStrLn $ "DIAG e9q offline: SENT to the second device on the first device " <> show (length [() | ("", c', AEvt SAEConn (A.SENT _ _)) <- evts1, c' == d12])
-              forM_ [t | t@(_, _, AEvt _ e) <- evts1, isErrEvt e] $ \t -> putStrLn $ "DIAG e9q offline: first device " <> show t
+              putStrLn $ "DIAG e9q offline: SENT to the second device on the first device " <> show (length $ filter (isSentOn d12) evts1)
+              forM_ (filter isErrT evts1) $ \t -> putStrLn $ "DIAG e9q offline: first device " <> show t
             got cs stepName = do
               r <- timeout 30000000 $ leasesTrue a2 $ S.fromList cs
               now <- getCurrentTime
@@ -5112,6 +5112,12 @@ testRequestsToOfflineDevice =
             leasesTrue c cs
     eventsOf :: AgentClient -> Int -> IO [ATransmission]
     eventsOf c t = timeout t (pGet c) >>= maybe (pure []) (\e -> (e :) <$> eventsOf c t)
+    isSentOn :: ConnId -> ATransmission -> Bool
+    isSentOn d = \case
+      ("", c', AEvt SAEConn (A.SENT _ _)) -> c' == d
+      _ -> False
+    isErrT :: ATransmission -> Bool
+    isErrT (_, _, AEvt _ e) = isErrEvt e
     isErrEvt :: AEvent e -> Bool
     isErrEvt = \case
       ERR _ -> True
