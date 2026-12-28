@@ -120,6 +120,8 @@ library
       Simplex.Messaging.Agent
       Simplex.Messaging.Agent.Client
       Simplex.Messaging.Agent.Env.SQLite
+      Simplex.Messaging.Agent.Lease.Clock
+      Simplex.Messaging.Agent.Lease.Protocol
       Simplex.Messaging.Agent.Lock
       Simplex.Messaging.Agent.NtfSubSupervisor
       Simplex.Messaging.Agent.Protocol
@@ -274,7 +276,9 @@ library
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20260929_ratchet_indexes
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261005_commands_autoincrement
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261008_rcv_switch_status
+          Simplex.Messaging.Agent.Store.SQLite.Lease
           Simplex.Messaging.Agent.Store.SQLite.Migrations.M20261018_xftp_autoincrement
+          Simplex.Messaging.Agent.Store.SQLite.Snapshot
           Simplex.Messaging.Agent.Store.SQLite.Util
   if flag(client_postgres) || flag(server_postgres)
       exposed-modules:
@@ -389,6 +393,7 @@ library
     , base64-bytestring >=1.0 && <1.3
     , composition ==1.0.*
     , constraints >=0.12 && <0.14
+    , clock ==0.8.*
     , containers ==0.6.*
     , crypton ==0.34.*
     , crypton-x509 ==1.7.*
@@ -598,6 +603,7 @@ test-suite simplexmq-test
       SMPNamesTests
       SMPProxyTests
       Util
+      AgentTests.LeaseClockTests
       XFTPAgent
       XFTPCLI
       XFTPClient
@@ -613,8 +619,10 @@ test-suite simplexmq-test
           Fixtures
   else
       other-modules:
+          AgentTests.LeaseStoreTests
           AgentTests.SchemaDump
           AgentTests.SQLiteTests
+          AgentTests.SnapshotTests
   if flag(server_postgres)
       other-modules:
           AgentTests.NotificationTests

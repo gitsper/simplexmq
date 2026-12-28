@@ -59,6 +59,7 @@ import Data.Word (Word16)
 import Network.Socket
 import Numeric.Natural
 import Simplex.FileTransfer.Client (XFTPClientConfig (..), defaultXFTPClientConfig)
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig, defaultFenceConfig)
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Agent.RetryInterval
 import Simplex.Messaging.Agent.Store (createStore)
@@ -162,6 +163,13 @@ data AgentConfig = AgentConfig
     connDeleteDeliveryTimeout :: NominalDiffTime,
     helloTimeout :: NominalDiffTime,
     quotaExceededTimeout :: NominalDiffTime,
+    leaseFence :: FenceConfig,
+    -- | how many requests for connections go to another device of the user while no message of it comes (E9q):
+    -- a device that is offline reads them when it comes back, and its queue at the router holds 128 messages
+    leaseRequestsUnheard :: Int,
+    -- | past that limit, a request goes as a probe this long after the last request to the device, then twice as
+    -- long after each probe, 24 hours at most (E9v5)
+    leaseRequestProbe :: NominalDiffTime,
     commandQuotaRetryInterval :: RetryInterval,
     persistErrorInterval :: NominalDiffTime,
     initialCleanupDelay :: Int64,
@@ -240,6 +248,9 @@ defaultAgentConfig =
       connDeleteDeliveryTimeout = 2 * nominalDay,
       helloTimeout = 2 * nominalDay,
       quotaExceededTimeout = 7 * nominalDay,
+      leaseFence = defaultFenceConfig,
+      leaseRequestsUnheard = 16,
+      leaseRequestProbe = 900,
       commandQuotaRetryInterval = RetryInterval {initialInterval = 30_000000, increaseAfter = 0, maxInterval = 3600_000000},
       persistErrorInterval = 3, -- seconds
       initialCleanupDelay = 30 * 1000000, -- 30 seconds
