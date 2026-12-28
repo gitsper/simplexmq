@@ -579,6 +579,9 @@ functionalAPITests ps = do
     it "should give a connection to the device that asked 10 seconds after this device got it and did not send" $ withSmpServer ps testRetryAfterWanted
     it "should answer a request that it tried to answer after the device that asked gave it another connection" $ withSmpServer ps testRetryAfterOtherGrant
     it "should answer a kept request after the device that asked gave it another connection" $ withSmpServer ps testKeptRequestAfterOtherGrant
+    it "should limit the requests to a device that is offline and send the deferred ones when it comes back" $ withSmpServer ps testRequestsToOfflineDevice
+    it "should send a request again to a device that did not answer it after 10 seconds" $ withSmpServer ps testRequestRepeatedToQuietDevice
+    it "should send probe requests past the limit of requests to a device that sends nothing" $ withSmpServer ps testRequestProbes
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -5014,6 +5017,245 @@ testKeptRequestAfterOtherGrant =
         leaseMoves log1 `shouldBe` [LLGranted]
         leaseMoves log2 `shouldBe` [LLAccepted, LLGranted]
         leaseMoves log3 `shouldBe` [LLAccepted]
+
+-- | E9q: the requests of a device to another device that is offline fill its queue at the router (128 messages) no
+-- more. The first device has four connections and stops. The second device (3 requests at most without a message of
+-- the first one here, 16 by default) asks for the first connection three times: one request goes. Then it asks for
+-- the other three once each: two go, the request for the fourth connection is deferred. The first device comes back,
+-- reads the three requests and gives the three connections; its first grant is a message of it, so the deferred
+-- request goes then, and the fourth connection is given without another request of the client.
+testRequestsToOfflineDevice :: HasTestEnv => IO ()
+testRequestsToOfflineDevice =
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+    withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+      (conns, (d21, d12)) <- withAgent 1 cfg1 initAgentServers testDB $ \a1 -> runRight $ do
+        (aId1, bId1) <- makeConnection a1 b
+        (aId2, bId2) <- makeConnection a1 b
+        (aId3, bId3) <- makeConnection a1 b
+        (aId4, bId4) <- makeConnection a1 b
+        (d21, d12) <- makeConnection a1 a2
+        confirmDevices a1 d12 a2 d21
+        exchangeGreetings a1 bId1 b aId1
+        exchangeGreetings a1 bId2 b aId2
+        exchangeGreetings a1 bId3 b aId3
+        exchangeGreetings a1 bId4 b aId4
+        liftIO $ threadDelay 500000
+        pure ((bId1, bId2, bId3, (aId4, bId4)), (d21, d12))
+      let (bId1, bId2, bId3, (aId4, bId4)) = conns
+          bIds = [bId1, bId2, bId3, bId4] :: [ConnId]
+      -- the first device is offline; the events of the second device until now are skipped
+      void $ sentTo a2 d21 1000000
+      runRight_ $ replicateM_ 3 $ requestConnection a2 1 bId1
+      -- check 1: one request for the first connection
+      sentTo a2 d21 2000000 `shouldReturn` 1
+      runRight_ $ forM_ ([bId2, bId3, bId4] :: [ConnId]) $ requestConnection a2 1
+      -- check 2: two more requests, three in all
+      sentTo a2 d21 2000000 `shouldReturn` 2
+      -- check 3: the requests that went, and the deferred one
+      runRight (deviceReqs a2 d21) `shouldReturn` (S.fromList [(bId1, 1), (bId2, 1), (bId3, 1)], S.fromList [bId4])
+      deferredAt <- getCurrentTime
+      withAgent 1 cfg1 initAgentServers testDB $ \a1 -> do
+        -- the events of the first device are read all the time: the queue of the events of a test agent holds 4, and the
+        -- delivery waits while it is full (it reports SENT), so the grants would wait behind unread events
+        evts1Var <- newTVarIO ([] :: [ATransmission])
+        drainer <- async $ forever $ pGet a1 >>= \t -> atomically $ modifyTVar' evts1Var (t :)
+        runRight_ $ subscribeAllConnections a1 False Nothing
+        startedAt <- getCurrentTime
+        putStrLn $ "DIAG e9q offline: the first device started " <> show (diffUTCTime startedAt deferredAt) <> " after the request was deferred"
+        let diag = do
+              forM_ bIds $ \bId -> do
+                log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+                log2 <- withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+                putStrLn $ "DIAG e9q offline: lease log of " <> show bId <> ": first device " <> show (map logEvent log1) <> ", second device " <> show (map logEvent log2)
+              reqs <- runRight $ deviceReqs a2 d21
+              putStrLn $ "DIAG e9q offline: requests of the second device " <> show reqs
+              -- the fate of the grants: the parts that the second device has (it accepts a grant with all its parts and
+              -- deletes them then), the grants that the first device did not send in full, and its deliveries to the
+              -- second device that wait
+              parts <- withTransaction (store $ agentEnv a2) $ \db ->
+                DB.query db "SELECT conn_id, epoch_n, part_no FROM lease_grant_parts WHERE from_conn_id = ? ORDER BY conn_id, part_no" (Only d21) :: IO [(ConnId, Int64, Int64)]
+              putStrLn $ "DIAG e9q offline: grant parts on the second device " <> show parts
+              grants <- withTransaction (store $ agentEnv a1) $ \db ->
+                DB.query_ db "SELECT conn_id, last_msg_id FROM lease_grants" :: IO [(ConnId, Maybe Int64)]
+              putStrLn $ "DIAG e9q offline: grants not sent in full on the first device " <> show grants
+              waiting <- withTransaction (store $ agentEnv a1) $ \db ->
+                DB.query db "SELECT internal_id FROM snd_message_deliveries WHERE conn_id = ?" (Only d12) :: IO [Only Int64]
+              putStrLn $ "DIAG e9q offline: deliveries to the second device that wait on the first device " <> show (length waiting)
+              -- the events of the first device since it started: the SENT of its messages to the second device, errors
+              evts1 <- reverse <$> readTVarIO evts1Var
+              putStrLn $ "DIAG e9q offline: SENT to the second device on the first device " <> show (length $ filter (isSentOn d12) evts1)
+              forM_ (filter isErrT evts1) $ \t -> putStrLn $ "DIAG e9q offline: first device " <> show t
+            got cs stepName = do
+              r <- timeout 30000000 $ leasesTrue a2 $ S.fromList cs
+              now <- getCurrentTime
+              putStrLn $ "DIAG e9q offline: " <> stepName <> " after " <> show (diffUTCTime now startedAt) <> ": " <> maybe "not all" (const "all") r
+              when (isNothing r) $ diag >> expectationFailure (stepName <> ": no LEASE True for all of " <> show cs <> " in 30 seconds")
+        -- check 4a: the second device gets the three connections that it asked for while the first device was offline
+        got [bId1, bId2, bId3] "check 4a"
+        -- check 4b: and the fourth one, after the deferred request, without another request of the client
+        got [bId4] "check 4b"
+        -- check 5: the grants of the first device came after the last request: nothing is recorded for it
+        threadDelay 500000
+        runRight (deviceReqs a2 d21) `shouldReturn` (S.empty, S.empty)
+        -- check 6: one grant of each connection
+        forM_ bIds $ \bId -> do
+          log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+          leaseMoves log1 `shouldBe` [LLGranted]
+        -- check 7: the second device writes to the peer on the fourth connection
+        putStrLn "DIAG e9q offline: check 7"
+        runRight_ $ leaseSendRecv a2 bId4 b aId4 "from the second device"
+        cancel drainer
+  where
+    cfg1 = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    cfg2 = agentCfg {leaseRequestsUnheard = 3}
+    -- a LEASE True of the other connections does not stop the wait; the errors of the agent are shown
+    leasesTrue :: AgentClient -> S.Set ConnId -> IO ()
+    leasesTrue c cs =
+      unless (S.null cs) $
+        pGet c >>= \case
+          ("", c', AEvt SAEConn (LEASE True)) -> leasesTrue c (S.delete c' cs)
+          t@(_, _, AEvt _ e) -> do
+            when (isErrEvt e) $ putStrLn $ "DIAG e9q offline: second device " <> show t
+            leasesTrue c cs
+    isSentOn :: ConnId -> ATransmission -> Bool
+    isSentOn d = \case
+      ("", c', AEvt SAEConn (A.SENT _ _)) -> c' == d
+      _ -> False
+    isErrT :: ATransmission -> Bool
+    isErrT (_, _, AEvt _ e) = isErrEvt e
+    isErrEvt :: AEvent e -> Bool
+    isErrEvt = \case
+      ERR _ -> True
+      MERR _ _ -> True
+      MWARN _ _ -> True
+      _ -> False
+
+-- | E9q: a request goes again to a device that did not answer it and sent nothing since, 10 seconds after the first
+-- one, not earlier. The first device keeps the connection (as during a call) while the second device asks; it tries
+-- to give it for 10 seconds (retryGrant) and stops keeping it after that, so only the next request gives it.
+testRequestRepeatedToQuietDevice :: HasTestEnv => IO ()
+testRequestRepeatedToQuietDevice =
+  withAgentClients3 $ \a1 b a2 -> do
+    (aId, bId, d21) <- runRight $ do
+      (aId, bId) <- makeConnection a1 b
+      (d21, d12) <- makeConnection a1 a2
+      confirmDevices a1 d12 a2 d21
+      exchangeGreetings a1 bId b aId
+      pure (aId, bId, d21)
+    keepConnection a1 bId True
+    void $ sentTo a2 d21 1000000
+    t0 <- getCurrentTime
+    let atSecond s = do
+          now <- getCurrentTime
+          threadDelay $ max 0 $ round ((s - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
+    runRight_ $ requestConnection a2 1 bId
+    -- check 1: the request goes
+    sentTo a2 d21 1000000 `shouldReturn` 1
+    atSecond 4
+    runRight_ $ requestConnection a2 1 bId
+    -- check 2: not again within 10 seconds, while nothing came from the first device
+    sentTo a2 d21 1000000 `shouldReturn` 0
+    atSecond 11.5
+    keepConnection a1 bId False
+    threadDelay 1000000
+    -- check 3: the first device stopped trying and still holds the connection
+    ConnLease {holds} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+    holds `shouldBe` True
+    runRight_ $ requestConnection a2 1 bId
+    -- check 4: the request went again, and the first device gives the connection
+    r <- timeout 30000000 $ untilLease a2 bId
+    when (isNothing r) $ do
+      log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+      putStrLn $ "DIAG e9q quiet: lease log of the first device " <> show (map logEvent log1)
+      expectationFailure "check 4: no LEASE True in 30 seconds"
+    -- check 5: the second device writes to the peer
+    putStrLn "DIAG e9q quiet: check 5"
+    runRight_ $ leaseSendRecv a2 bId b aId "from the second device"
+  where
+    untilLease :: AgentClient -> ConnId -> IO ()
+    untilLease c connId =
+      pGet c >>= \case
+        ("", c', AEvt SAEConn (LEASE True)) | c' == connId -> pure ()
+        _ -> untilLease c connId
+
+-- | E9v5: past the limit of the requests to a device that sends nothing (1 here), a request goes as a probe after
+-- the probe time (2 seconds here, 15 minutes by default) since the last request, then twice as long after each probe.
+-- The first device holds three connections and keeps the first and the third (as during calls): it answers no
+-- request for them and sends nothing. The second probe asks for the second connection, which the first device gives.
+testRequestProbes :: HasTestEnv => IO ()
+testRequestProbes =
+  withAgent 1 agentCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+        (aId2, bId1, bId2, bId3, d21) <- runRight $ do
+          (aId1, bId1) <- makeConnection a1 b
+          (aId2, bId2) <- makeConnection a1 b
+          (aId3, bId3) <- makeConnection a1 b
+          (d21, d12) <- makeConnection a1 a2
+          confirmDevices a1 d12 a2 d21
+          exchangeGreetings a1 bId1 b aId1
+          exchangeGreetings a1 bId2 b aId2
+          exchangeGreetings a1 bId3 b aId3
+          pure (aId2, bId1, bId2, bId3, d21)
+        keepConnection a1 bId1 True
+        keepConnection a1 bId3 True
+        -- the events of the first device are read all the time (the queue of the events of a test agent holds 4)
+        withAsync (forever $ void $ pGet a1) $ \_ -> do
+          void $ sentTo a2 d21 1000000
+          t0 <- getCurrentTime
+          let atSecond s = do
+                now <- getCurrentTime
+                threadDelay $ max 0 $ round ((s - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
+          runRight_ $ requestConnection a2 1 bId1
+          -- check 1: the first request goes
+          sentTo a2 d21 500000 `shouldReturn` 1
+          runRight_ $ requestConnection a2 1 bId2
+          -- check 2: the limit is reached and no probe is due: the request is deferred
+          sentTo a2 d21 500000 `shouldReturn` 0
+          atSecond 2.5
+          runRight_ $ requestConnection a2 1 bId3
+          -- check 3: 2 seconds after the last request, a probe goes
+          sentTo a2 d21 500000 `shouldReturn` 1
+          -- 3 seconds after the probe: a probe time that stays 2 seconds would send now, the doubled one (4 s) does not
+          atSecond 5.5
+          runRight_ $ requestConnection a2 1 bId2
+          -- check 4: the next probe only 4 seconds after that one
+          sentTo a2 d21 500000 `shouldReturn` 0
+          atSecond 7
+          runRight_ $ requestConnection a2 1 bId2
+          -- check 5: the second probe goes, and the first device gives the second connection
+          r <- timeout 30000000 $ untilLease a2 bId2
+          when (isNothing r) $ expectationFailure "check 5: no LEASE True for the second connection in 30 seconds"
+          putStrLn "DIAG e9q probes: check 6"
+          -- check 6: the second device writes to the peer on it
+          runRight_ $ leaseSendRecv a2 bId2 b aId2 "from the second device"
+  where
+    cfg2 = agentCfg {leaseRequestsUnheard = 1, leaseRequestProbe = 2}
+    untilLease :: AgentClient -> ConnId -> IO ()
+    untilLease c connId =
+      pGet c >>= \case
+        ("", c', AEvt SAEConn (LEASE True)) | c' == connId -> pure ()
+        _ -> untilLease c connId
+
+-- the number of messages of the connection that the router took (SENT), until no event comes for the time (in
+-- microseconds); the other events are skipped
+sentTo :: AgentClient -> ConnId -> Int -> IO Int
+sentTo c connId t = go 0
+  where
+    go :: Int -> IO Int
+    go n =
+      timeout t (pGet c) >>= \case
+        Just ("", c', AEvt SAEConn (A.SENT _ _)) | c' == connId -> go (n + 1)
+        Just _ -> go n
+        Nothing -> pure n
+
+-- the requests of a device to another device since a message of that device came, with their numbers, and the
+-- deferred ones, without their times (E9q)
+deviceReqs :: AgentClient -> ConnId -> ExceptT AgentErrorType IO (S.Set (ConnId, Int), S.Set ConnId)
+deviceReqs c d = do
+  sent <- maybe [] (map (\(k, (_, n)) -> (k, n)) . M.toList) . M.lookup d <$> readTVarIO (leaseReqsSent c)
+  deferred <- maybe [] M.keys . M.lookup d <$> readTVarIO (leaseReqsDeferred c)
+  pure (S.fromList sent, S.fromList deferred)
 
 -- the connections that the device tries to give (retryGrant), with the device connection of the request
 leaseRetries :: AgentClient -> ExceptT AgentErrorType IO [(ConnId, ConnId)]

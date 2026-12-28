@@ -390,6 +390,17 @@ data AgentClient = AgentClient
     -- for the user of that device connection. The grant that brings the connection to this device, for the same
     -- user, starts the answer (see keepLeaseRequest, acceptGrant). Not stored: a request is kept for 10 seconds.
     leaseReqs :: TVar (Map (UserId, ConnId) (ConnId, UTCTime)),
+    -- The requests of this device that went to another device of the user since a message of that device came last
+    -- (E9q): for the device connection, the connections with the time of the last request and the number of the
+    -- requests. A device that is offline reads them when it comes back, and its queue at the router holds 128
+    -- messages (see sendLeaseRequest). A message of the device clears its entry (deviceHeard). Not stored.
+    leaseReqsSent :: TVar (Map ConnId (Map ConnId (UTCTime, Int))),
+    -- The requests that did not go to a device because it got as many as it may get without a message of it
+    -- (leaseRequestsUnheard), with the time of the request: they go when a message of the device comes soon after.
+    leaseReqsDeferred :: TVar (Map ConnId (Map ConnId UTCTime)),
+    -- The number of the requests that went to a device past that limit, as probes, since a message of it came (E9v5,
+    -- see leaseRequestProbeAfter).
+    leaseReqsProbes :: TVar (Map ConnId Int),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
     leaseGrantMsgs :: TVar (Map (ConnId, Int64) (ConnId, Epoch)),
@@ -601,6 +612,9 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseListWait <- newTVarIO S.empty
   leaseWanted <- newTVarIO M.empty
   leaseReqs <- newTVarIO M.empty
+  leaseReqsSent <- newTVarIO M.empty
+  leaseReqsDeferred <- newTVarIO M.empty
+  leaseReqsProbes <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsOwn <- newTVarIO M.empty
   leaseGrantsQueuing <- newTVarIO 0
@@ -663,6 +677,9 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseListWait,
         leaseWanted,
         leaseReqs,
+        leaseReqsSent,
+        leaseReqsDeferred,
+        leaseReqsProbes,
         leaseGrantMsgs,
         leaseGrantsOwn,
         leaseGrantsQueuing,
