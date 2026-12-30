@@ -597,6 +597,9 @@ functionalAPITests ps = do
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should tell the client that the fence of the devices of a user is closed while a device connection is not confirmed, without other connections" $ testUserDevicesFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
+    it "should give the connection after a forced takeover to a device that knows a higher epoch of the older chain" $ withSmpServer ps testForcedEpochOwnView
+    it "should give the connection after a forced takeover to a device that took a grant of the older chain after the takeover started" $ withSmpServer ps testForcedEpochOldChainGrants
+    it "should take a grant of a newer chain before the notice of its forced takeover, whatever its epoch" $ withSmpServer ps testForcedEpochNewerChainFirst
     it "should not end a forced takeover while a connection prepared for a device is not deleted" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedDropped
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
@@ -5450,6 +5453,214 @@ testForcedTakeover =
     getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
       where
         loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E9vf1 (E9v finding 1; E8, F28): each device takes its epochs from its own view (n + 1 of the epoch that it
+-- knows), so the counter of an older chain can be above the counters of the chain of a forced takeover. A and B pass
+-- the connection to each other three times, so the epoch that B knows, (8, B), is well above the view of C, which had
+-- the connection before them, (2, C). The user forgets A on C, and C takes the connection by force at (3, C). B reads
+-- the notice. With the maximum of the epochs it kept (8, B) and refused the grant (4, C) of C, which had dropped its
+-- ratchet: no device had the connection. Now the notice of a newer chain sets the epoch to the chain's start, and B
+-- gets the connection.
+testForcedEpochOwnView :: HasTestEnv => IO ()
+testForcedEpochOwnView =
+  withEpochDevices True "smp-agent4-epoch-own-view.test.protocol.db" aCfgE $ \(a1, q1) (b, qb) (a2, q2) (a3, q3) (aId, bId, d31) -> do
+    let give check fromQ to = giveConn check fromQ to bId (b, qb) aId
+    -- check 1: C has the connection once and gives it back: C knows (2, C)
+    give "check 1, to C" q1 (a3, q3)
+    give "check 1, back to A" q3 (a1, q1)
+    -- check 2: A and B pass it to each other three times: A has it at (8, B)
+    forM_ ([1 .. 3] :: [Int]) $ \i -> do
+      give ("check 2." <> show i <> ", to B") q1 (a2, q2)
+      give ("check 2." <> show i <> ", to A") q2 (a1, q1)
+    epochCounters "check 3" bId [(a1, 8), (a2, 8), (a3, 2)]
+    -- the user forgets A on C, and C takes the connection by force
+    forgetDeviceConnection a3 d31
+    True <- takeConnectionForced a3 1 bId
+    -- check 4: A reads the notice and stops; C holds after the wait and agrees new keys with the peer
+    untilEvtQ "check 4, A stops" q1 $ leaseEvt bId False
+    untilEvtQ "check 4, C holds" q3 $ leaseEvt bId True
+    untilEvtQ "check 4, C agrees keys" q3 $ ratchetSyncP' bId RSOk
+    untilEvtQ "check 4, the peer agrees keys" qb $ ratchetSyncP' aId RSOk
+    ConnLease {epoch = forced} <- liftIO $ withTransaction (store $ agentEnv a3) (`getConnLease` bId)
+    checkEq "check 4, the forced epoch" (epochN forced) 3
+    -- check 5: B read the notice: the chain is C's, and B's epoch is its start, not (8, B)
+    ConnLease {epoch = epoch2, fs = fs2} <- leaseWhen "check 5, B read the notice" a2 bId $ \ConnLease {fs} -> fs == forced
+    checkEq "check 5, the epoch on B" (epoch2, fs2) (forced, forced)
+    -- check 6: B asks and gets the connection from C, at (4, C), and sends with it
+    give "check 6, to B" q3 (a2, q2)
+    -- check 7: B holds and C does not
+    holdsOn "check 7" bId [(a1, False), (a2, True), (a3, False)]
+    log2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+    checkEq "check 7, B's last move" (take 1 $ reverse $ leaseMoves log2) [LLAccepted]
+
+-- | E9vf1 (E8, F28: the route that TLC found, shorter than E9v's): C takes the connection by force while A still
+-- holds it, and A gives it to B in its own chain before A or B read the notice (here: C has no network while it
+-- starts the takeover, so its notices wait). B holds it at (5, A), above the epoch of the takeover (3, C) and above the
+-- grant that C makes after it. Then the notices go: B stops, C holds after the wait and gives the connection to B,
+-- which must take it.
+testForcedEpochOldChainGrants :: HasTestEnv => IO ()
+testForcedEpochOldChainGrants =
+  withEpochDevices True "smp-agent4-epoch-old-chain.test.protocol.db" aCfgE {userOfflineDelay = 0} $ \(a1, q1) (b, qb) (a2, q2) (a3, q3) (aId, bId, _) -> do
+    let give check fromQ to = giveConn check fromQ to bId (b, qb) aId
+    -- check 1: C has the connection once and gives it back: C knows (2, C)
+    give "check 1, to C" q1 (a3, q3)
+    give "check 1, back to A" q3 (a1, q1)
+    -- check 2: A and B pass it once: A has it at (4, B)
+    give "check 2, to B" q1 (a2, q2)
+    give "check 2, to A" q2 (a1, q1)
+    epochCounters "check 3" bId [(a1, 4), (a2, 4), (a3, 2)]
+    -- C starts the takeover without network: its notices wait in its queues
+    liftIO $ setUserNetworkInfo a3 $ UserNetworkInfo UNNone False
+    True <- takeConnectionForced a3 1 bId
+    -- check 4: A still holds, and gives the connection to B in its chain (5, A); B takes it and sends
+    give "check 4, to B before the notices" q1 (a2, q2)
+    epochCounters "check 5" bId [(a1, 5), (a2, 5), (a3, 3)]
+    -- check 6: the notices go: B stops; C holds after the wait and agrees new keys with the peer
+    liftIO $ setUserNetworkInfo a3 $ UserNetworkInfo UNOther True
+    untilEvtQ "check 6, B stops" q2 $ leaseEvt bId False
+    untilEvtQ "check 6, C holds" q3 $ leaseEvt bId True
+    untilEvtQ "check 6, C agrees keys" q3 $ ratchetSyncP' bId RSOk
+    untilEvtQ "check 6, the peer agrees keys" qb $ ratchetSyncP' aId RSOk
+    -- check 7: B's epoch is the start of C's chain, not (5, A)
+    ConnLease {epoch = forced} <- liftIO $ withTransaction (store $ agentEnv a3) (`getConnLease` bId)
+    ConnLease {epoch = epoch2, fs = fs2} <- leaseWhen "check 7, B read the notice" a2 bId $ \ConnLease {fs} -> fs == forced
+    checkEq "check 7, the epoch on B" (epochN forced, epoch2, fs2) (3, forced, forced)
+    -- check 8: B asks (C may give it for B's request of check 4 already) and gets the connection from C, at (4, C)
+    give "check 8, to B" q3 (a2, q2)
+    holdsOn "check 9" bId [(a1, False), (a2, True), (a3, False)]
+
+-- | E9vf1 (E8, F28): the first part of the rule, a grant of a newer chain is taken whatever its epoch. As
+-- testForcedEpochOwnView, but C has no connection to B, and A is not forgotten: B never gets the notice of C, as if
+-- it were still on its way (the model lets a grant overtake a notice that comes from another device). A reads the
+-- notice and gets the connection from C at (4, C) (the second part of the rule: A's epoch is the start of C's chain),
+-- and gives it to B at (5, A) in C's chain. B knows (8, B) of the older chain and no forced takeover: before, it
+-- refused the grant because (5, A) is not above (8, B).
+testForcedEpochNewerChainFirst :: HasTestEnv => IO ()
+testForcedEpochNewerChainFirst =
+  withEpochDevices False "smp-agent4-epoch-newer-chain.test.protocol.db" aCfgE $ \(a1, q1) (b, qb) (a2, q2) (a3, q3) (aId, bId, _) -> do
+    let give check fromQ to = giveConn check fromQ to bId (b, qb) aId
+    -- check 1: C has the connection once and gives it back: C knows (2, C)
+    give "check 1, to C" q1 (a3, q3)
+    give "check 1, back to A" q3 (a1, q1)
+    -- check 2: A and B pass it to each other three times: A has it at (8, B)
+    forM_ ([1 .. 3] :: [Int]) $ \i -> do
+      give ("check 2." <> show i <> ", to B") q1 (a2, q2)
+      give ("check 2." <> show i <> ", to A") q2 (a1, q1)
+    epochCounters "check 3" bId [(a1, 8), (a2, 8), (a3, 2)]
+    True <- takeConnectionForced a3 1 bId
+    -- check 4: A reads the notice and stops; C holds after the wait and agrees new keys with the peer
+    untilEvtQ "check 4, A stops" q1 $ leaseEvt bId False
+    untilEvtQ "check 4, C holds" q3 $ leaseEvt bId True
+    untilEvtQ "check 4, C agrees keys" q3 $ ratchetSyncP' bId RSOk
+    untilEvtQ "check 4, the peer agrees keys" qb $ ratchetSyncP' aId RSOk
+    ConnLease {epoch = forced} <- liftIO $ withTransaction (store $ agentEnv a3) (`getConnLease` bId)
+    -- check 5: A asks and gets the connection from C (its epoch was the start of C's chain), and sends with it
+    give "check 5, to A" q3 (a1, q1)
+    -- check 6: B knows nothing of the takeover
+    ConnLease {epoch = epoch2, fs = fs2} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+    checkEq "check 6, B's lease" (epochN epoch2, fs2) (8, noEpoch)
+    -- check 7: B asks and gets the connection from A, in C's chain, and sends with it
+    give "check 7, to B" q1 (a2, q2)
+    ConnLease {epoch = epoch2', fe = fe2', fs = fs2'} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+    checkEq "check 8, B's lease" (epochN epoch2', fe2', fs2') (5, forced, forced)
+    holdsOn "check 8" bId [(a1, False), (a2, True), (a3, False)]
+
+aCfgE :: HasTestEnv => AgentConfig
+aCfgE = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+-- | E9vf1: three devices of one user, A (the first agent, which has the connection to the peer), B and C, with the
+-- given config, and the peer. A is connected with B and with C, and B with C when linkBC. The test gets each agent
+-- with its events, read in a thread of their own into a queue without a limit (an agent whose events are not read
+-- stops delivering, tbqSize = 4, and these tests wait on one agent while the others work), and the connection id
+-- of the peer, the connection id of the devices and the connection of C to A.
+withEpochDevices ::
+  HasTestEnv =>
+  Bool ->
+  FilePath ->
+  AgentConfig ->
+  ((AgentClient, TQueue ATransmission) -> (AgentClient, TQueue ATransmission) -> (AgentClient, TQueue ATransmission) -> (AgentClient, TQueue ATransmission) -> (ConnId, ConnId, ConnId) -> ExceptT AgentErrorType IO ()) ->
+  IO ()
+withEpochDevices linkBC db4 cfg3 test =
+  withAgent 1 aCfgE initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfgE initAgentServers testDB3 $ \a2 ->
+        withAgent 4 cfg3 initAgentServers (testPath db4) $ \a3 -> do
+          conns <- runRight $ do
+            (aId, bId) <- makeConnection a1 b
+            -- makeConnection gives the id that its second agent uses first
+            (d21, d12) <- makeConnection a1 a2
+            (d31, d13) <- makeConnection a1 a3
+            confirmDevices a1 d12 a2 d21
+            confirmDevices a1 d13 a3 d31
+            when linkBC $ do
+              (d32, d23) <- makeConnection a2 a3
+              confirmDevices a2 d23 a3 d32
+            exchangeGreetings a1 bId b aId
+            pure (aId, bId, d31)
+          withEvents a1 $ \q1 -> withEvents b $ \qb -> withEvents a2 $ \q2 -> withEvents a3 $ \q3 ->
+            runRight_ $ test (a1, q1) (b, qb) (a2, q2) (a3, q3) conns
+  where
+    withEvents :: AgentClient -> (TQueue ATransmission -> IO a) -> IO a
+    withEvents c action = do
+      q <- newTQueueIO
+      t <- forkIO $ forever $ pGet c >>= atomically . writeTQueue q
+      action q `finally` killThread t
+
+-- | E9vf1: the device asks for the connection, the device that has it (its events are fromQ) gives it, and the device
+-- that asked sends with it to the peer, which reads it (a device that got a connection gives it on only after it sent,
+-- or 10 seconds later).
+giveConn :: HasCallStack => String -> TQueue ATransmission -> (AgentClient, TQueue ATransmission) -> ConnId -> (AgentClient, TQueue ATransmission) -> ConnId -> ExceptT AgentErrorType IO ()
+giveConn check fromQ (to, toQ) connId (b, qb) peerConnId = do
+  requestConnection to 1 connId
+  untilEvtQ (check <> ", given") fromQ $ leaseEvt connId False
+  untilEvtQ (check <> ", got") toQ $ leaseEvt connId True
+  let body = B.pack check
+  (mId, _) <- A.sendMessage to connId PQEncOn SMP.noMsgFlags body
+  untilEvtQ (check <> ", sent") toQ $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == connId && m == mId; _ -> False
+  rId <- liftIO $ timeout 30000000 (received body) >>= maybe (expectationFailure (check <> ": the peer got no message in 30 seconds") >> pure 0) pure
+  ackMessage b peerConnId rId Nothing
+  where
+    received body =
+      atomically (readTQueue qb) >>= \case
+        ("", cId, AEvt SAEConn (Msg' rId _ body')) | cId == peerConnId && body' == body -> pure rId
+        _ -> received body
+
+-- the next event in the queue that matches, within 30 seconds; the others are skipped
+untilEvtQ :: HasCallStack => String -> TQueue ATransmission -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+untilEvtQ check q p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure $ check <> ": no matching event in 30 seconds") pure
+  where
+    loop = atomically (readTQueue q) >>= \t -> unless (p t) loop
+
+leaseEvt :: ConnId -> Bool -> ATransmission -> Bool
+leaseEvt connId held = \case
+  ("", c, AEvt SAEConn (LEASE held')) -> c == connId && held' == held
+  _ -> False
+
+-- the counters of the epochs that the devices know for the connection
+epochCounters :: HasCallStack => String -> ConnId -> [(AgentClient, Int64)] -> ExceptT AgentErrorType IO ()
+epochCounters check connId expected = do
+  ns <- forM expected $ \(c, _) -> (\ConnLease {epoch} -> epochN epoch) <$> liftIO (withTransaction (store $ agentEnv c) (`getConnLease` connId))
+  checkEq check ns (map snd expected)
+
+-- whether the devices hold the connection
+holdsOn :: HasCallStack => String -> ConnId -> [(AgentClient, Bool)] -> ExceptT AgentErrorType IO ()
+holdsOn check connId expected = do
+  hs <- forM expected $ \(c, _) -> (\ConnLease {holds} -> holds) <$> liftIO (withTransaction (store $ agentEnv c) (`getConnLease` connId))
+  checkEq check hs (map snd expected)
+
+-- a value of the check, with the check in the failure
+checkEq :: (HasCallStack, Eq a, Show a) => String -> a -> a -> ExceptT AgentErrorType IO ()
+checkEq check actual expected = liftIO $ (check, actual) `shouldBe` (check, expected)
+
+-- the lease of the connection on the device once it matches, within 10 seconds
+leaseWhen :: HasCallStack => String -> AgentClient -> ConnId -> (ConnLease -> Bool) -> ExceptT AgentErrorType IO ConnLease
+leaseWhen check c connId p = liftIO $ loop (100 :: Int)
+  where
+    loop n = do
+      l <- withTransaction (store $ agentEnv c) (`getConnLease` connId)
+      if p l
+        then pure l
+        else if n <= 0 then expectationFailure (check <> ": " <> show l) >> pure l else threadDelay 100000 >> loop (n - 1)
 
 -- | What holds a forced takeover: the test makes it before the takeover starts (the first device, the peer, the
 -- second device, the connection of the first device to the peer, the connections of the two devices to each other,

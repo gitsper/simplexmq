@@ -891,11 +891,16 @@ deleteLeaseNotice db userId connId = DB.execute db "DELETE FROM lease_notices WH
 -- | What a grant of the connection to a device of this user is compared with (acceptGrant): the epoch that this
 -- device knows and the start of the chain that it accepts (fs), from the lease of the connection and from a notice
 -- of a forced takeover that came before this device had the connection.
+-- The notice is the start of a chain, as fs is. When it is newer than fs (a lease that stayed after the connection
+-- was deleted here, and the notice came after that), the epoch known is the notice itself, as processForcedNotice
+-- sets it for a connection that is there (E9vf1; E8, F28): the epoch of the lease is of an older chain and its
+-- counter can be above the counters of the notice's chain, which would refuse every grant of that chain. Otherwise
+-- the notice is of the chain of fs or older, and the epoch of the lease is compared with.
 getLeaseBounds :: DB.Connection -> UserId -> ConnId -> IO (Epoch, Epoch)
 getLeaseBounds db userId connId = do
   ConnLease {epoch, fs} <- getConnLease db connId
   notice <- getLeaseNotice db userId connId
-  pure (max epoch notice, max fs notice)
+  pure (if notice > fs then notice else max epoch notice, max fs notice)
 
 -- | A grant made: it is written with the change of the holder, and deleted when its last part is sent.
 data LeaseGrant = LeaseGrant {connId :: ConnId, toConnId :: ConnId, epoch :: Epoch, fe :: Epoch, snapshot :: ByteString}

@@ -2,11 +2,13 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 module AgentTests.LeaseStoreTests (leaseStoreTests) where
 
 import Control.Exception (IOException, catch, finally)
 import Control.Monad
+import Data.ByteString.Char8 (ByteString)
 import Data.Text (Text)
 import Database.SQLite.Simple (Only (..), Query)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
@@ -39,6 +41,7 @@ leaseStoreTests = around withDB $ do
     it "should remove rows of deleted connections" testOrphans
     it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
     it "should keep the notice of a forced takeover of a connection that the device does not have while its user is there" testLeaseNotices
+    it "should compare a grant with the notice of a newer chain, not with the epoch of the lease of an older one" testLeaseBoundsChain
     it "should say where the parts of a grant are from the store" testLeaseGrantState
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
@@ -214,6 +217,35 @@ testLeaseNotices opts = do
   where
     e1 = Epoch 1 "device1"
     e2 = Epoch 2 "device2"
+
+-- E9vf1 (E8, F28): what a grant is compared with when the lease of the connection stayed here after the connection
+-- was deleted (its epoch is of the chain that this device knew then) and a notice of a forced takeover came after
+-- that (lease_notices). The notice is the start of its chain. When it is newer than the chain of the lease, the epoch
+-- known is the notice: the counter of the lease's epoch can be above the counters of the newer chain (each device
+-- takes its epochs from its own view), and every grant of that chain would be refused.
+testLeaseBoundsChain :: DBOpts -> IO ()
+testLeaseBoundsChain opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    let bounds :: String -> ByteString -> (Epoch, Epoch) -> IO ()
+        bounds check connId expected = ((check,) <$> getLeaseBounds db 1 connId) `shouldReturn` (check, expected)
+    -- check 1: a lease of an older chain (counter 9) and the notice of a newer chain (counter 4)
+    setConnLease db "conn1" ConnLease {holds = False, epoch = Epoch 9 "b", fe = Epoch 1 "a", fs = Epoch 1 "a"}
+    setLeaseNotice db 1 "conn1" (Epoch 4 "c")
+    bounds "check 1" "conn1" (Epoch 4 "c", Epoch 4 "c")
+    -- check 2: the notice of the chain of the lease: the epoch of the lease, as before
+    setConnLease db "conn2" ConnLease {holds = False, epoch = Epoch 9 "b", fe = Epoch 4 "c", fs = Epoch 4 "c"}
+    setLeaseNotice db 1 "conn2" (Epoch 4 "c")
+    bounds "check 2" "conn2" (Epoch 9 "b", Epoch 4 "c")
+    -- check 3: the notice of an older chain changes nothing
+    setConnLease db "conn3" ConnLease {holds = False, epoch = Epoch 9 "b", fe = Epoch 5 "d", fs = Epoch 5 "d"}
+    setLeaseNotice db 1 "conn3" (Epoch 4 "c")
+    bounds "check 3" "conn3" (Epoch 9 "b", Epoch 5 "d")
+    -- check 4: no lease (the device never had the connection): the notice alone, as before
+    setLeaseNotice db 1 "conn4" (Epoch 4 "c")
+    bounds "check 4" "conn4" (Epoch 4 "c", Epoch 4 "c")
+  closeDBStore st
 
 -- E9g2: an agent that starts reads from the store whether the parts of a grant wait in the delivery queue (they
 -- are not put there again), were sent (the grant is done) or are gone (they are put there again).

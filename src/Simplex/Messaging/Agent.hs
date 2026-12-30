@@ -3866,8 +3866,16 @@ processForcedNotice c userId connId e =
         then do
           lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
           let stops = holds && e > fe
+              -- E9vf1 (E8, F28, mode "fix"): a notice of a newer chain (e > fs) sets the epoch to the start of that
+              -- chain, also when it is below the epoch here. Each device takes its epochs from its own view (n + 1 of
+              -- the epoch it knows), so the counter of an older chain can be above the counter of the chain that
+              -- forced it away: with the maximum the grants of the newer chain were refused here, and after a
+              -- forced takeover no device could get the connection. A notice of this chain or an older one keeps the
+              -- maximum, as before. The epoch here stays at or above fs (also after a grant: its epoch is above its
+              -- chain), so a takeover or a grant of this device (n + 1) is still above every notice that it read.
+              epoch' = if e > fs then e else max epoch e
           when (e > epoch || e > fs || stops) $ do
-            setConnLease db connId (lease {holds = holds && not stops, epoch = max epoch e, fs = max fs e} :: ConnLease)
+            setConnLease db connId (lease {holds = holds && not stops, epoch = epoch', fs = max fs e} :: ConnLease)
             when stops $ do
               dropConnRatchet db connId
               createLeaseLog db connId LLForcedAway e
@@ -4115,7 +4123,11 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
       g <- asks random
       newDeviceId <- atomically $ C.randomBytes 16 g
       granted <- withStore c $ \db -> runExceptT $ do
-        lease@ConnLease {holds, epoch = Epoch n _, fe} <- liftIO $ getConnLease db connId
+        lease@ConnLease {holds, epoch = Epoch n0 _, fe} <- liftIO $ getConnLease db connId
+        -- E9vf1: above the grant of this device that is not sent yet, if any. The epoch here can go down to the start
+        -- of a newer chain (processForcedNotice), so n + 1 could be the epoch of an older grant of this device whose
+        -- parts still wait in the queue: the parts and the store entries of a grant are found by its epoch.
+        n <- liftIO $ maybe n0 (\(_, Epoch gn _, _) -> max n0 gn) <$> getLeaseGrant db connId
         hasWork <- liftIO $ connHasWork db connId
         device <- liftIO $ getDeviceConn db connId
         -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
@@ -4124,7 +4136,7 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
           then do
             fenceWhy <- liftIO $ readTVarIO (leaseFenceWhy c)
             let why = T.unwords $ ["fence (" <> fenceWhy <> ")" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive]
-            when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n "")
+            when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n0 "")
             pure False
           else do
             snapshot <- ExceptT $ exportConnSnapshot db connId
@@ -4203,7 +4215,11 @@ sendLeaseGrants c = \case
       | otherwise = let (p, rest) = B.splitAt grantPartSize s in p : splitParts rest
 
 -- | Keeps the part of a grant; with all its parts, takes the connection if the grant is newer than what this device
--- knows (the epoch) and descends from the last forced takeover it has seen. Then this device holds and subscribes.
+-- knows, chain first (E9vf1; E8, F28, mode "fix"): its chain (fe, the forced takeover that it descends from) is newer
+-- than the last forced takeover that this device has seen (fs), or it is that chain and the grant is above the epoch
+-- that this device knows in it. A grant of an older chain is refused (fe < fs). Then this device holds and subscribes.
+-- The epoch is compared within the chain only: epochs are taken from each device's own view, and the counter of
+-- an older chain can be above the counters of a newer one.
 acceptGrant :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> Epoch -> Int -> Int -> ByteString -> AM ()
 acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
   ps <- withStore' c $ \db -> do
@@ -4214,11 +4230,12 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
       -- also what a notice of a forced takeover said before this device had the connection (for this user only)
       (knownEpoch, fs) <- liftIO $ getLeaseBounds db userId connId
       left <- liftIO $ userLeft db userId
+      let newer = fe > fs || (fe == fs && epoch > knownEpoch)
       accepted <- case smpDecode $ B.concat $ map snd ps of
-        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && epoch > knownEpoch && fe >= fs && not left -> do
+        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && newer && not left -> do
           ExceptT $ importConnSnapshot db userId snapshot
           liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}
-          -- the lease has all that the notice said now (epoch > the epoch of the notice, fs = fe >= it)
+          -- the lease has all that the notice said now (fs = fe >= the epoch of the notice, a chain start)
           liftIO $ deleteLeaseNotice db userId connId
           liftIO $ createLeaseLog db connId LLAccepted epoch
           pure True
