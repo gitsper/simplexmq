@@ -64,6 +64,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     connHeld,
     getNotHeldConns,
     connIsDevice,
+    deviceConnGone,
     markDeviceRcvLost,
     devicesRcvLost,
     markDeviceRcvAuth,
@@ -368,7 +369,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvAuth, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvAuth, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2669,6 +2670,16 @@ connIsDevice :: DB.Connection -> ConnId -> IO Bool
 connIsDevice _ _ = pure False
 #else
 connIsDevice db connId = isJust <$> getDeviceConn db connId
+#endif
+
+-- | This device has a sign that the device of this connection is gone: forgotten or removed by the user, or the
+-- connection is deleted (E9vf4). A notice of the lease protocol that its router refuses with AUTH counts as read
+-- only then.
+deviceConnGone :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+deviceConnGone _ _ = pure True
+#else
+deviceConnGone = getDeviceConnGone
 #endif
 
 -- | A message of another device of the user could not be decrypted here (E9f3; E8, F18, Q1).

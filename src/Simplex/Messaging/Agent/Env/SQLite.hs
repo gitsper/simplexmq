@@ -170,6 +170,10 @@ data AgentConfig = AgentConfig
     -- | past that limit, a request goes as a probe this long after the last request to the device, then twice as
     -- long after each probe, 24 hours at most (E9v5)
     leaseRequestProbe :: NominalDiffTime,
+    -- | tests only (E9vf2): a forced takeover stops right after the transaction that holds the connection and starts
+    -- the agreement of new keys, as if the agent stopped there: the ratchet key is not given to the delivery, the
+    -- queues are not subscribed and the client gets no LEASE event
+    leaseForceStopAfterTake :: Bool,
     commandQuotaRetryInterval :: RetryInterval,
     persistErrorInterval :: NominalDiffTime,
     initialCleanupDelay :: Int64,
@@ -251,6 +255,7 @@ defaultAgentConfig =
       leaseFence = defaultFenceConfig,
       leaseRequestsUnheard = 16,
       leaseRequestProbe = 900,
+      leaseForceStopAfterTake = False,
       commandQuotaRetryInterval = RetryInterval {initialInterval = 30_000000, increaseAfter = 0, maxInterval = 3600_000000},
       persistErrorInterval = 3, -- seconds
       initialCleanupDelay = 30 * 1000000, -- 30 seconds

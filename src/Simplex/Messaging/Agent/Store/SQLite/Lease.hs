@@ -22,6 +22,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deleteOrphanConnLeases,
     getNotHeldConnIds,
     connHasWork,
+    connHasRatchet,
     setDeviceConn,
     prepareDeviceConn,
     getDeviceConn,
@@ -34,6 +35,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserDeviceConnsConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
+    getDeviceConnGone,
     setDeviceRcvLost,
     getDevicesRcvLost,
     setDeviceRcvAuth,
@@ -74,6 +76,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deleteLeaseGrantTo,
     LeaseGrantState (..),
     getLeaseGrantState,
+    getLeaseGrantMsg,
     setLeaseGrantMsg,
     deleteLeaseGrantSent,
     deviceConnLive,
@@ -526,6 +529,13 @@ connHasWork db connId = do
   cs :: [Only Int64] <- DB.query db "SELECT 1 FROM commands WHERE conn_id = ? AND failed = 0 LIMIT 1" (Only connId)
   pure $ not (null ds && null cs)
 
+-- | The connection has the state of its ratchet. A device that does not hold the connection has none
+-- (dropConnRatchet), and a device that took it by force has none until the keys are agreed with the peer (E9vf2).
+connHasRatchet :: DB.Connection -> ConnId -> IO Bool
+connHasRatchet db connId = do
+  rs :: [Only Int64] <- DB.query db "SELECT 1 FROM ratchets WHERE conn_id = ? AND ratchet_state IS NOT NULL LIMIT 1" (Only connId)
+  pure $ not $ null rs
+
 -- | Marks the connection as a connection to another device of the user.
 setDeviceConn :: DB.Connection -> ConnId -> Word16 -> IO ()
 setDeviceConn db connId v =
@@ -731,6 +741,21 @@ getGrantedTo db deviceConnId = map fromOnly <$> DB.query db "SELECT conn_id FROM
 deviceConnForgotten :: DB.Connection -> ConnId -> IO Bool
 deviceConnForgotten db connId =
   not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND forgotten = 1" (Only connId) :: IO [Only Int])
+
+-- | This device has a sign that the device of this connection is gone (E9vf4; E9v, finding 4; E8, F29 (a)): the user
+-- forgot or removed it here (forgotten = 1, the user's confirmation that it is off or wiped, LeaseX's QuarExit), or
+-- the connection is deleted (also while its deliveries end: the device said that it left, or this device left).
+-- Only then a notice of the lease protocol that the router of the device refuses with AUTH counts as read: a router
+-- that lost its store answers AUTH while the device lives.
+getDeviceConnGone :: DB.Connection -> ConnId -> IO Bool
+getDeviceConnGone db connId =
+  not . null
+    <$> ( DB.query
+            db
+            "SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.conn_id = ? AND (d.forgotten = 1 OR c.deleted = 1 OR c.deleted_at_wait_delivery IS NOT NULL) LIMIT 1"
+            (Only connId) ::
+            IO [Only Int]
+        )
 
 -- | The message is not delivered yet, and did not fail: the router did not accept it.
 -- For a notice of the lease protocol to a device (LMForced, LMRemoved) the delivery ends only when the router
@@ -1005,6 +1030,15 @@ getLeaseGrantState db connId (Epoch en ed) =
         if null ds
           then if null ms then LGUnsent else LGSent
           else if any ((== 0) . fromOnly) ds then LGQueued msgId else LGUnsent
+
+-- | The message with the last part of the grant, when it was recorded (setLeaseGrantMsg).
+getLeaseGrantMsg :: DB.Connection -> ConnId -> Epoch -> IO (Maybe Int64)
+getLeaseGrantMsg db connId (Epoch en ed) =
+  msg <$> DB.query db "SELECT last_msg_id FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+  where
+    msg = \case
+      Only (Just msgId) : _ -> Just msgId
+      _ -> Nothing
 
 -- | All parts of the grant are in the delivery queue; the message with the last part.
 setLeaseGrantMsg :: DB.Connection -> ConnId -> Epoch -> Int64 -> IO ()

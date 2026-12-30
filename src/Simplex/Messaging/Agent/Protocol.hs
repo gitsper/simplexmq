@@ -436,6 +436,11 @@ data AEvent (e :: AEntity) where
   -- | the device of this connection removed this device from the profile: this device stopped holding these
   -- connections of the user when it read it (and all others of the user that it held)
   DEV_REMOVED :: [ConnId] -> AEvent AEConn
+  -- | the router of the device of this connection refused a notice of the lease protocol (the message, a forced
+  -- takeover or a removal) with AUTH, and this device has no sign that the device is gone (E9vf4): the notice is
+  -- tried again, and what waits for it (a forced takeover, a removal) does not end until the router accepts it, the
+  -- user forgets or removes the device (only if it is off or wiped), or the connection is deleted
+  DEV_UNREACHABLE :: AgentMsgId -> AEvent AEConn
   SENT :: AgentMsgId -> Maybe SMPServer -> AEvent AEConn
   MWARN :: AgentMsgId -> AgentErrorType -> AEvent AEConn
   MERR :: AgentMsgId -> AgentErrorType -> AEvent AEConn
@@ -523,6 +528,7 @@ data AEventTag (e :: AEntity) where
   RSYNC_ :: AEventTag AEConn
   LEASE_ :: AEventTag AEConn
   DEV_REMOVED_ :: AEventTag AEConn
+  DEV_UNREACHABLE_ :: AEventTag AEConn
   SENT_ :: AEventTag AEConn
   MWARN_ :: AEventTag AEConn
   MERR_ :: AEventTag AEConn
@@ -592,6 +598,7 @@ aEventTag = \case
   RSYNC {} -> RSYNC_
   LEASE {} -> LEASE_
   DEV_REMOVED {} -> DEV_REMOVED_
+  DEV_UNREACHABLE {} -> DEV_UNREACHABLE_
   SENT {} -> SENT_
   MWARN {} -> MWARN_
   MERR {} -> MERR_
