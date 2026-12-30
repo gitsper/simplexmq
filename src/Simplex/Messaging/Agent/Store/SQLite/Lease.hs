@@ -34,6 +34,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getUserDeviceConnsConfirmed,
     setDeviceConnForgotten,
     deviceConnForgotten,
+    getDeviceConnGone,
     setDeviceRcvLost,
     getDevicesRcvLost,
     setDeviceRcvAuth,
@@ -685,6 +686,21 @@ getGrantedTo db deviceConnId = map fromOnly <$> DB.query db "SELECT conn_id FROM
 deviceConnForgotten :: DB.Connection -> ConnId -> IO Bool
 deviceConnForgotten db connId =
   not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND forgotten = 1" (Only connId) :: IO [Only Int])
+
+-- | This device has a sign that the device of this connection is gone (E9vf4; E9v, finding 4; E8, F29 (a)): the user
+-- forgot or removed it here (forgotten = 1, the user's confirmation that it is off or wiped, LeaseX's QuarExit), or
+-- the connection is deleted (also while its deliveries end: the device said that it left, or this device left).
+-- Only then a notice of the lease protocol that the router of the device refuses with AUTH counts as read: a router
+-- that lost its store answers AUTH while the device lives.
+getDeviceConnGone :: DB.Connection -> ConnId -> IO Bool
+getDeviceConnGone db connId =
+  not . null
+    <$> ( DB.query
+            db
+            "SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.conn_id = ? AND (d.forgotten = 1 OR c.deleted = 1 OR c.deleted_at_wait_delivery IS NOT NULL) LIMIT 1"
+            (Only connId) ::
+            IO [Only Int]
+        )
 
 -- | The message is not delivered yet, and did not fail: the router did not accept it.
 -- For a notice of the lease protocol to a device (LMForced, LMRemoved) the delivery ends only when the router

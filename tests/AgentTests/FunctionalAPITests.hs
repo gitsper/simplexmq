@@ -624,6 +624,9 @@ functionalAPITests ps = do
     it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
     it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
     it "should not send, ask for or take connections after the router of a device connection answered AUTH, until the device connection is deleted" $ testDeviceRcvAuth ps
+    it "should not end a forced takeover while the router of a device refuses its notice with AUTH, until the user forgets the device" $ withSmpServer ps $ testForcedNoticeAuth GoneForgotten
+    it "should end a forced takeover whose notice the router of a device refuses with AUTH when the connection to the device is deleted" $ withSmpServer ps $ testForcedNoticeAuth GoneLeft
+    it "should not give up the notice of a removal that the router of a device refuses with AUTH until the user forgets the device" $ withSmpServer ps testRemovalNoticeAuth
     it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
     it "should not take a grant from a device that this device forgot" $ withSmpServer ps testForgottenGrantDropped
 #endif
@@ -6310,6 +6313,118 @@ testDeviceRcvAuth (t, ASType qsType _) =
       pGet c >>= \case
         ("", c', AEvt SAEConn (A.SENT m _)) | c' == connId && m == mId -> pure ()
         _ -> untilSent c connId mId
+
+-- | The sign that the device whose router refused a notice with AUTH is gone (E9vf4).
+data GoneSign = GoneForgotten | GoneLeft
+
+-- | E9vf4 (E9v, finding 4; E8, F29 (a)): the router of a device refuses the notice of a forced takeover with AUTH. Here
+-- the device deleted its queue without telling; for the device that takes the connection that is the same as a router
+-- that lost its store while the device lives, which can come back from a backup before the device sees an AUTH. Without
+-- a sign that the device is gone the notice does not count as read: the takeover does not end, the notice waits, and
+-- the client is told that the device cannot be reached (DEV_UNREACHABLE). The takeover ends after a sign that the device
+-- is gone: the user forgets it (GoneForgotten: forgotten = 1 is the user's confirmation, LeaseX's QuarExit), or the
+-- connection to it is deleted (GoneLeft: as the chat does when the device said that it left). The first device has the
+-- default retry intervals (the slow retry is 5 minutes): the forget makes the delivery try again at once.
+-- The first device does not hold the connection, as after it gave it to the device: the lease is set in its store.
+testForcedNoticeAuth :: HasTestEnv => GoneSign -> IO ()
+testForcedNoticeAuth gone =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> do
+        (bId, d2) <- authNoticeSetup a1 b a2
+        withTransaction (store $ agentEnv a1) $ \db -> setConnHolds db bId False
+        True <- runRight $ takeConnectionForced a1 1 bId
+        -- twice the wait of a takeover (4.5 s: interval 2 s, grace 0.5 s, clock tolerance 2 s)
+        evts <- eventsFor a1 9000000
+        -- check 1: the takeover did not end
+        when (any (authLeaseTrue bId) evts) $ expectationFailure "check 1: the takeover ended after AUTH without a sign that the device is gone"
+        authHeld a1 bId `shouldReturn` False
+        -- check 2: the client was told that the device cannot be reached, once (the slow retry is 5 minutes)
+        let told = length $ filter (unreachableEvt d2) evts
+        unless (told == 1) $ expectationFailure $ "check 2: DEV_UNREACHABLE for the device " <> show told <> " times, expected once"
+        -- check 3: the notice still waits
+        hasWork <- runRight $ connectionHasWork a1 d2
+        unless hasWork $ expectationFailure "check 3: the notice refused with AUTH does not wait any more"
+        -- check 4: after the sign that the device is gone the takeover ends, when the notice aged
+        t0 <- getCurrentTime
+        runRight_ $ case gone of
+          GoneForgotten -> forgetDeviceConnection a1 d2
+          GoneLeft -> deleteConnectionAsync a1 False d2
+        ended <- timeout 30000000 $ authUntilEvt a1 $ authLeaseTrue bId
+        when (isNothing ended) $ expectationFailure "check 4: the takeover did not end in 30 s after the sign that the device is gone"
+        t1 <- getCurrentTime
+        diffUTCTime t1 t0 >= 4.5 `shouldBe` True
+        authHeld a1 bId `shouldReturn` True
+        log1 <- withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+        map logEvent log1 `shouldBe` [LLForcing, LLForced]
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+
+-- | E9vf4: the notice of a removal (LMRemoved) that the router of the device refuses with AUTH is not given up while
+-- the device is not forgotten here: it waits, and the client is told that the device cannot be reached. The chat waits
+-- for the notice (SENT, or MERR with AUTH, which it counts as read). When the user forgot the device, the delivery tries
+-- again at once and the notice is given up with AUTH (MERR).
+testRemovalNoticeAuth :: HasTestEnv => IO ()
+testRemovalNoticeAuth =
+  withAgent 1 agentCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 agentCfg initAgentServers testDB3 $ \a2 -> do
+        (_, d2) <- authNoticeSetup a1 b a2
+        runRight_ $ sendDeviceRemoved a1 d2
+        evts <- eventsFor a1 3000000
+        -- check 1: the notice was not given up
+        when (any (authRefused d2) evts) $ expectationFailure "check 1: the removal was given up with AUTH while the device is not forgotten"
+        -- check 2: the client was told that the device cannot be reached
+        let told = length $ filter (unreachableEvt d2) evts
+        unless (told == 1) $ expectationFailure $ "check 2: DEV_UNREACHABLE for the device " <> show told <> " times, expected once"
+        -- check 3: the notice still waits
+        hasWork <- runRight $ connectionHasWork a1 d2
+        unless hasWork $ expectationFailure "check 3: the removal refused with AUTH does not wait any more"
+        -- check 4: the user forgot the device: the notice is given up with AUTH, at once (not after the slow retry)
+        runRight_ $ forgetDeviceConnection a1 d2
+        given <- timeout 30000000 $ authUntilEvt a1 $ authRefused d2
+        when (isNothing given) $ expectationFailure "check 4: the removal was not given up in 30 s after the device was forgotten"
+        runRight (connectionHasWork a1 d2) `shouldReturn` False
+
+-- | The first device has the connection to the peer, and the second device deleted its connection to the first one,
+-- with its queue at the router, without telling: the router answers AUTH to what the first device sends to it. Before,
+-- the first device delivered everything else it had for the second device.
+authNoticeSetup :: HasTestEnv => AgentClient -> AgentClient -> AgentClient -> IO (ConnId, ConnId)
+authNoticeSetup a1 b a2 = do
+  (bId, d1, d2) <- runRight $ do
+    (aId, bId) <- makeConnection a1 b
+    (d1, d2) <- makeConnection a1 a2
+    confirmDevices a1 d2 a2 d1
+    exchangeGreetings a1 bId b aId
+    pure (bId, d1, d2)
+  deliveredToDevice a1 d2
+  runRight_ $ deleteConnection a2 d1
+  pure (bId, d2)
+
+-- | All events of the agent for this time (MWARN is skipped by pGet).
+eventsFor :: AgentClient -> Int -> IO [ATransmission]
+eventsFor c t = do
+  v <- newTVarIO []
+  void $ timeout t $ forever $ pGet c >>= \evt -> atomically $ modifyTVar' v (evt :)
+  reverse <$> readTVarIO v
+
+authLeaseTrue :: ConnId -> ATransmission -> Bool
+authLeaseTrue connId = \case ("", c, AEvt SAEConn (LEASE True)) -> c == connId; _ -> False
+
+unreachableEvt :: ConnId -> ATransmission -> Bool
+unreachableEvt d = \case ("", c, AEvt SAEConn (DEV_UNREACHABLE _)) -> c == d; _ -> False
+
+authRefused :: ConnId -> ATransmission -> Bool
+authRefused d = \case
+  ("", c, AEvt SAEConn (MERR _ (SMP _ AUTH))) -> c == d
+  ("", c, AEvt SAEConn (MERRS _ (SMP _ AUTH))) -> c == d
+  _ -> False
+
+authHeld :: AgentClient -> ConnId -> IO Bool
+authHeld c connId = (\ConnLease {holds} -> holds) <$> withTransaction (store $ agentEnv c) (`getConnLease` connId)
+
+authUntilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
+authUntilEvt c p = pGet c >>= \evt -> unless (p evt) (authUntilEvt c p)
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()

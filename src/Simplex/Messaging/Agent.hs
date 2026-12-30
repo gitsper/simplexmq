@@ -768,7 +768,16 @@ takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 -- so that its notices of forced takeovers are read and it gets the notices of this device (E8 e9a30: a queue that is
 -- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
 forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
-forgetDeviceConnection c connId = withAgentEnv c $ withStore' c (`setDeviceConnForgotten` connId)
+forgetDeviceConnection c connId = withAgentEnv c $ do
+  withStore' c (`setDeviceConnForgotten` connId)
+  -- E9vf4: the forget is the user's sign that the device is gone, so a notice that its router refused with AUTH
+  -- counts as read now (authNoticeWaits in runSmpQueueMsgDelivery). Its delivery tries again at once, not after the
+  -- slow retry interval: a forced takeover or a removal that waits for it ends.
+  withStore' c (`getConn` connId) >>= \case
+    Right (SomeConn _ (DuplexConnection _ _ sqs)) ->
+      atomically $ forM_ sqs $ \sq ->
+        TM.lookup (qAddress sq) (smpDeliveryWorkers c) >>= mapM_ (\(_, retryLock) -> tryPutTMVar retryLock ())
+    _ -> pure ()
 
 -- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
 -- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
@@ -2826,9 +2835,9 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
             -- aged; the device that it is for cannot act while it waits unread at its router (R-FENCE). A notice
             -- that is not at the router fences nobody, so the time that it waited on this device does not make it
             -- accepted (E8, F5, condition 4: not delivered is not aged; E9f3): it does not expire, and it is tried
-            -- until the router accepts it, or refuses it for good because the device deleted its queue (AUTH: the
-            -- device left). Read from the message, so that it holds also for a notice that the client sends itself
-            -- (the chat sends LMRemoved with sendMessage to have its id), and after a restart.
+            -- until the router accepts it, or refuses it with AUTH while this device has a sign that the device is
+            -- gone (authNoticeWaits). Read from the message, so that it holds also for a notice that the client sends
+            -- itself (the chat sends LMRemoved with sendMessage to have its id), and after a restart.
             leaseNotice :: AM Bool
             leaseNotice = case pendingMsgPrepData_ of
               Just PendingMsgPrepData {sndMsgBody = A_MSG noticeBody} | isLeaseNotice noticeBody -> withStore' c (`connIsDevice` connId)
@@ -2837,9 +2846,21 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
               Right (DMLease LMForced {}) -> True
               Right (DMLease LMRemoved) -> True
               _ -> False
+            -- E9vf4 (E9v, finding 4; E8, F29 (a)): AUTH says that the queue of the device is not at its router. That is
+            -- what a device that left leaves, but also what a router that lost its store answers while the device
+            -- lives; if that router comes back from a backup before the device's session drops, the device never sees
+            -- AUTH and its fence opens with the notice lost (two writers). No safety step needs AUTH counted as read,
+            -- so a notice refused with AUTH counts as read only when this device has a sign that the device is gone:
+            -- the user forgot or removed it (the user's confirmation that it is off or wiped, as LeaseX's QuarExit),
+            -- or the connection is deleted (it said that it left). Otherwise the notice is tried again, as after other
+            -- refusals (MWARN), and the client is told once that the device cannot be reached (DEV_UNREACHABLE).
+            -- forgetDeviceConnection makes the delivery try again at once, so that a forget ends the wait.
+            authNoticeWaits :: AM Bool
+            authNoticeWaits = ifM leaseNotice (not <$> withStore' c (`deviceConnGone` connId)) (pure False)
             -- the message waited on this device for longer than the time of its kind of failure
             msgExpired :: UTCTime -> AM Bool
             msgExpired expireTs = if internalTs < expireTs then not <$> leaseNotice else pure False
+        unreachableSent <- newTVarIO False
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
@@ -2894,7 +2915,15 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                       Just _ -> connError msgId NOT_AVAILABLE
                       -- party joining connection
                       _ -> connError msgId NOT_ACCEPTED
-                    AM_A_MSG_ -> notifyDel msgId err
+                    AM_A_MSG_ ->
+                      ifM
+                        authNoticeWaits
+                        ( do
+                            notify $ MWARN mId e
+                            unlessM (atomically $ swapTVar unreachableSent True) $ notify $ DEV_UNREACHABLE mId
+                            retrySndMsg RISlow
+                        )
+                        (notifyDel msgId err)
                     AM_A_RCVD_ -> delMsg msgId
                     AM_QCONT_ -> notifyDel msgId err
                     AM_QADD_ -> qError msgId "QADD: AUTH"
@@ -2923,8 +2952,8 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                           retrySndMsg RIFast
                   | otherwise -> do
                       incSMPServerStat c userId server sentOtherErrs
-                      -- a notice of the lease protocol is given up only when its queue is deleted (AUTH, above):
-                      -- any other refusal does not say that the device left, and the notice is tried again
+                      -- a notice of the lease protocol is given up only when its queue is deleted and the device is
+                      -- gone (AUTH, above): any other refusal does not say that the device left, and it is tried again
                       ifM leaseNotice (notify (MWARN (unId msgId) e) >> retrySndMsg RISlow) (notifyDel msgId err)
               where
                 retrySndMsg riMode = do
@@ -3667,11 +3696,14 @@ finishForce c userId connId e = do
   where
     -- The notices of the takeover to these devices. Returns the devices whose notice is in the queue of its
     -- connection, when these notices aged; Nothing when this is not the takeover of the connection any more.
-    -- A notice counts only when its router accepted it, or refused it for good because the device deleted its queue
-    -- (it left; also when the connection to the device was deleted here). The time that a notice waited on this
-    -- device does not count, however long (E8, F5, condition 4: not delivered is not aged; E9f3): the delivery
-    -- does not give a notice up (leaseNotice in runSmpQueueMsgDelivery), so the takeover waits here while the
-    -- queue of a device is full or its router cannot be reached. Before E9f3 a notice that failed after
+    -- A notice counts only when its router accepted it, or refused it with AUTH while this device has a sign that the
+    -- device is gone (forgotten or removed by the user, or the connection to the device was deleted here; E9vf4,
+    -- authNoticeWaits in runSmpQueueMsgDelivery). An AUTH without that sign keeps the delivery, and so this wait: a
+    -- router that lost its store answers AUTH while the device lives. A gone sign that comes later (the user forgets
+    -- the device) ends it: forgetDeviceConnection makes the delivery try again, and the delivery ends then. The time
+    -- that a notice waited on this device does not count, however long (E8, F5, condition 4: not delivered is not
+    -- aged; E9f3): the delivery does not give a notice up (leaseNotice in runSmpQueueMsgDelivery), so the takeover
+    -- waits here while the queue of a device is full or its router cannot be reached. Before E9f3 a notice that failed after
     -- quotaExceededTimeout (7 days) or messageTimeout (2 days) counted as accepted, and so did a notice that could
     -- not be put into the queue of its connection: the device could come back, find no notice and go on holding.
     notifyForced deviceConnIds = do
