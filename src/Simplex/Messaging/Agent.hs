@@ -3659,9 +3659,8 @@ finishForce c userId connId e = do
   deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
   taken <- notifyForced deviceConnIds >>= maybe (pure False) (\sent -> finish $ filter (`elem` sent) confirmed)
   when taken $ do
-    -- with a temporary error the queues are subscribed later
+    -- with a temporary error the queues are subscribed later. The agreement of the keys started in take_.
     void $ tryAllErrors $ subscribeConnection' c connId
-    void $ tryAllErrors $ synchronizeRatchet' c connId PQSupportOn True
     -- after the agreement of the keys started: the client waits for it before it sends
     atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
   where
@@ -3774,20 +3773,55 @@ finishForce c userId connId e = do
             (pure False)
     -- a message of a device of the user that the client did not acknowledge
     deviceMsgsUnacked db = getUserDeviceConns db userId >>= fmap (any (not . null)) . mapM (getUnackedRcvMsgIds db)
-    -- Nothing: a connection for a device was prepared, or a message of a device came, in the meantime
-    take_ =
-      withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
-        lease <- getConnLease db connId
-        listWait <- userDevicesListWait c userId
-        stillPending <- (listWait ||) <$> ((||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db)
-        if not (forcing lease)
-          then pure $ Just False
-          else
-            if stillPending
-              then pure Nothing
-              else do
-                setConnLease db connId (lease {holds = True} :: ConnLease)
-                createLeaseLog db connId LLForced e
+    -- Nothing: a connection for a device was prepared, or a message of a device came, in the meantime.
+    -- E9vf2 (E9v finding 2; Lease.tla SendRK, where Subscribe and RK are one step from the stored state needsync):
+    -- this device holds the connection and starts to agree new keys with the peer in one transaction, as
+    -- synchronizeRatchet' does with force: the ratchet key message waits for its delivery, and the ratchet is
+    -- RSStarted. Before, the agreement was started after this transaction, under another lock. An agent that stopped
+    -- in between held the connection without a ratchet and with RSOk for good: no takeover was left to finish
+    -- (getUnfinishedForces), nothing started the agreement, and every send failed. A request that came in between
+    -- was granted with a snapshot without a ratchet. Now a restart finds the ratchet key in the delivery queue
+    -- (resumeAllDelivery) and the connection held (the client asks with connectionLeases), and grantConnection
+    -- refuses the connection while it is not RSOk, while the ratchet key waits to be delivered, and without a ratchet.
+    take_ = do
+      AgentConfig {e2eEncryptVRange, smpAgentVRange, leaseForceStopAfterTake} <- asks config
+      g <- asks random
+      (pks, e2eParams) <- liftIO $ CR.generateRcvE2EParams @'C.X448 g (maxVersion e2eEncryptVRange) PQSupportOn
+      withConnLock c connId "takeConnectionForced" $ do
+        r <- withStore c $ \db -> runExceptT $ do
+          lease <- liftIO $ getConnLease db connId
+          listWait <- liftIO $ userDevicesListWait c userId
+          stillPending <- liftIO $ (listWait ||) <$> ((||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db)
+          if not (forcing lease)
+            then pure $ Just Nothing
+            else
+              if stillPending
+                then pure Nothing
+                else do
+                  -- Everything that can fail is read before the first write (withStore does not roll back on Left).
+                  rk_ :: Maybe (ConnData, NonEmpty SndQueue, InternalId) <-
+                    ExceptT (getConn db connId) >>= \case
+                      SomeConn _ (DuplexConnection cData@ConnData {pqSupport} _ sqs) -> do
+                        msgId <- storeRatchetKey db (L.head sqs) (maxVersion smpAgentVRange) e2eParams Nothing
+                        liftIO $ do
+                          when (pqSupport /= PQSupportOn) $ setConnPQSupport db connId PQSupportOn
+                          setConnRatchetSync db connId RSStarted
+                          setRatchetX3dhKeys db connId pks
+                        pure $ Just (cData {pqSupport = PQSupportOn} :: ConnData, sqs, msgId)
+                      -- not a duplex connection: there are no keys to agree (synchronizeRatchet' refuses it)
+                      _ -> pure Nothing
+                  liftIO $ do
+                    setConnLease db connId (lease {holds = True} :: ConnLease)
+                    createLeaseLog db connId LLForced e
+                  pure $ Just $ Just rk_
+        case r of
+          Nothing -> pure Nothing
+          Just Nothing -> pure $ Just False
+          Just (Just rk_)
+            -- tests: as if the agent stopped right after the transaction
+            | leaseForceStopAfterTake -> pure $ Just False
+            | otherwise -> do
+                forM_ rk_ $ \(cData, sqs, msgId) -> lift $ enqueueRatchetKeyMsgs c cData sqs msgId
                 pure $ Just True
 
 abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
@@ -4120,10 +4154,14 @@ grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" 
         device <- liftIO $ getDeviceConn db connId
         -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
         targetLive <- liftIO $ (&&) <$> deviceConnLive db deviceConnId <*> (not <$> deviceConnForgotten db deviceConnId)
-        if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive
+        -- Lease.tla ProcessG req: rat[d].g # 0. A connection without a ratchet is not given (E9vf2): the device that
+        -- gets it could not use it. A device that took it by force has none until the keys are agreed, and an agent
+        -- that stopped inside a forced takeover before E9vf2 could be left without one and with RSOk.
+        hasRatchet <- liftIO $ connHasRatchet db connId
+        if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive || not hasRatchet
           then do
             fenceWhy <- liftIO $ readTVarIO (leaseFenceWhy c)
-            let why = T.unwords $ ["fence (" <> fenceWhy <> ")" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive]
+            let why = T.unwords $ ["fence (" <> fenceWhy <> ")" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive] <> ["no ratchet" | not hasRatchet]
             when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n "")
             pure False
           else do

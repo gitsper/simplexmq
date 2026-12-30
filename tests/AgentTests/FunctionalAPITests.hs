@@ -597,6 +597,9 @@ functionalAPITests ps = do
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should tell the client that the fence of the devices of a user is closed while a device connection is not confirmed, without other connections" $ testUserDevicesFence ps
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
+    it "should agree the keys and send after a restart when the agent stopped right after a forced takeover held the connection" $ withSmpServer ps $ testForcedTakeStopped False
+    it "should not give a connection taken by force before its keys are agreed, and give it with the ratchet after" $ withSmpServer ps $ testForcedTakeStopped True
+    it "should not give a held connection that has no ratchet" $ withSmpServer ps testGrantNoRatchet
     it "should not end a forced takeover while a connection prepared for a device is not deleted" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedDropped
     it "should not end a forced takeover while a connection prepared for a device is not confirmed" $ withSmpServer ps $ testForcedTakeoverWaits forcedPreparedConfirmed
     it "should not end a forced takeover while a message of a device is not acknowledged" $ withSmpServer ps $ testForcedTakeoverWaits forcedDeviceMsgUnread
@@ -5450,6 +5453,152 @@ testForcedTakeover =
     getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "no matching event in 30 seconds") pure
       where
         loop = pGet c >>= \t -> unless (p t) loop
+
+-- | E9vf2 (E9v finding 2; Lease.tla SendRK, where Subscribe and RK are one step from the stored state needsync): the
+-- agent of the device that takes the connection by force stops right after the transaction that holds it (a test
+-- setting: the ratchet key is not given to the delivery, nothing is subscribed, no LEASE event), and is started
+-- again. The agreement of the keys with the peer was started in that transaction: after the start the ratchet key
+-- that waited is delivered, the keys are agreed and the device sends. Before, the agreement was started after that
+-- transaction, and an agent that stopped in between held the connection without a ratchet and with RSOk for good.
+-- With requestInWindow, a third device of the user asks for the connection while the first device holds it and the
+-- keys are not agreed (Lease.tla ProcessG req: rat # 0 and sync = ok): the connection is not given then, and after
+-- the keys are agreed it is given with the ratchet, and the third device sends to the peer.
+testForcedTakeStopped :: HasTestEnv => Bool -> IO ()
+testForcedTakeStopped requestInWindow =
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+    withAgent 3 aCfg initAgentServers testDB3 $ \a2 ->
+      withAgent 4 aCfg initAgentServers (testPath db4) $ \a3 -> do
+        (aId, bId) <- withAgent 1 aCfg {leaseForceStopAfterTake = True} initAgentServers testDB $ \a1 -> do
+          (aId', bId', d2) <- runRight $ do
+            (aId', bId') <- makeConnection a1 b
+            (d1, d2) <- makeConnection a1 a2
+            (e1, e3) <- makeConnection a1 a3
+            confirmDevices a1 d2 a2 d1
+            confirmDevices a1 e3 a3 e1
+            exchangeGreetings a1 bId' b aId'
+            pure (aId', bId', d2)
+          -- the events of every agent are read all the time: a queue of events holds 4
+          withEvents a1 $ \ev1 -> withEvents a2 $ \ev2 -> withEvents a3 $ \_ -> withEvents b $ \_ -> do
+            -- the second device has the connection
+            runRight_ $ requestConnection a2 1 bId'
+            waitEvt "setup: the first device gave the connection" ev1 $ isLease bId' False
+            waitEvt "setup: the second device got the connection" ev2 $ isLease bId' True
+            -- the user forgets the second device on the first one, which takes the connection by force
+            runRight_ $ forgetDeviceConnection a1 d2
+            True <- runRight $ takeConnectionForced a1 1 bId'
+            waitEvt "setup: the second device stopped" ev2 $ isLease bId' False
+            -- check 1: the takeover ended (the first device holds), and the agent stopped right after the transaction
+            -- that holds the connection: its client got no LEASE event
+            waitHeld a1 bId'
+            leaseTrue <- any (isLease bId' True) <$> readTVarIO ev1
+            when leaseTrue $ expectationFailure "check 1: the client got LEASE True, the agent did not stop after the transaction"
+            -- check 2: a request of the third device now is refused: the keys are not agreed, there is no ratchet
+            when requestInWindow $ do
+              runRight_ $ requestConnection a3 1 bId'
+              threadDelay 5000000
+              ConnLease {holds} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId')
+              log1 <- map logEvent <$> withTransaction (store $ agentEnv a1) (`getLeaseLog` bId')
+              unless (holds && LLGranted `notElem` dropWhile (/= LLForced) log1) $
+                expectationFailure $ "check 2: the connection was given before the keys were agreed: holds " <> show holds <> ", log " <> show log1
+            -- check 3: the agreement of the keys started in the transaction that holds the connection
+            ConnectionStats {ratchetSyncState} <- runRight $ getConnectionServers a1 bId'
+            unless (ratchetSyncState == RSStarted) $
+              expectationFailure $ "check 3: the agreement of the keys did not start with the takeover: " <> show ratchetSyncState
+          pure (aId', bId')
+        -- the agent is started again
+        withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+          withEvents a1 $ \ev1 -> withEvents a2 $ \_ -> withEvents a3 $ \ev3 -> withEvents b $ \evb -> do
+            runRight_ $ subscribeAllConnections a1 False Nothing
+            -- check 4: the connection is held after the start (the client asks: it got no LEASE event)
+            leases <- runRight $ connectionLeases a1 1
+            unless (lookup bId leases == Just True) $ expectationFailure $ "check 4: the connection is not held after the start: " <> show leases
+            -- check 5: the ratchet key that waited is delivered, and the keys are agreed with the peer
+            waitEvt "check 5: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
+            waitEvt "check 5: the first device did not agree the keys" ev1 $ ratchetSyncP' bId RSOk
+            if requestInWindow
+              then do
+                -- check 6: the third device asks again (as its client does while it waits) and gets the connection now
+                askUntilLease a3 ev3 bId (6 :: Int)
+                -- check 7: it got the ratchet: it sends to the peer
+                sendTo a3 ev3 bId evb aId "from the third device" "check 7"
+              else -- check 6: the first device sends to the peer
+                sendTo a1 ev1 bId evb aId "after the restart" "check 6"
+            -- check 8: the log of the first device
+            log1 <- map logEvent <$> withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+            let expected :: [LeaseLogEvent]
+                expected = [LLGranted, LLForcing, LLForced] <> [LLGranted | requestInWindow]
+            unless (filter (not . isRefused) log1 == expected) $ expectationFailure $ "check 8: the lease log of the first device: " <> show log1
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    db4 = "smp-agent4-forced-take-" <> (if requestInWindow then "request" else "stopped") <> ".test.protocol.db"
+    isLease :: ConnId -> Bool -> ATransmission -> Bool
+    isLease conn h = \case
+      ("", c, AEvt SAEConn (LEASE h')) -> c == conn && h' == h
+      _ -> False
+    isRefused :: LeaseLogEvent -> Bool
+    isRefused = \case
+      LLRefused _ -> True
+      _ -> False
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitEvt :: String -> TVar [ATransmission] -> (ATransmission -> Bool) -> IO ()
+    waitEvt check ev p =
+      timeout 60_000000 (atomically $ readTVar ev >>= checkSTM . any p) >>= \case
+        Just () -> pure ()
+        Nothing -> readTVarIO ev >>= \ts -> expectationFailure $ check <> " in 60 seconds; events: " <> show ts
+    waitHeld :: AgentClient -> ConnId -> IO ()
+    waitHeld c conn =
+      timeout 30_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> expectationFailure "check 1: the forced takeover did not end in 30 seconds"
+      where
+        loop = do
+          ConnLease {holds} <- withTransaction (store $ agentEnv c) (`getConnLease` conn)
+          unless holds $ threadDelay 100000 >> loop
+    -- the client asks again while it waits (every 11 seconds)
+    askUntilLease :: AgentClient -> TVar [ATransmission] -> ConnId -> Int -> IO ()
+    askUntilLease c ev conn n = do
+      runRight_ $ requestConnection c 1 conn
+      timeout 11_000000 (atomically $ readTVar ev >>= checkSTM . any (isLease conn True)) >>= \case
+        Just () -> pure ()
+        Nothing
+          | n > 0 -> askUntilLease c ev conn (n - 1)
+          | otherwise -> expectationFailure "check 6: the third device did not get the connection after the keys were agreed"
+    sendTo :: AgentClient -> TVar [ATransmission] -> ConnId -> TVar [ATransmission] -> ConnId -> MsgBody -> String -> IO ()
+    sendTo from evFrom fromConn evTo toConn body check = do
+      (mId, _) <- runRight $ A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      waitEvt (check <> ": the message was not sent") evFrom $ \case
+        ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId
+        _ -> False
+      waitEvt (check <> ": the peer did not get the message") evTo $ \case
+        ("", c, AEvt SAEConn (Msg' _ _ body')) -> c == toConn && body' == body
+        _ -> False
+
+-- | E9vf2 (Lease.tla ProcessG req: rat # 0): a held connection without a ratchet is not given to a device that asks
+-- for it. Here the state is made in the store: held, RSOk and no ratchet, as an agent that stopped inside a forced
+-- takeover before E9vf2 left it. Before, the grant passed every guard and the device got a snapshot without a
+-- ratchet that it could not use.
+testGrantNoRatchet :: HasTestEnv => IO ()
+testGrantNoRatchet = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
+  (aId, bId) <- makeConnection a1 b
+  (d1, d2) <- makeConnection a1 a2
+  confirmDevices a1 d2 a2 d1
+  exchangeGreetings a1 bId b aId
+  liftIO $ withTransaction (store $ agentEnv a1) $ \db ->
+    DB.execute db "UPDATE ratchets SET ratchet_state = NULL WHERE conn_id = ?" (Only bId)
+  requestConnection a2 1 bId
+  liftIO $ threadDelay 3000000
+  -- check 1: the first device still holds the connection
+  ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+  log1 <- liftIO $ map logEvent <$> withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+  liftIO $ unless holds $ expectationFailure $ "check 1: the connection without a ratchet was given: log " <> show log1
+  -- check 2: the log says why
+  let noRatchet = \case
+        LLRefused why -> "no ratchet" `T.isInfixOf` why
+        _ -> False
+  liftIO $ unless (any noRatchet log1) $ expectationFailure $ "check 2: no refusal for the missing ratchet in the log: " <> show log1
 
 -- | What holds a forced takeover: the test makes it before the takeover starts (the first device, the peer, the
 -- second device, the connection of the first device to the peer, the connections of the two devices to each other,

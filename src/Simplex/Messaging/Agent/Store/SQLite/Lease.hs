@@ -22,6 +22,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deleteOrphanConnLeases,
     getNotHeldConnIds,
     connHasWork,
+    connHasRatchet,
     setDeviceConn,
     prepareDeviceConn,
     getDeviceConn,
@@ -479,6 +480,13 @@ connHasWork db connId = do
   ds :: [Only Int64] <- DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND failed = 0 LIMIT 1" (Only connId)
   cs :: [Only Int64] <- DB.query db "SELECT 1 FROM commands WHERE conn_id = ? AND failed = 0 LIMIT 1" (Only connId)
   pure $ not (null ds && null cs)
+
+-- | The connection has the state of its ratchet. A device that does not hold the connection has none
+-- (dropConnRatchet), and a device that took it by force has none until the keys are agreed with the peer (E9vf2).
+connHasRatchet :: DB.Connection -> ConnId -> IO Bool
+connHasRatchet db connId = do
+  rs :: [Only Int64] <- DB.query db "SELECT 1 FROM ratchets WHERE conn_id = ? AND ratchet_state IS NOT NULL LIMIT 1" (Only connId)
+  pure $ not $ null rs
 
 -- | Marks the connection as a connection to another device of the user.
 setDeviceConn :: DB.Connection -> ConnId -> Word16 -> IO ()
