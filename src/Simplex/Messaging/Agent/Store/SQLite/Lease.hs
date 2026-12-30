@@ -129,7 +129,8 @@ schemaMigrations =
     ("l20261226_lease_grant_sent", l20261226_lease_grant_sent, Just down_l20261226_lease_grant_sent),
     ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg),
     ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost),
-    ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth)
+    ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth),
+    ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -258,6 +259,51 @@ down_l20261229_device_rcv_auth :: Query
 down_l20261229_device_rcv_auth =
   [sql|
 ALTER TABLE device_conns DROP COLUMN rcv_auth;
+|]
+
+-- | E9vf1 (E8, F30): the parts of a grant received are kept by its chain (fe) too. Epochs are taken from each device's
+-- own view and the epoch of a device can go down to the start of a newer chain (processForcedNotice), so two grants of
+-- one device can have the same epoch in different chains; (fe, epoch) is unique for a device. Without fe in the key,
+-- the parts of an older grant that come late (a part that was lost and sent again, resendExpiredGrants) were mixed
+-- with the parts of the newer one. The rows of before keep fe = noEpoch: a grant of a chain that started with no
+-- forced takeover, the usual one, is completed by its next parts, and a grant of another chain whose parts were
+-- received in part before the upgrade is not completed (its connection is taken by force).
+l20261230_grant_parts_fe :: Query
+l20261230_grant_parts_fe =
+  [sql|
+CREATE TABLE lease_grant_parts_fe(
+  from_conn_id BLOB NOT NULL,
+  conn_id BLOB NOT NULL,
+  fe_n INTEGER NOT NULL,
+  fe_dev BLOB NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL,
+  part_no INTEGER NOT NULL,
+  part BLOB NOT NULL,
+  PRIMARY KEY (from_conn_id, conn_id, fe_n, fe_dev, epoch_n, epoch_dev, part_no)
+) STRICT, WITHOUT ROWID;
+INSERT INTO lease_grant_parts_fe (from_conn_id, conn_id, fe_n, fe_dev, epoch_n, epoch_dev, part_no, part)
+  SELECT from_conn_id, conn_id, 0, x'', epoch_n, epoch_dev, part_no, part FROM lease_grant_parts;
+DROP TABLE lease_grant_parts;
+ALTER TABLE lease_grant_parts_fe RENAME TO lease_grant_parts;
+|]
+
+down_l20261230_grant_parts_fe :: Query
+down_l20261230_grant_parts_fe =
+  [sql|
+CREATE TABLE lease_grant_parts_old(
+  from_conn_id BLOB NOT NULL,
+  conn_id BLOB NOT NULL,
+  epoch_n INTEGER NOT NULL,
+  epoch_dev BLOB NOT NULL,
+  part_no INTEGER NOT NULL,
+  part BLOB NOT NULL,
+  PRIMARY KEY (from_conn_id, conn_id, epoch_n, epoch_dev, part_no)
+) STRICT, WITHOUT ROWID;
+INSERT OR IGNORE INTO lease_grant_parts_old (from_conn_id, conn_id, epoch_n, epoch_dev, part_no, part)
+  SELECT from_conn_id, conn_id, epoch_n, epoch_dev, part_no, part FROM lease_grant_parts;
+DROP TABLE lease_grant_parts;
+ALTER TABLE lease_grant_parts_old RENAME TO lease_grant_parts;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -985,20 +1031,21 @@ deleteLeaseGrantTo :: DB.Connection -> ConnId -> ConnId -> IO ()
 deleteLeaseGrantTo db connId toConnId =
   DB.execute db "DELETE FROM lease_grants WHERE conn_id = ? AND to_conn_id = ?" (connId, toConnId)
 
-saveGrantPart :: DB.Connection -> ConnId -> ConnId -> Epoch -> Int -> ByteString -> IO ()
-saveGrantPart db fromConnId connId (Epoch en ed) partNo part =
+-- | A part of the grant with the epoch, of the chain fe (see l20261230_grant_parts_fe).
+saveGrantPart :: DB.Connection -> ConnId -> ConnId -> Epoch -> Epoch -> Int -> ByteString -> IO ()
+saveGrantPart db fromConnId connId (Epoch fen fed) (Epoch en ed) partNo part =
   DB.execute
     db
-    "INSERT OR REPLACE INTO lease_grant_parts (from_conn_id, conn_id, epoch_n, epoch_dev, part_no, part) VALUES (?,?,?,?,?,?)"
-    (fromConnId, connId, en, ed, partNo, part)
+    "INSERT OR REPLACE INTO lease_grant_parts (from_conn_id, conn_id, fe_n, fe_dev, epoch_n, epoch_dev, part_no, part) VALUES (?,?,?,?,?,?,?,?)"
+    (fromConnId, connId, fen, fed, en, ed, partNo, part)
 
--- | The parts of the grant received so far, in order.
-getGrantParts :: DB.Connection -> ConnId -> ConnId -> Epoch -> IO [(Int, ByteString)]
-getGrantParts db fromConnId connId (Epoch en ed) =
+-- | The parts of the grant with the epoch, of the chain fe, received so far, in order.
+getGrantParts :: DB.Connection -> ConnId -> ConnId -> Epoch -> Epoch -> IO [(Int, ByteString)]
+getGrantParts db fromConnId connId (Epoch fen fed) (Epoch en ed) =
   DB.query
     db
-    "SELECT part_no, part FROM lease_grant_parts WHERE from_conn_id = ? AND conn_id = ? AND epoch_n = ? AND epoch_dev = ? ORDER BY part_no"
-    (fromConnId, connId, en, ed)
+    "SELECT part_no, part FROM lease_grant_parts WHERE from_conn_id = ? AND conn_id = ? AND fe_n = ? AND fe_dev = ? AND epoch_n = ? AND epoch_dev = ? ORDER BY part_no"
+    (fromConnId, connId, fen, fed, en, ed)
 
 -- | Deletes the parts of this and of earlier grants of the connection from this device.
 deleteGrantParts :: DB.Connection -> ConnId -> ConnId -> IO ()

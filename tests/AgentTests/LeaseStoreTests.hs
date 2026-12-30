@@ -42,6 +42,7 @@ leaseStoreTests = around withDB $ do
     it "should give the device connections of one user only, and not of deleted connections" testUserDeviceConns
     it "should keep the notice of a forced takeover of a connection that the device does not have while its user is there" testLeaseNotices
     it "should compare a grant with the notice of a newer chain, not with the epoch of the lease of an older one" testLeaseBoundsChain
+    it "should keep apart the parts of two grants of a device with the same epoch in different chains" testGrantPartsChain
     it "should say where the parts of a grant are from the store" testLeaseGrantState
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
@@ -245,6 +246,35 @@ testLeaseBoundsChain opts = do
     -- check 4: no lease (the device never had the connection): the notice alone, as before
     setLeaseNotice db 1 "conn4" (Epoch 4 "c")
     bounds "check 4" "conn4" (Epoch 4 "c", Epoch 4 "c")
+  closeDBStore st
+
+-- E9vf1 (E8, F30): the epoch of a device can go down to the start of a newer chain, so one device can make two grants
+-- with the same epoch in different chains. Their parts are kept by the chain too: a part of the older grant that comes
+-- late (sent again) does not replace or complete the newer one.
+testGrantPartsChain :: DBOpts -> IO ()
+testGrantPartsChain opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    let e = Epoch 4 "d1"
+        feOld = noEpoch
+        feNew = Epoch 2 "d2"
+        parts :: String -> Epoch -> [(Int, ByteString)] -> IO ()
+        parts check fe expected = ((check,) <$> getGrantParts db "dev1" "conn1" fe e) `shouldReturn` (check, expected)
+    -- the newer grant (two parts) has its first part, and then the first part of the older one comes again
+    saveGrantPart db "dev1" "conn1" feNew e 0 "new 0"
+    saveGrantPart db "dev1" "conn1" feOld e 0 "old 0"
+    saveGrantPart db "dev1" "conn1" feOld e 1 "old 1"
+    -- check 1: the newer grant has its own first part only
+    parts "check 1" feNew [(0, "new 0")]
+    -- check 2: the older grant has its parts
+    parts "check 2" feOld [(0, "old 0"), (1, "old 1")]
+    saveGrantPart db "dev1" "conn1" feNew e 1 "new 1"
+    -- check 3: the newer grant is complete with its own parts
+    parts "check 3" feNew [(0, "new 0"), (1, "new 1")]
+    -- check 4: deleting the parts of the connection from the device deletes both
+    deleteGrantParts db "dev1" "conn1"
+    parts "check 4" feNew []
+    parts "check 4" feOld []
   closeDBStore st
 
 -- E9g2: an agent that starts reads from the store whether the parts of a grant wait in the delivery queue (they

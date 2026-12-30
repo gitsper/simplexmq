@@ -4223,8 +4223,8 @@ sendLeaseGrants c = \case
 acceptGrant :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> Epoch -> Int -> Int -> ByteString -> AM ()
 acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
   ps <- withStore' c $ \db -> do
-    saveGrantPart db deviceConnId connId epoch partNo part
-    getGrantParts db deviceConnId connId epoch
+    saveGrantPart db deviceConnId connId fe epoch partNo part
+    getGrantParts db deviceConnId connId fe epoch
   when (map fst ps == [0 .. parts - 1]) $ do
     accepted <- withConnLock c connId "acceptGrant" $ withStore c $ \db -> runExceptT $ do
       -- also what a notice of a forced takeover said before this device had the connection (for this user only)
