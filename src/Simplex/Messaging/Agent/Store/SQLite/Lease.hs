@@ -74,6 +74,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     deleteLeaseGrantTo,
     LeaseGrantState (..),
     getLeaseGrantState,
+    getLeaseGrantMsg,
     setLeaseGrantMsg,
     deleteLeaseGrantSent,
     deviceConnLive,
@@ -954,6 +955,15 @@ getLeaseGrantState db connId (Epoch en ed) =
         if null ds
           then if null ms then LGUnsent else LGSent
           else if any ((== 0) . fromOnly) ds then LGQueued msgId else LGUnsent
+
+-- | The message with the last part of the grant, when it was recorded (setLeaseGrantMsg).
+getLeaseGrantMsg :: DB.Connection -> ConnId -> Epoch -> IO (Maybe Int64)
+getLeaseGrantMsg db connId (Epoch en ed) =
+  msg <$> DB.query db "SELECT last_msg_id FROM lease_grants WHERE conn_id = ? AND epoch_n = ? AND epoch_dev = ?" (connId, en, ed)
+  where
+    msg = \case
+      Only (Just msgId) : _ -> Just msgId
+      _ -> Nothing
 
 -- | All parts of the grant are in the delivery queue; the message with the last part.
 setLeaseGrantMsg :: DB.Connection -> ConnId -> Epoch -> Int64 -> IO ()

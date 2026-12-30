@@ -122,6 +122,7 @@ module Simplex.Messaging.Agent.Client
     userDevicesListWait,
     clearFenceWindows,
     leaseFenceError,
+    sendNotTaken,
     confirmLeaseFence,
     agentClientStore,
     agentDRG,
@@ -409,6 +410,15 @@ data AgentClient = AgentClient
     -- that carries the grant has a later one). Not stored: a grant of an earlier run can be in the queue more than
     -- once, and how much of it was sent is not known. See withdrawGrant.
     leaseGrantsOwn :: TVar (Map ConnId (ConnId, Epoch, Int64)),
+    -- The grants (the connection and the epoch) of which the router may have taken a copy of the last part although
+    -- no answer said so: a try ended with an error that does not say that the router did not take it (a timeout, a
+    -- session that ended; see sendNotTaken). Such a grant is not taken back when its device connection is deleted:
+    -- the device may have it (E9vf7, reclaimGrants). Not stored: after a restart no grant of an earlier run is taken
+    -- back (leaseGrantsOwn).
+    leaseGrantsUnclear :: TVar (Set (ConnId, Epoch)),
+    -- For tests only, off by default (E9vf7): while it is True, the delivery of the last part of a grant stops after
+    -- the router took it and before the agent recorded that, as an agent that stopped at that point.
+    leaseTestStopAfterGrant :: TVar Bool,
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -617,6 +627,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseReqsProbes <- newTVarIO M.empty
   leaseGrantMsgs <- newTVarIO M.empty
   leaseGrantsOwn <- newTVarIO M.empty
+  leaseGrantsUnclear <- newTVarIO S.empty
+  leaseTestStopAfterGrant <- newTVarIO False
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -682,6 +694,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseReqsProbes,
         leaseGrantMsgs,
         leaseGrantsOwn,
+        leaseGrantsUnclear,
+        leaseTestStopAfterGrant,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
@@ -2378,6 +2392,18 @@ confirmLeaseFence c = do
 -- | The error of an operation that the closed fence did not allow. It is temporary: the operation is repeated.
 leaseFenceError :: SMPServer -> AgentErrorType
 leaseFenceError srv = BROKER (B.unpack $ strEncode srv) $ NETWORK $ NEConnectError "lease fence: the connections to the other devices are not confirmed"
+
+-- | The error of a try to send a message says that the router did not take the message in this try (E9vf7): it
+-- refused it (QUOTA, AUTH), no connection to the router was made (also the closed lease fence, leaseFenceError), or the
+-- message was not sent because this device does not hold the connection. After any other error (a timeout, a session
+-- that ended, an error of a proxy) the router may have it.
+sendNotTaken :: AgentErrorType -> Bool
+sendNotTaken = \case
+  SMP _ SMP.QUOTA -> True
+  SMP _ SMP.AUTH -> True
+  BROKER _ (NETWORK (NEConnectError _)) -> True
+  CONN NOT_HELD _ -> True
+  _ -> False
 
 getSubscriptions :: AgentClient -> IO (Set ConnId)
 getSubscriptions = readTVarIO . subscrConns
