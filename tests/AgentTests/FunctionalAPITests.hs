@@ -109,7 +109,7 @@ import Simplex.Messaging.Agent.Store.Common (DBStore (..), withTransaction)
 import Simplex.Messaging.Agent.Store.Interface
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Messaging.Agent.Store.Shared (MigrationConfig (..), MigrationConfirmation (..), MigrationError (..))
-import Simplex.Messaging.Client (pattern NRMInteractive, NetworkConfig (..), ProtocolClientConfig (..), TransportSessionMode (..), defaultClientConfig, defaultSMPClientConfig, getProtocolClient, sendSMPMessage)
+import Simplex.Messaging.Client (pattern NRMInteractive, NetworkConfig (..), NetworkTimeout (..), ProtocolClientConfig (..), TransportSessionMode (..), defaultClientConfig, defaultSMPClientConfig, getProtocolClient, sendSMPMessage)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..))
 import Simplex.Messaging.Crypto.Ratchet (InitialKeys (..), PQEncryption (..), PQSupport (..), pattern IKPQOff, pattern IKPQOn, pattern PQEncOff, pattern PQEncOn, pattern PQSupportOff, pattern PQSupportOn)
@@ -4560,7 +4560,7 @@ testFenceDeadSession ps@(t, ASType qsType _) =
 -- write: a holder suspended after its check could write after a forcer's Δ.
 testSendDeadlineLate :: HasTestEnv => IO ()
 testSendDeadlineLate =
-  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+  withAgent 1 aCfg lateServers testDB $ \a1 ->
     withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
       withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
         (aId, bId) <- runRight $ do
@@ -4609,7 +4609,7 @@ testSendDeadlineLate =
 testSendDeadlineFenceClosed :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
 testSendDeadlineFenceClosed ps@(t, ASType qsType _) =
   withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
-    withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 1 aCfg lateServers testDB $ \a1 ->
       withAgent 2 agentCfg initAgentServers {smp = userServers [testSMPServer2]} testDB2 $ \b ->
         withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
           (aId, bId, d2, mId) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
@@ -4691,6 +4691,12 @@ testSendDeadlineAbort ps@(t, ASType qsType _) =
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     proxyPort = testServerPort 7
     proxySrv = SMPServer testHost proxyPort testKeyHash
+
+-- | The servers of the agent whose send thread the knob holds for 3 s (leaseTestSendDelay): its response timeout is
+-- longer than that, so the send thread answers the late SEND (the test agents' timeout is 2 s, and a SEND whose
+-- answer timed out before the send thread got to it was not counted as late).
+lateServers :: HasTestEnv => InitialAgentServers
+lateServers = initAgentServers {netCfg = (netCfg initAgentServers) {tcpTimeout = NetworkTimeout 6000000 6000000}}
 
 -- | As checkEq, in IO and with the expected value first (for >>=)
 checkIs :: (HasCallStack, Eq a, Show a) => String -> a -> a -> Expectation
