@@ -3756,9 +3756,16 @@ confirmDevices a1 d2 a2 d1 = do
   A.prepareDeviceConnection a2 d1
   setDeviceConnection a1 d2
   setDeviceConnection a2 d1
-  get a1 =##> \case ("", c, A.SENT _ _) -> c == d2; _ -> False
-  get a2 =##> \case ("", c, A.SENT _ _) -> c == d1; _ -> False
+  confirmedSent a1 d2
+  confirmedSent a2 d1
   liftIO $ threadDelay 300000
+  where
+    -- the SENT of LMConfirmed; a QCONT of the device connection before it is skipped (a setup message that met the
+    -- full queue, as in fillMsgSent, with msgQueueQuota = 1); any other event fails
+    confirmedSent c deviceConnId =
+      get c >>= \case
+        ("", connId, QCONT) | connId == deviceConnId -> confirmedSent c deviceConnId
+        t -> pure t =##> \case ("", connId, A.SENT _ _) -> connId == deviceConnId; _ -> False
 
 testDeviceMessages :: HasTestEnv => IO ()
 testDeviceMessages = withAgentClients2 $ \a b -> runRight_ $ do
