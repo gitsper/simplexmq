@@ -7350,6 +7350,10 @@ testForcedOnDeviceRotation rn ps@(t, ASType qsType _) = do
             evs2 <- readTVarIO ev2
             checkEq "check 6: the holder read the new queue before the old one was finished" (rotLeases bId evs2) []
             holdsOn "check 6, the holder holds" bId [(a2, True)]
+            -- check 6b: the device that takes keeps its old send queue while QEND waits for the old router (it removes
+            -- it only when QEND was sent to it, AM_QEND_)
+            ss1 <- sndSwchStatuses' <$> getConnectionServers a1 d2
+            checkEq "check 6b: the old send queue of the device that takes" (sortOn show ss1) (sortOn show [Nothing, Just SSSendingQEND])
             -- the first router is back
             liftIO $ withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ do
               -- check 7: the holder reads the old queue to its end, then the new one, and stops at the notice
@@ -7376,7 +7380,17 @@ testForcedOnDeviceRotation rn ps@(t, ASType qsType _) = do
               lg1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
               lg2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
               checkEq "check 12, the lease log of the device that takes" (map logEvent lg1) [LLGranted, LLForcing, LLForced]
-              checkEq "check 12, the lease log of the holder" (map logEvent lg2) [LLAccepted, LLForcedAway]
+              -- the holder's log: the grant, then only the refusals of its fence (at least one: it tried to write
+              -- while fenced), then the takeover
+              let holderLog = map logEvent lg2
+                  fenceRefusal = \case LLRefused why -> "send fence" `T.isPrefixOf` why; _ -> False
+                  refusals = drop 1 $ take (length holderLog - 1) holderLog
+                  holderLogOk =
+                    take 1 holderLog == [LLAccepted]
+                      && take 1 (reverse holderLog) == [LLForcedAway]
+                      && length holderLog >= 3
+                      && all fenceRefusal refusals
+              unless holderLogOk $ liftIO $ expectationFailure $ "check 12, the lease log of the holder: " <> show holderLog
   where
     -- the next event that matches, within 30 seconds; the others are skipped (the setup, before the events are collected)
     getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
