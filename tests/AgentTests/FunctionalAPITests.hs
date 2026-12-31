@@ -152,7 +152,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch, reportMarker)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
 #endif
@@ -620,8 +620,10 @@ functionalAPITests ps = do
     it "should drop a SEND on a leased connection held past the send deadline and send it after checking the fence again" $ withSmpServer ps testSendDeadlineLate
     it "should not send a SEND held past the send deadline while the fence closed meanwhile" $ testSendDeadlineFenceClosed ps
     it "should abort the session of a SEND on a leased connection that is not answered within the send deadline, mark it dirty and send it again" $ testSendDeadlineAbort ps
-    it "should report a dirty connection after a forced takeover when it starts again, and the forcer should agree the keys once more" $ testLeaseReport RCDirty ps
+    it "should report a dirty connection during the wait of a forced takeover, and the forcer should agree the keys once more after the takeover's keys" $ testLeaseReport RCDirty ps
     it "should not report a clean connection after a forced takeover" $ testLeaseReport RCClean ps
+    it "should report a dirty connection to the forcer when another device relays the notice first" $ testLeaseReport RCRelayed ps
+    it "should report a dirty connection after a forced takeover when it starts again, and the forcer should agree the keys once more" $ testLeaseReport RCDirtyRestart ps
     it "should report a dirty connection that it gave away after a forced takeover" $ testLeaseReport RCDirtyGaveAway ps
     it "should mark a leased connection dirty when the router answered its SEND later than the send deadline" $ withSmpServer ps testSendDirtyLateAnswer
     it "should mark a held leased connection dirty when the agent starts with its SEND waiting" $ withSmpServer ps $ testSendDirtyAtStart ps
@@ -4699,27 +4701,28 @@ testSendDeadlineAbort ps@(t, ASType qsType _) =
     proxyPort = testServerPort 7
     proxySrv = SMPServer testHost proxyPort testKeyHash
 
--- | E9vf3b, R-REPORT (E8, task 322): the cases of the report. RCDirty: the device A whose leased SEND was aborted
--- (dirty) is stopped, C takes the connection by force, and A reads the notice when it starts again. RCClean: the same
--- with a SEND that the router answered at once. RCDirtyGaveAway: A gave the connection to B (cooperatively) after the
--- dirty SEND, and does not hold it when it reads the notice.
-data ReportCase = RCDirty | RCClean | RCDirtyGaveAway
+-- | E9vf3b, R-REPORT (E8, task 322 comments 942 and 944): the cases of the report. In all of them C had the connection
+-- once, A holds it and sends to the peer (dirty: its session to the peer's router is aborted, R-SEND-ABORT), and C takes
+-- it by force. RCDirty: A runs and reads the notice within C's wait, the main case: C keeps the report and acts on it
+-- once the takeover's keys are agreed. RCClean: the same with a SEND that the router answered at once. RCRelayed: as
+-- RCDirty, but B relays C's notice to A before C's own notice comes (C has no network then). RCDirtyRestart: A is
+-- stopped before the takeover and reads the notice when it starts again, after C holds. RCDirtyGaveAway: as
+-- RCDirtyRestart, and A gave the connection to B after the dirty SEND.
+data ReportCase = RCDirty | RCClean | RCRelayed | RCDirtyRestart | RCDirtyGaveAway
   deriving (Eq, Show)
 
--- | E9vf3b, R-REPORT (E8, task 322): a device whose SEND may reach the router late (here: its session was aborted, as
--- testSendDeadlineAbort) is dirty, and the mark is stored. It is stopped (suspended or killed), another device takes the
--- connection by force, and the dirty device reads the notice of the takeover when it starts again: it sends LMReport to
--- the forcer, which holds in the chain of the takeover and agrees the keys with the peer once more. The conversation
--- goes on without decryption errors. A clean device sends nothing; a dirty device that gave the connection away
--- cooperatively still reports (its late copy can come after the forcer's new keys). Before, the mark was in memory only
--- and nothing read it: the forcer agreed the keys once, and a late copy of the dirty device could land after that.
+-- | E9vf3b, R-REPORT: a device whose SEND may reach the router late is dirty, and the mark is stored. When it reads the
+-- notice of a forced takeover, it sends LMReport to all its devices; the forcer keeps it (also during its wait, before it
+-- holds) and agrees the keys with the peer once more after the takeover's keys are agreed. The conversation goes on
+-- without decryption errors. A clean device sends nothing. Before (a1ee985e), a report that came during the wait was
+-- dropped, and a report sent to the device of a relayed notice was lost.
 testLeaseReport :: (HasCallStack, HasTestEnv) => ReportCase -> (ASrvTransport, AStoreType) -> IO ()
 testLeaseReport rc ps@(t, ASType qsType _) =
   withSmpServer ps . withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
     withFreezingProxy proxyPort testPort2 $ \freeze ->
       withAgent 2 agentCfg initAgentServers {smp = userServers [proxySrv]} testDB2 $ \b ->
         withAgent 3 aCfg initAgentServers testDB3 $ \a2 ->
-          withAgent 4 aCfg initAgentServers (testPath db4) $ \a3 -> do
+          withAgent 4 aCfg {userOfflineDelay = 0} initAgentServers (testPath db4) $ \a3 -> do
             threads <- newTVarIO []
             let rpWatch c = do
                   q <- newTQueueIO
@@ -4729,8 +4732,8 @@ testLeaseReport rc ps@(t, ASType qsType _) =
                   pure (q, h)
             (`finally` (readTVarIO threads >>= mapM_ killThread)) $ do
               -- phase 1: A (the first agent) has the connection to the peer; C had it once; A sends
-              (aId, bId, d31, (qB, hB), (q2, _), (q3, h3)) <- withAgent 1 aCfg initAgentServers testDB $ \a1 -> do
-                (aId, bId, d31) <- runRight $ do
+              (aId, bId, d31, evB@(qB, _), (q2, _), ev3@(q3, _)) <- withAgent 1 aCfg initAgentServers testDB $ \a1 -> do
+                (aId, bId, d21, d31) <- runRight $ do
                   (aId, bId) <- makeConnection a1 b
                   (d21, d12) <- makeConnection a1 a2
                   (d31, d13) <- makeConnection a1 a3
@@ -4739,7 +4742,7 @@ testLeaseReport rc ps@(t, ASType qsType _) =
                   (d32, d23) <- makeConnection a2 a3
                   confirmDevices a2 d23 a3 d32
                   exchangeGreetings a1 bId b aId
-                  pure (aId, bId, d31)
+                  pure (aId, bId, d21, d31)
                 -- the events of every agent are read all the time: a queue of events holds 4
                 evB@(qB, _) <- rpWatch b
                 ev2@(q2, _) <- rpWatch a2
@@ -4763,62 +4766,104 @@ testLeaseReport rc ps@(t, ASType qsType _) =
                   -- check 3: A gives the connection to B, which sends; the mark of A stays
                   rpGive "check 3, to B" q1 (a2, q2) bId (b, qB) aId
                   rpDirty a1 bId >>= checkIs "check 3: the mark stays when the connection is given away" True
+                unless restarts $ do
+                  -- phase 2, A runs: C takes the connection by force (with no network for RCRelayed: its notices wait)
+                  when (rc == RCRelayed) $ setUserNetworkInfo a3 $ UserNetworkInfo UNNone False
+                  True <- runRight $ takeConnectionForced a3 1 bId
+                  ConnLease {fe = forced} <- rpLease a3 bId
+                  if rc == RCRelayed
+                    then do
+                      -- check 4: B relays C's notice to A (as deviceLeaseState does after the keys of their connection
+                      -- were agreed again) before C's own notice comes: A stops, reports to all its devices, and its
+                      -- mark is cleared; then C gets its network back
+                      _ <- runRight $ A.sendMessage a2 d21 PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMForced bId forced
+                      rpWait "check 4: A stops at the relayed notice" q1 $ leaseEvt bId False
+                      rpUntil "check 4: the mark of A is cleared" 10000000 $ not <$> rpDirty a1 bId
+                      setUserNetworkInfo a3 $ UserNetworkInfo UNOther True
+                    else rpWait "check 4: A stops" q1 $ leaseEvt bId False
+                  -- check 5: C keeps the report during its wait, before it holds (E8, comment 944)
+                  when (rc /= RCClean) $
+                    rpUntil "check 5: C kept the report during the wait" 15000000 $ (\(pending, ConnLease {holds}) -> pending && not holds) <$> rpPending a3 bId
+                  agreed <- rpTakeover b evB a3 ev3 aId bId
+                  rpAfter rc a1 a3 b evB ev3 aId bId agreed
                 pure (aId, bId, d31, evB, ev2, ev3)
-              -- phase 2: A is stopped; the user forgets it on C, and C takes the connection by force
-              runRight_ $ forgetDeviceConnection a3 d31
-              True <- runRight $ takeConnectionForced a3 1 bId
-              when (rc == RCDirtyGaveAway) $ rpWait "check 4: B stops" q2 $ leaseEvt bId False
-              rpWait "check 4: C holds" q3 $ leaseEvt bId True
-              rpWait "check 4: the peer agrees the keys with C" qB $ ratchetSyncP' aId RSOk
-              rpWait "check 4: C agrees the keys" q3 $ ratchetSyncP' bId RSOk
-              ConnLease {fe = forced} <- withTransaction (store $ agentEnv a3) (`getConnLease` bId)
-              agreed4 <- rpCount hB $ ratchetSyncP' aId RSOk
-              readTVarIO (leaseReportsResynced a3) >>= checkIs "check 4: no report yet" 0
-              -- phase 3: A starts again and reads the notice of the takeover
-              withAgent 1 aCfg initAgentServers testDB $ \a1 -> do
-                _ <- rpWatch a1
-                runRight_ $ subscribeAllConnections a1 False Nothing
-                -- check 5: A read the notice (the chain of the takeover is known on A), and does not hold
-                runRight_ $ void $ leaseWhen "check 5: A read the notice" a1 bId $ \ConnLease {fs} -> fs == forced
-                holdsOn' "check 5" bId [(a1, False), (a3, True)]
-                -- A subscribed the queue of the connection when it started, before it read the notice: C subscribes it
-                -- again (a device that comes back takes the subscription until it reads the notice)
-                runRight_ $ A.subscribeConnection a3 bId
-                if rc == RCClean
-                  then do
-                    -- check 6: a clean device sends no report: C agrees no keys
-                    threadDelay 5000000
-                    readTVarIO (leaseReportsResynced a3) >>= checkIs "check 6: no report of a clean device" 0
-                    rpCount hB (ratchetSyncP' aId RSOk) >>= checkIs "check 6: the peer agreed no keys again" agreed4
-                  else do
-                    -- check 6: A reported, C agreed the keys with the peer once more
-                    rpUntil "check 6: C agreed the keys once more after the report" 20000000 $ (== 1) <$> readTVarIO (leaseReportsResynced a3)
-                    rpWait "check 6: the peer agrees the keys with C again" qB $ ratchetSyncP' aId RSOk
-                    rpWait "check 6: C agrees the keys again" q3 $ ratchetSyncP' bId RSOk
-                    -- check 7: the extra agreement is in the lease log of C, and the mark of A is cleared
-                    log3 <- map logEvent <$> withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
-                    checkIs "check 7: the lease log of C" 1 (length $ filter (== LLReported) log3)
-                    rpDirty a1 bId >>= checkIs "check 7: the mark of A is cleared" False
-                    readTVarIO (leaseReportsResynced a3) >>= checkIs "check 7: one report" 1
-                -- check 8: the conversation goes on both ways, without decryption errors
-                (m8, _) <- runRight $ A.sendMessage a3 bId PQEncOn SMP.noMsgFlags "from C"
-                rpWait "check 8: C sent" q3 $ rpSentP bId m8
-                rpPeerGets "check 8" (b, qB) aId "from C"
-                (m8', _) <- runRight $ A.sendMessage b aId PQEncOn SMP.noMsgFlags "to C"
-                rpWait "check 8: the peer sent" qB $ rpSentP aId m8'
-                rpPeerGets "check 8, C" (a3, q3) bId "to C"
-                let cryptoErr cId = \case
-                      (_, c, AEvt SAEConn (ERR (AGENT (A_CRYPTO _)))) -> c == cId
-                      (_, c, AEvt SAEConn (RSYNC rss _ _)) -> c == cId && rss `elem` ([RSRequired, RSAllowed] :: [RatchetSyncState])
-                      _ -> False
-                rpCount hB (cryptoErr aId) >>= checkIs "check 8: decryption errors at the peer" 0
-                rpCount h3 (cryptoErr bId) >>= checkIs "check 8: decryption errors at C" 0
+              when restarts $ do
+                -- phase 2: A is stopped; the user forgets it on C, and C takes the connection by force
+                runRight_ $ forgetDeviceConnection a3 d31
+                True <- runRight $ takeConnectionForced a3 1 bId
+                when (rc == RCDirtyGaveAway) $ rpWait "check 4: B stops" q2 $ leaseEvt bId False
+                agreed <- rpTakeover b evB a3 ev3 aId bId
+                ConnLease {fe = forced} <- rpLease a3 bId
+                readTVarIO (leaseReportsResynced a3) >>= checkIs "check 4: no report yet" 0
+                -- phase 3: A starts again and reads the notice of the takeover
+                withAgent 1 aCfg initAgentServers testDB $ \a1 -> do
+                  _ <- rpWatch a1
+                  runRight_ $ subscribeAllConnections a1 False Nothing
+                  -- check 5: A read the notice (the chain of the takeover is known on A), and does not hold
+                  runRight_ $ void $ leaseWhen "check 5: A read the notice" a1 bId $ \ConnLease {fs} -> fs == forced
+                  runRight_ $ holdsOn "check 5" bId [(a1, False), (a3, True)]
+                  -- No subscription of C again: A must not subscribe the queue before it read the notice (E8, comment
+                  -- 944, point 2: outside the model). If it does, C does not get the peer's message in check 8.
+                  rpAfter rc a1 a3 b evB ev3 aId bId agreed
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     proxyPort = testServerPort 7
     proxySrv = SMPServer testHost proxyPort testKeyHash
     db4 = "smp-agent4-lease-report-" <> show rc <> ".test.protocol.db"
-    holdsOn' check connId expected = runRight_ $ holdsOn check connId expected
+    restarts = rc `elem` ([RCDirtyRestart, RCDirtyGaveAway] :: [ReportCase])
+
+-- | testLeaseReport: C holds after its wait, and the keys are agreed with the peer; the number of the agreements that
+-- the peer saw so far
+rpTakeover :: HasCallStack => AgentClient -> (TQueue ATransmission, TVar [ATransmission]) -> AgentClient -> (TQueue ATransmission, TVar [ATransmission]) -> ConnId -> ConnId -> IO Int
+rpTakeover _ (qB, hB) _ (q3, _) aId bId = do
+  rpWait "check 4: C holds" q3 $ leaseEvt bId True
+  rpWait "check 4: the peer agrees the keys with C" qB $ ratchetSyncP' aId RSOk
+  rpWait "check 4: C agrees the keys" q3 $ ratchetSyncP' bId RSOk
+  rpCount hB $ ratchetSyncP' aId RSOk
+
+-- | testLeaseReport, after A read the notice: the extra agreement (or none for a clean device), and the conversation
+rpAfter :: HasCallStack => ReportCase -> AgentClient -> AgentClient -> AgentClient -> (TQueue ATransmission, TVar [ATransmission]) -> (TQueue ATransmission, TVar [ATransmission]) -> ConnId -> ConnId -> Int -> IO ()
+rpAfter rc a1 a3 b (qB, hB) (q3, h3) aId bId agreed = do
+  if rc == RCClean
+    then do
+      -- check 6: a clean device sends no report: C keeps none and agrees no keys
+      threadDelay 5000000
+      readTVarIO (leaseReportsResynced a3) >>= checkIs "check 6: no report of a clean device" 0
+      rpCount hB (ratchetSyncP' aId RSOk) >>= checkIs "check 6: the peer agreed no keys again" agreed
+      fst <$> rpPending a3 bId >>= checkIs "check 6: no report kept" False
+    else do
+      -- check 6: C agreed the keys with the peer once more, after the takeover's agreement
+      rpUntil "check 6: C agreed the keys once more after the report" 30000000 $ (== 1) <$> readTVarIO (leaseReportsResynced a3)
+      rpWait "check 6: the peer agrees the keys with C again" qB $ ratchetSyncP' aId RSOk
+      rpWait "check 6: C agrees the keys again" q3 $ ratchetSyncP' bId RSOk
+      -- check 7: the extra agreement is in the lease log of C once, the kept report is cleared, the mark of A too
+      log3 <- map logEvent <$> withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+      checkIs "check 7: the lease log of C" 1 (length $ filter (== LLReported) log3)
+      fst <$> rpPending a3 bId >>= checkIs "check 7: the kept report is cleared" False
+      rpDirty a1 bId >>= checkIs "check 7: the mark of A is cleared" False
+      readTVarIO (leaseReportsResynced a3) >>= checkIs "check 7: one extra agreement" 1
+  -- check 8: the conversation goes on both ways, without decryption errors
+  (m8, _) <- runRight $ A.sendMessage a3 bId PQEncOn SMP.noMsgFlags "from C"
+  rpWait "check 8: C sent" q3 $ rpSentP bId m8
+  rpPeerGets "check 8" (b, qB) aId "from C"
+  (m8', _) <- runRight $ A.sendMessage b aId PQEncOn SMP.noMsgFlags "to C"
+  rpWait "check 8: the peer sent" qB $ rpSentP aId m8'
+  rpPeerGets "check 8, C (a restarted A may have taken the subscription of the queue)" (a3, q3) bId "to C"
+  rpCount hB (rpCryptoErr aId) >>= checkIs "check 8: decryption errors at the peer" 0
+  rpCount h3 (rpCryptoErr bId) >>= checkIs "check 8: decryption errors at C" 0
+
+rpCryptoErr :: ConnId -> ATransmission -> Bool
+rpCryptoErr connId = \case
+  (_, c, AEvt SAEConn (ERR (AGENT (A_CRYPTO _)))) -> c == connId
+  (_, c, AEvt SAEConn (RSYNC rss _ _)) -> c == connId && rss `elem` ([RSRequired, RSAllowed] :: [RatchetSyncState])
+  _ -> False
+
+rpLease :: AgentClient -> ConnId -> IO ConnLease
+rpLease c connId = withTransaction (store $ agentEnv c) (`getConnLease` connId)
+
+-- the kept report of the connection and its lease (R-REPORT, E9vf3b)
+rpPending :: AgentClient -> ConnId -> IO (Bool, ConnLease)
+rpPending c connId = withTransaction (store $ agentEnv c) $ \db -> (,) <$> getConnReportPending db connId <*> getConnLease db connId
 
 -- the store's mark of the connection (R-REPORT, E9vf3b)
 rpDirty :: AgentClient -> ConnId -> IO Bool

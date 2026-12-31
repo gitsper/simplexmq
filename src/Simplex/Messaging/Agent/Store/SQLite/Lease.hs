@@ -96,6 +96,8 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setConnSendDirty,
     getConnSendDirty,
     markPendingSendsDirty,
+    setConnReportPending,
+    getConnReportPending,
   )
 where
 
@@ -356,15 +358,21 @@ DROP TABLE lease_requests_sent;
 -- killed with a SEND in its socket or in a proxy, and that reads the notice of a forced takeover after it starts again.
 -- It is cleared when the device sends its report (LMReport). Per connection, not per epoch, and it stays when the
 -- connection is given away.
+-- report_pending (E8, task 322 comment 944): a report of another device came for the chain of the forced takeover that
+-- this connection is in here (fe = e), and the extra agreement of the keys was not started yet: it starts when this
+-- device holds the connection and its keys are agreed (RSOk), also after a restart. A report comes while the forcer
+-- still waits for its takeover to end, so it is kept, not acted on at once.
 l20270117_e9vf3b_send_dirty :: Query
 l20270117_e9vf3b_send_dirty =
   [sql|
 ALTER TABLE conn_leases ADD COLUMN send_dirty INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conn_leases ADD COLUMN report_pending INTEGER NOT NULL DEFAULT 0;
 |]
 
 down_l20270117_e9vf3b_send_dirty :: Query
 down_l20270117_e9vf3b_send_dirty =
   [sql|
+ALTER TABLE conn_leases DROP COLUMN report_pending;
 ALTER TABLE conn_leases DROP COLUMN send_dirty;
 |]
 
@@ -599,6 +607,18 @@ getConnSendDirty db connId = dirty <$> DB.query db "SELECT send_dirty FROM conn_
   where
     dirty = \case
       Only (BI d) : _ -> d
+      [] -> False
+
+-- | A report for the chain of the connection's forced takeover waits for the extra agreement of the keys (see
+-- l20270117_e9vf3b_send_dirty), or it was started. Only a connection with a lease row (its fe is a forced epoch).
+setConnReportPending :: DB.Connection -> ConnId -> Bool -> IO ()
+setConnReportPending db connId pending = DB.execute db "UPDATE conn_leases SET report_pending = ? WHERE conn_id = ?" (BI pending, connId)
+
+getConnReportPending :: DB.Connection -> ConnId -> IO Bool
+getConnReportPending db connId = pending <$> DB.query db "SELECT report_pending FROM conn_leases WHERE conn_id = ?" (Only connId)
+  where
+    pending = \case
+      Only (BI p) : _ -> p
       [] -> False
 
 -- | When the agent starts, before the deliveries resume (R-REPORT, case (c)): every connection that this device holds,

@@ -3420,6 +3420,9 @@ deviceHeard _ _ = pure ()
 loadLeaseRequests :: DBStore -> AgentClient -> IO ()
 loadLeaseRequests _ _ = pure ()
 
+leaseReportOnSync :: AgentClient -> ConnId -> AM ()
+leaseReportOnSync _ _ = pure ()
+
 markStartSendsDirty :: DBStore -> IO ()
 markStartSendsDirty _ = pure ()
 #else
@@ -4091,8 +4094,8 @@ stopHoldingQueues c connId rqs = do
 
 -- | A notice of a forced takeover from another device (R-TAKEOVER): the epoch and the chain are moved on, and a
 -- holder of an older forced chain stops holding (its ratchet is dropped: the device that forced agrees new keys).
--- The notice came by this device connection (under its lock): a dirty connection is reported to that device (R-REPORT,
--- E9vf3b).
+-- The notice came by this device connection (under its lock): a dirty connection is reported to the devices of the user
+-- (R-REPORT, E9vf3b).
 processForcedNotice :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> AM ()
 processForcedNotice c userId deviceConnId connId e = do
   cfg <- asks config
@@ -4119,13 +4122,16 @@ processForcedNotice c userId deviceConnId connId e = do
               createLeaseLog db connId LLForcedAway e
           -- R-REPORT (E9vf3b; E8, task 322, 4): a takeover that is not of an older chain (e > fe), also when this
           -- device does not hold the connection any more (it gave it away after a SEND that may still land, and that
-          -- copy can come after the forcer's new keys). The report is put into the queue of the device connection that
-          -- the notice came by, in this transaction and with the end of the mark, before the notice is acknowledged:
-          -- a crash neither loses it nor sends it twice. A device that is not dirty sends nothing.
+          -- copy can come after the forcer's new keys). The report is put into the queues of all confirmed device
+          -- connections of the user (E8, comment 944), in this transaction and with the end of the mark, before the
+          -- notice is acknowledged: a crash neither loses it nor sends it twice. Not only to the device that the notice
+          -- came by: a notice that another device relays (deviceLeaseState) can come before the forcer's own, and the
+          -- mark is gone then; and the forcer may have given the connection on in its chain. Only a device with fe = e
+          -- keeps it (processLeaseReport). A device that is not dirty sends nothing.
           report_ <-
             if e > fe
-              then ifM (getConnSendDirty db connId) (queueLeaseReport cfg db deviceConnId connId e) (pure Nothing)
-              else pure Nothing
+              then ifM (getConnSendDirty db connId) (queueLeaseReports cfg db userId deviceConnId connId e) (pure [])
+              else pure []
           pure (if stops then Just (heldRcvQueues conn_) else Nothing, report_)
         else do
           -- A device that does not have the connection yet (it gets its connections with grants) records the notice
@@ -4133,27 +4139,31 @@ processForcedNotice c userId deviceConnId connId e = do
           -- (acceptGrant). It has nothing to stop. The notice is kept for the user of the device that sent it, apart
           -- from the leases of the connections (E8, F9): no lease says "not held" for a connection that is not there.
           setLeaseNotice db userId connId e
-          pure (Nothing, Nothing)
+          pure (Nothing, [])
     forM_ stopped_ $ atomically . stopHoldingQueues c connId
     -- the report is in the store: a failure here leaves it to the delivery when the agent starts again
     forM_ report_ $ \r -> lift (submitSentMsg c r) >>= mapM_ (mapM_ (lift . enqueueSavedMessageB c . Identity) . snd)
 
--- | Stores the report of the dirty connection (LMReport) for the delivery to the device connection, and clears the
--- mark, in the transaction of the caller (processForcedNotice). When the report cannot be stored (the device
--- connection is not duplex, its ratchet is not agreed, or the store refused it), the mark stays and the next notice
--- of a newer chain tries again.
-queueLeaseReport :: AgentConfig -> DB.Connection -> ConnId -> ConnId -> Epoch -> IO (Maybe ((Either AgentErrorType (ConnData, NonEmpty SndQueue), Maybe PQEncryption, MsgFlags, ValueOrRef AMessage), InternalId, PQEncryption))
-queueLeaseReport cfg db deviceConnId connId e =
-  getConn db deviceConnId >>= \case
-    Right (SomeConn _ (DuplexConnection cData _ sqs)) | not (ratchetSyncSendProhibited cData) -> do
-      let req = Right (Right (cData, sqs), Nothing, SMP.noMsgFlags, VRValue Nothing (A_MSG $ smpEncode $ DMLease $ LMReport connId e))
-      (_, r) <- storeSentMsg db cfg IM.empty req
-      case r of
-        Right stored -> do
-          setConnSendDirty db connId False
-          pure $ Just stored
-        Left err -> Nothing <$ logError ("lease: the report of a dirty connection was not stored: " <> tshow err)
-    _ -> pure Nothing
+-- | Stores the report of the dirty connection (LMReport) for the delivery to every confirmed device connection of the
+-- user and to the one that the notice came by, and clears the mark when at least one is stored, in the transaction of
+-- the caller (processForcedNotice). Only the lock of the device connection that the notice came by is held: the
+-- message IDs, the hash chain and the ratchet of each device connection are read and written in this transaction, so
+-- it is atomic with other sends, as a lease message sent by the client. When none can be stored (no duplex device
+-- connection with agreed keys, or the store refused it), the mark stays and the next notice of a newer chain tries again.
+queueLeaseReports :: AgentConfig -> DB.Connection -> UserId -> ConnId -> ConnId -> Epoch -> IO [((Either AgentErrorType (ConnData, NonEmpty SndQueue), Maybe PQEncryption, MsgFlags, ValueOrRef AMessage), InternalId, PQEncryption)]
+queueLeaseReports cfg db userId fromConnId connId e = do
+  confirmed <- getUserDeviceConnsConfirmed db userId
+  stored <- fmap catMaybes . forM (S.toList $ S.fromList $ fromConnId : confirmed) $ \deviceConnId ->
+    getConn db deviceConnId >>= \case
+      Right (SomeConn _ (DuplexConnection cData _ sqs)) | not (ratchetSyncSendProhibited cData) -> do
+        let req = Right (Right (cData, sqs), Nothing, SMP.noMsgFlags, VRValue Nothing (A_MSG $ smpEncode $ DMLease $ LMReport connId e))
+        (_, r) <- storeSentMsg db cfg IM.empty req
+        case r of
+          Right sent -> pure $ Just sent
+          Left err -> Nothing <$ logError ("lease: the report of a dirty connection was not stored: " <> tshow err)
+      _ -> pure Nothing
+  unless (null stored) $ setConnSendDirty db connId False
+  pure stored
 
 -- | The messages from other devices that the client did not acknowledge: the agent acknowledged them to the router
 -- when it stored them (processSMP), so the router does not deliver them again. In order, before the queues are
@@ -4286,28 +4296,56 @@ processLeaseMsg c deviceConn leaseMsg =
       _ -> False
     ConnData {connId = deviceConnId, userId} = toConnData deviceConn
 
--- | R-REPORT, the forcer's step (E9vf3b; E8, task 322, 5): when this device holds the connection in the chain of the
--- forced takeover with this epoch (fe = e), it agrees the keys with the peer once more, as the takeover did
--- (synchronizeRatchet' with force). When the agreement of the takeover, or of an earlier report, has not finished
--- (RSStarted, RSAgreed: the model's needsync), nothing more is done: that agreement comes after the late SEND from the
--- peer's view anyway. Otherwise the report is ignored: this device does not hold the connection, or holds it in another
--- chain. Each report counts on its own (the late SEND of a second device can land after the first extra agreement), and
--- each extra agreement is in the lease log (LLReported), so that the user can explain a second "re-negotiated" item at
--- the peer. A report that comes while the takeover still waits (before this device holds) is ignored, for the same
--- reason as during an agreement. When the agreement fails to start, the processing fails, and the report is
--- processed again (it is not acknowledged).
+-- | R-REPORT, the forcer's step (E9vf3b; E8, task 322, 5, as changed in comment 944): a report for the chain of the
+-- forced takeover that this device's lease is in (fe = e) is kept (report_pending), in the transaction that processes
+-- it, before it is acknowledged. That covers the device that holds the connection in that chain and the forcer whose
+-- takeover still waits (it does not hold yet, fe = e): an online device reads the notice within the wait, so its
+-- report comes then, and the late copy that it reports can land after the takeover's keys (it is in a proxy, a SOCKS
+-- circuit or a suspended socket). Any other report is ignored. The kept report is acted on (leaseReportResync) at
+-- once when this device holds with agreed keys, or when the keys of the connection are agreed (leaseReportOnSync).
 processLeaseReport :: AgentClient -> ConnId -> Epoch -> AM ()
-processLeaseReport c connId e = do
-  resync <- withConnLock c connId "leaseReport" $ withStore' c $ \db -> do
-    ConnLease {holds, fe} <- getConnLease db connId
-    getConn db connId >>= \case
-      Right (SomeConn _ (DuplexConnection ConnData {ratchetSyncState} _ _))
-        | holds && fe == e && e /= noEpoch -> pure $ ratchetSyncState `notElem` ([RSStarted, RSAgreed] :: [RatchetSyncState])
-      _ -> pure False
-  when resync $ do
-    void $ synchronizeRatchet' c connId PQSupportOn True
-    withStore' c $ \db -> createLeaseLog db connId LLReported e
-    atomically $ modifyTVar' (leaseReportsResynced c) (+ 1)
+processLeaseReport c connId e = withConnLock c connId "leaseReport" $ do
+  kept <- withStore' c $ \db -> do
+    ConnLease {fe} <- getConnLease db connId
+    let keep = fe == e && e /= noEpoch
+    when keep $ setConnReportPending db connId True
+    pure keep
+  when kept $ leaseReportResync c connId
+
+-- | The kept report of the connection is acted on when this device holds it and its keys are agreed (RSOk): one more
+-- forced agreement of the keys with the peer, as the takeover's (take_ in finishForce), started in one transaction
+-- with the end of report_pending and the lease log entry (LLReported), so that a crash neither loses it nor starts it
+-- twice (the ratchet key waits for its delivery). Several reports before that make one agreement; a report after it
+-- makes another. Under the lock of the connection (the caller has it).
+leaseReportResync :: AgentClient -> ConnId -> AM ()
+leaseReportResync c connId =
+  whenM (withStore' c (`getConnReportPending` connId)) $ do
+    AgentConfig {e2eEncryptVRange, smpAgentVRange} <- asks config
+    g <- asks random
+    (pks, e2eParams) <- liftIO $ CR.generateRcvE2EParams @'C.X448 g (maxVersion e2eEncryptVRange) PQSupportOn
+    rk_ <- withStore c $ \db -> runExceptT $ do
+      ConnLease {holds, fe} <- liftIO $ getConnLease db connId
+      pending <- liftIO $ getConnReportPending db connId
+      ExceptT (getConn db connId) >>= \case
+        SomeConn _ (DuplexConnection cData@ConnData {pqSupport, ratchetSyncState = RSOk} _ sqs)
+          | pending && holds && fe /= noEpoch -> do
+              msgId <- storeRatchetKey db (L.head sqs) (maxVersion smpAgentVRange) e2eParams Nothing
+              liftIO $ do
+                when (pqSupport /= PQSupportOn) $ setConnPQSupport db connId PQSupportOn
+                setConnRatchetSync db connId RSStarted
+                setRatchetX3dhKeys db connId pks
+                setConnReportPending db connId False
+                createLeaseLog db connId LLReported fe
+              pure $ Just (cData {pqSupport = PQSupportOn} :: ConnData, sqs, msgId)
+        _ -> pure Nothing
+    forM_ rk_ $ \(cData, sqs, msgId) -> do
+      lift $ enqueueRatchetKeyMsgs c cData sqs msgId
+      atomically $ modifyTVar' (leaseReportsResynced c) (+ 1)
+
+-- | The keys of the connection were agreed (RSOk), under its lock (processSMP): a kept report is acted on now. A failure
+-- leaves the report kept, for the next report or the next agreement.
+leaseReportOnSync :: AgentClient -> ConnId -> AM ()
+leaseReportOnSync c connId = void $ tryAllErrors $ leaseReportResync c connId
 
 -- | The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
 -- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
@@ -5517,6 +5555,8 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                       _ -> pure ()
                                     notify $ RSYNC RSOk Nothing cStats
                                     withStore' c $ \db -> setConnRatchetSync db connId RSOk
+                                    -- R-REPORT (E9vf3b): a report kept while the keys were agreed is acted on now
+                                    leaseReportOnSync c connId
                                     pure conn''
                                 | otherwise = pure conn'
                           Right Nothing -> prohibited "msg: bad agent msg" >> ack

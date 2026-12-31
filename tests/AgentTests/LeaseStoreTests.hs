@@ -414,6 +414,15 @@ testSendDirty opts = do
     getConnSendDirty db "conn2" >>= expect "check 5: the other mark stays" True
     ConnLease {holds, epoch} <- getConnLease db "conn1"
     expect "check 5: the lease is kept" (True, Epoch 3 "dev") (holds, epoch)
+    -- check 6: a kept report (report_pending) is apart from the mark, and kept by setConnLease
+    getConnReportPending db "conn1" >>= expect "check 6: no report kept" False
+    setConnReportPending db "conn1" True
+    lease' <- getConnLease db "conn1"
+    setConnLease db "conn1" lease'
+    getConnReportPending db "conn1" >>= expect "check 6: kept" True
+    getConnSendDirty db "conn1" >>= expect "check 6: the mark is apart" False
+    setConnReportPending db "conn1" False
+    getConnReportPending db "conn1" >>= expect "check 6: cleared" False
   closeDBStore st'
   where
     expect :: (Eq a, Show a) => String -> a -> a -> IO ()
