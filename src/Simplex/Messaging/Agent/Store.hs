@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveAnyClass #-}
@@ -109,6 +110,9 @@ import Simplex.Messaging.Agent.Store.Entity
 import Simplex.Messaging.Agent.Store.Interface (createDBStore)
 import Simplex.Messaging.Agent.Store.Migrations.App (appMigrations)
 import Simplex.Messaging.Agent.Store.Shared (MigrationConfig (..), MigrationError (..))
+#if !defined(dbPostgres)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (leaseMigrations, migrateLeaseSchema)
+#endif
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.Ratchet (MsgEncryptKeyX448, PQEncryption, PQSupport, RatchetX448)
 import Simplex.Messaging.Encoding.String
@@ -130,7 +134,13 @@ import qualified Simplex.Messaging.Protocol as SMP
 import Simplex.Messaging.Util (AnyError (..), bshow)
 
 createStore :: DBOpts -> MigrationConfig -> IO (Either MigrationError DBStore)
+#if defined(dbPostgres)
 createStore dbOpts = createDBStore dbOpts appMigrations
+#else
+createStore dbOpts cfg =
+  createDBStore dbOpts appMigrations cfg
+    >>= either (pure . Left) (migrateLeaseSchema dbOpts cfg leaseMigrations)
+#endif
 
 -- * Queue types
 

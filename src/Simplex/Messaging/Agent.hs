@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DuplicateRecordFields #-}
@@ -106,6 +107,27 @@ module Simplex.Messaging.Agent
     switchConnection,
     abortConnectionSwitch,
     synchronizeRatchet,
+#if !defined(dbPostgres)
+    exportConnection,
+    importConnection,
+    prepareDeviceConnection,
+    setDeviceConnection,
+    sendDeviceMessage,
+    requestConnection,
+    takeConnectionForced,
+    forgetDeviceConnection,
+    setLeaseUserLeft,
+    sendDeviceRemoved,
+    getConnsGrantedTo,
+    abandonConnections,
+    connectionLeases,
+    getSentMsgIdsAfter,
+    watchSentMsgs,
+    releaseConnections,
+    keepConnection,
+    connectionHasWork,
+    resumeLeaseGrants,
+#endif
     suspendConnection,
     deleteConnection,
     deleteConnections,
@@ -185,7 +207,7 @@ import Data.Functor.Identity
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IM
-import Data.List (find, sortOn)
+import Data.List (find, partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
@@ -214,6 +236,12 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, fenceSendDeadline, getFenceTime)
+import Simplex.Messaging.Agent.Lease.Protocol
+#if !defined(dbPostgres)
+import Simplex.Messaging.Agent.Store.SQLite.Lease
+import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (..), dropConnRatchet, exportConnSnapshot, importConnSnapshot)
+#endif
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Messaging.Agent.Store.Entity
 import Simplex.Messaging.Agent.Store.Interface (closeDBStore, execSQL, getCurrentMigrations)
@@ -294,19 +322,24 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
       currentTs <- liftIO getCurrentTime
       notices <- liftIO $ withTransaction store (`getClientNotices` presetServers) `catchOwn'` \_ -> pure []
       c@AgentClient {acThread} <- liftIO . newAgentClient clientId initServers currentTs notices =<< ask
+      liftIO $ loadLeaseRequests store c
+      -- before any delivery worker starts (R-REPORT, E9vf3b)
+      liftIO $ markStartSendsDirty store
       t <- runAgentThreads c `forkFinally` const (liftIO $ disconnectAgentClient c)
       atomically . writeTVar acThread . Just =<< mkWeakThreadId t
       pure c
     checkServers protocol srvs =
       forM_ (M.assocs srvs) $ \(userId, srvs') -> checkUserServers ("getSMPAgentClient " <> protocol <> " " <> tshow userId) srvs'
     runAgentThreads c
-      | backgroundMode = run c "subscriber" $ subscriber c
+      | backgroundMode = raceAny_ [run c "subscriber" $ subscriber c, run c "leaseNotifier" $ leaseNotifier c]
       | otherwise = do
           restoreServersStats c
           raceAny_
             [ run c "subscriber" $ subscriber c,
               run c "runNtfSupervisor" $ runNtfSupervisor c,
               run c "cleanupManager" $ cleanupManager c,
+              run c "leaseFenceMonitor" $ leaseFenceMonitor c,
+              run c "leaseNotifier" $ leaseNotifier c,
               run c "logServersStats" $ logServersStats c
             ]
             `E.finally` saveServersStats c
@@ -682,6 +715,140 @@ synchronizeRatchet :: AgentClient -> ConnId -> PQSupport -> Bool -> AE Connectio
 synchronizeRatchet c = withAgentEnv c .:. synchronizeRatchet' c
 {-# INLINE synchronizeRatchet #-}
 
+#if !defined(dbPostgres)
+-- | Gives the connection to another device of the user: returns its snapshot and stops holding it.
+-- The connection and its queues stay in the database, without the ratchet.
+exportConnection :: AgentClient -> ConnId -> AE ConnSnapshot
+exportConnection c = withAgentEnv c . exportConnection' c
+{-# INLINE exportConnection #-}
+
+-- | Takes the connection from another device of the user and subscribes to it.
+importConnection :: AgentClient -> UserId -> ConnSnapshot -> AE ()
+importConnection c = withAgentEnv c .: importConnection' c
+{-# INLINE importConnection #-}
+
+-- | Marks the connection as a connection to a device that the user did not confirm yet: its messages are
+-- device messages and it is never given away, but its lease messages are ignored and it gets none.
+-- To be called before the connection can receive messages (when it is created or joined).
+prepareDeviceConnection :: AgentClient -> ConnId -> AE ()
+prepareDeviceConnection c = withAgentEnv c . prepareDeviceConnection' c
+{-# INLINE prepareDeviceConnection #-}
+
+-- | Marks the connection as a connection to another device of the user, that the user confirmed.
+-- Such a connection is never given away, its messages are device messages, and the device takes part in the leases.
+setDeviceConnection :: AgentClient -> ConnId -> AE ()
+setDeviceConnection c = withAgentEnv c . setDeviceConnection' c
+{-# INLINE setDeviceConnection #-}
+
+-- | Sends the message of the client to another device of the user.
+sendDeviceMessage :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AE (AgentMsgId, PQEncryption)
+sendDeviceMessage c = withAgentEnv c .:. sendDeviceMessage' c
+{-# INLINE sendDeviceMessage #-}
+
+-- | Asks the other devices of the user for the connection. The device that holds it gives it when it can
+-- (LEASE True event); the request is not repeated and can remain without an answer.
+requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
+requestConnection c userId = withAgentEnv c . requestConnection' c userId
+{-# INLINE requestConnection #-}
+
+-- | Takes a connection that another device of the user has, without that device: for a device that the user
+-- removed from the profile without asking it (it is lost, or does not answer). This device does not have the
+-- state of the connection that the other device has: it subscribes to the queues with the keys that all devices
+-- have, and agrees new keys of the ratchet with the peer (as for a connection with broken encryption); the peer
+-- sees it as such. Messages that the other device received and did not give are not on this device.
+-- R-TAKEOVER (E8): a notice of the takeover (LMForced, with the new epoch) goes to every device of the user,
+-- forgotten ones too, and this device holds, subscribes and agrees the keys only when the routers accepted the
+-- notices and the fence interval passed after that (with its grace and the clock tolerance). A device that holds
+-- the connection then has read the notice and stopped, or its fence is closed (R-FENCE). Until then the connection
+-- is not held here. A takeover that did not end when the agent stopped goes on when it starts (resumeLeaseGrants).
+-- Returns False when this device has the connection already; True when the takeover started (the LEASE event
+-- comes when it ends).
+takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
+takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
+
+-- | The device of this connection was removed from the profile, by this device or by another one: it is not asked
+-- for connections and gets none (its requests are ignored), but its connection stays until it says that it left,
+-- so that its notices of forced takeovers are read and it gets the notices of this device (E8 e9a30: a queue that is
+-- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
+forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
+forgetDeviceConnection c connId = withAgentEnv c $ do
+  withStore' c (`setDeviceConnForgotten` connId)
+  -- E9vf4: the forget is the user's sign that the device is gone, so a notice that its router refused with AUTH
+  -- counts as read now (authNoticeWaits in runSmpQueueMsgDelivery). Its delivery tries again at once, not after the
+  -- slow retry interval: a forced takeover or a removal that waits for it ends.
+  withStore' c (`getConn` connId) >>= \case
+    Right (SomeConn _ (DuplexConnection _ _ sqs)) ->
+      atomically $ forM_ sqs $ \sq ->
+        TM.lookup (qAddress sq) (smpDeliveryWorkers c) >>= mapM_ (\(_, retryLock) -> tryPutTMVar retryLock ())
+    _ -> pure ()
+
+-- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
+-- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
+-- fenced).
+-- | This device removes the device of this connection from the profile (or forgets it): the removal goes as a lease
+-- message, so that its agent processes it before it acknowledges it, whatever its client does (E8, #199 comment 513).
+sendDeviceRemoved :: AgentClient -> ConnId -> AE ()
+sendDeviceRemoved c deviceConnId = withAgentEnv c . void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMRemoved
+
+setLeaseUserLeft :: AgentClient -> UserId -> Bool -> AE ()
+setLeaseUserLeft c userId left = withAgentEnv c $ withStore' c $ \db -> setUserLeft db userId left
+
+-- | The connections that this device gave to the device of this connection and does not have: when that device
+-- leaves, what it did not give back or abandon is taken by force (a grant that came after it left was refused).
+getConnsGrantedTo :: AgentClient -> ConnId -> AE [ConnId]
+getConnsGrantedTo c deviceConnId = withAgentEnv c $ withStore' c (`getGrantedTo` deviceConnId)
+
+-- | This device leaves the profile and could not give these connections: it stops holding them without giving
+-- them (it must not send on them any more: another device takes them by force). The client passes what it still
+-- holds after giving what it could. The forced takeovers of this device for the user that did not end stop too
+-- (a device that left must not hold after its takeover ends). Returns all connections that this device left.
+abandonConnections :: AgentClient -> UserId -> [ConnId] -> AE [ConnId]
+abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
+
+-- | The connections of the user that were given or taken, and whether this device holds them. The client learns
+-- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
+connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
+connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
+
+-- | The messages of the client (A_MSG) that the agent of this device took for the connection since the client began
+-- to watch it (watchSentMsgs), with a number after this one, in their order. A client that was stopped after
+-- sendMessage returned and before it recorded the number of the message asks, and does not send the message again
+-- (E9d2). Only what this agent took: the messages that another device sent come with the connection too.
+getSentMsgIdsAfter :: AgentClient -> ConnId -> AgentMsgId -> AE [AgentMsgId]
+getSentMsgIdsAfter c connId afterId = withAgentEnv c $ withStore' c $ \db -> getSndTakenAfter db connId afterId
+
+-- | The client begins to watch the messages that the agent takes for the connection (True: what was recorded is
+-- forgotten first), or stops (False).
+watchSentMsgs :: AgentClient -> ConnId -> Bool -> AE ()
+watchSentMsgs c connId watch = withAgentEnv c $ withStore' c $ \db -> watchSndTaken db connId watch
+{-# INLINE takeConnectionForced #-}
+
+-- | Gives the connections that this device holds to another device of the user that did not ask for them
+-- (R-SLEEP, R-BG, R-QUIT: the device stops and gives its conversations to the main device).
+-- Returns the connections that were given: a connection with messages to deliver, or with the fence closed, stays.
+releaseConnections :: AgentClient -> ConnId -> [ConnId] -> AE [ConnId]
+releaseConnections c deviceConnId = withAgentEnv c . releaseConnections' c deviceConnId
+{-# INLINE releaseConnections #-}
+
+-- | While it is kept, this device does not give the connection to another device of the user, asked or not:
+-- the other device asks again, as it does while this device has messages to send. For the time of a call:
+-- its signalling has to reach the device that has the call. A holder is free to delay a grant; this is not stored.
+keepConnection :: AgentClient -> ConnId -> Bool -> IO ()
+keepConnection c connId keep = atomically $ modifyTVar' (leaseKept c) $ (if keep then S.insert else S.delete) connId
+
+-- | Whether the connection has messages that are not sent to the router yet, or commands that are not done:
+-- before a device leaves a profile, the grants it made have to be sent to the other device.
+connectionHasWork :: AgentClient -> ConnId -> AE Bool
+connectionHasWork c connId = withAgentEnv c $ do
+  grants <- withStore' c (`getLeaseGrants` connId)
+  (not (null grants) ||) <$> withStore' c (`connHasWork` connId)
+
+-- | Sends the grants that were made but not sent before the agent stopped.
+resumeLeaseGrants :: AgentClient -> AE ()
+resumeLeaseGrants c = withAgentEnv c $ resumeLeaseGrants' c
+{-# INLINE resumeLeaseGrants #-}
+#endif
+
 -- | Suspend SMP agent connection (OFF command)
 suspendConnection :: AgentClient -> NetworkRequestMode -> ConnId -> AE ()
 suspendConnection c = withAgentEnv c .: suspendConnection' c
@@ -917,8 +1084,19 @@ createUser' c useService smp xftp = do
 deleteUser' :: AgentClient -> UserId -> Bool -> AM ()
 deleteUser' c@AgentClient {smpServersStats, xftpServersStats} userId delSMPQueues = do
   if delSMPQueues
-    then withStore c (`setUserDeleted` userId) >>= deleteConnectionsAsync_ delUser c False
-    else withStore c (`deleteUserRecord` userId)
+    then do
+      connIds <- withStore c (`setUserDeleted` userId)
+      -- The connections that another device of the user has now are not deleted at the routers: they are the
+      -- conversations of the profile on that device. This device forgets them.
+      notHeld <- withStore' c getNotHeldConns
+      let (gone, own) = partition (`S.member` notHeld) connIds
+      withStore' c $ \db -> forM_ gone $ deleteConnRecord db
+      deleteConnectionsAsync_ delUser c False own
+      withStore' c deleteOrphanLeases
+    else do
+      withStore c (`deleteUserRecord` userId)
+      -- the lease records of the connections of the user: they are not removed with the connections
+      withStore' c deleteOrphanLeases
   atomically $ TM.delete userId $ smpServers c
   atomically $ TM.delete userId $ xftpServers c
   atomically $ TM.delete userId $ useClientServices c
@@ -1000,7 +1178,7 @@ acceptContactAsync' c corrId connId enableNtfs invId ownConnInfo pqSupport subMo
 
 ackMessageAsync' :: AgentClient -> ACorrId -> ConnId -> AgentMsgId -> Maybe MsgReceiptInfo -> AM ()
 ackMessageAsync' c corrId connId msgId rcptInfo_ = do
-  SomeConn cType _ <- withStore c (`getConn` connId)
+  SomeConn cType _ <- getHeldConn c connId "ackMessageAsync"
   case cType of
     SCDuplex -> enqueueAck
     SCRcv -> enqueueAck
@@ -1044,11 +1222,12 @@ deleteConnectionsAsync_ onSuccess c waitDelivery connIds = case connIds of
 switchConnectionAsync' :: AgentClient -> ACorrId -> ConnId -> AM ConnectionStats
 switchConnectionAsync' c corrId connId =
   withConnLock c connId "switchConnectionAsync" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "switchConnectionAsync" >>= \case
       SomeConn _ (DuplexConnection cData rqs@(rq :| _rqs) sqs)
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnectionAsync: already switching"
         | otherwise -> do
             when (ratchetSyncSendProhibited cData) $ throwE $ CMD PROHIBITED "switchConnectionAsync: send prohibited"
+            checkDeviceRotation c cData
             rq1 <- withStore' c $ \db -> setRcvSwitchStatus db rq $ Just RSSwitchStarted
             enqueueCommand c corrId connId Nothing $ AClientCommand SWCH
             let rqs' = updatedQs rq1 rqs
@@ -1906,7 +2085,12 @@ type QCmdResult = (QueueStatus, Either AgentErrorType ())
 
 subscribeConnections' :: AgentClient -> [ConnId] -> AM (Map ConnId (Either AgentErrorType ()))
 subscribeConnections' _ [] = pure M.empty
-subscribeConnections' c connIds = subscribeConnections_ c . zip connIds =<< withStore' c (`getConnSubs` connIds)
+subscribeConnections' c connIds = do
+  notHeld <- withStore' c getNotHeldConns
+  let (notHeldIds, heldIds) = partition (`S.member` notHeld) connIds
+      refused = M.fromList $ map (,Left $ CONN NOT_HELD "subscribeConnections") notHeldIds
+  rs <- if null heldIds then pure M.empty else subscribeConnections_ c . zip heldIds =<< withStore' c (`getConnSubs` heldIds)
+  pure $ rs `M.union` refused
 
 subscribeConnections_ :: AgentClient -> [(ConnId, Either StoreError SomeConnSub)] -> AM (Map ConnId (Either AgentErrorType ()))
 subscribeConnections_ c conns = do
@@ -1991,6 +2175,8 @@ subscribeConnections_ c conns = do
 
 subscribeAllConnections' :: AgentClient -> Bool -> Maybe UserId -> AM ()
 subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
+  -- before the subscriptions: they come before the messages that the router delivers now
+  redeliverDeviceMsgs c
   userSrvs <- withStore' c (`getSubscriptionServers` onlyNeeded)
   unless (null userSrvs) $ do
     batchSize <- asks $ subsBatchSize . config
@@ -2012,6 +2198,8 @@ subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
     withStore' c unsetQueuesToSubscribe
   resumeAllDelivery
   resumeAllCommands c
+  -- grants made and not sent before the agent stopped
+  resumeLeaseGrants' c
   where
     handleErr = (`catchAllErrors` \e -> notifySub' c "" (ERR e) >> throwE e)
     getService :: DB.Connection -> Map UserId Bool -> (UserId, SMPServer) -> IO ((UserId, SMPServer), Maybe ServiceSub)
@@ -2048,7 +2236,8 @@ subscribeAllConnections' c onlyNeeded activeUserId_ = handleErr $ do
         loop !n cursor_ = do
           qs <- withStore' c $ \db -> getUserServerRcvQueueSubs db userId srv onlyNeeded hasService batchSize cursor_
           if null qs then pure n else do
-            lift $ subscribe qs
+            notHeld <- withStore' c getNotHeldConns
+            lift $ subscribe $ filter (\RcvQueueSub {connId} -> connId `S.notMember` notHeld) qs
             let n' = n + length qs
                 lastRcvId = Just $ queueId $ last qs
             if length qs < batchSize then pure n' else loop n' lastRcvId
@@ -2184,6 +2373,8 @@ sendMessagesB_ c reqs connIds = withConnLocks c connIds "sendMessages" $ do
   reqs' <- withStoreBatch c $ \db -> fmap (mapM $ getConn_ db prev) reqs
   let (toEnable, reqs'') = mapAccumL prepareConn [] reqs'
   void $ withStoreBatch' c $ \db -> map (\connId -> setConnPQSupport db connId PQSupportOn) $ S.toList toEnable
+  -- the device used the connections that it asked for: they can be given to another device after this delivery
+  atomically $ modifyTVar' (leaseWanted c) $ \m -> if M.null m then m else foldr (\(connId, _, _, _) -> M.delete connId) m [r | Right r <- toList reqs]
   enqueueMessagesB c reqs''
   where
     getConn_ :: DB.Connection -> TVar (Maybe (Either AgentErrorType SomeConn)) -> MsgReq -> IO (MsgReq, Either AgentErrorType SomeConn)
@@ -2192,7 +2383,7 @@ sendMessagesB_ c reqs connIds = withConnLocks c connIds "sendMessages" $ do
         <$> if B.null connId
           then fromMaybe (Left $ INTERNAL "sendMessagesB_: empty prev connId") <$> readTVarIO prev
           else do
-            conn <- first storeError <$> getConn db connId
+            conn <- ifM (connHeld db connId) (first storeError <$> getConn db connId) (pure $ Left $ CONN NOT_HELD "sendMessagesB")
             conn <$ atomically (writeTVar prev $ Just conn)
     prepareConn :: Set ConnId -> Either AgentErrorType (MsgReq, Either AgentErrorType SomeConn) -> (Set ConnId, Either AgentErrorType (Either AgentErrorType (ConnData, NonEmpty SndQueue), Maybe PQEncryption, MsgFlags, ValueOrRef AMessage))
     prepareConn s (Left e) = (s, Left e)
@@ -2572,6 +2763,10 @@ storeSentMsg db cfg aMessageIds = \case
             -- msgBody is empty, because snd_messages record is linked to snd_message_bodies
             msgData = SndMsgData {internalId, internalSndId, internalTs, msgType, msgFlags, msgBody = "", pqEncryption = pqEnc, internalHash, prevMsgHash, sndMsgPrepData_ = Just SndMsgPrepData {encryptKey = mek, paddedLen, sndMsgBodyId}}
         liftIO $ createSndMsg db connId msgData
+#if !defined(dbPostgres)
+        -- for a client that watches the connection (watchSentMsgs)
+        liftIO $ when (msgType == AM_A_MSG_) $ setSndTaken db connId (unId internalId)
+#endif
         liftIO $ createSndMsgDelivery db sq internalId
         pure (req, internalId, pqEnc)
 
@@ -2621,6 +2816,15 @@ submitPendingMsg c sq = unless (securingSndQueue sq) $ do
   atomically $ modifyTVar' (msgDeliveryOp c) $ \s -> s {opsInProgress = opsInProgress s + 1}
   void $ getDeliveryWorker True c sq
 
+-- | For tests only (E9vf3b, leaseTestAnswerDelay, off by default): the delivery waits after the router answered the next
+-- SEND of this connection, before it reads the clock, as an answer that came late.
+leaseTestAnswerWait :: AgentClient -> ConnId -> AM ()
+leaseTestAnswerWait c connId = do
+  delay <- atomically $ readTVar (leaseTestAnswerDelay c) >>= \case
+    Just (cId, d) | cId == connId -> d <$ writeTVar (leaseTestAnswerDelay c) Nothing
+    _ -> pure 0
+  when (delay > 0) $ threadDelay delay
+
 runSmpQueueMsgDelivery :: AgentClient -> SndQueue -> (Worker, TMVar ()) -> AM ()
 runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server, queueMode} (w@Worker {doWork}, qLock) = do
   AgentConfig {messageRetryInterval = ri, messageTimeout, serviceResponseTimeout, helloTimeout, quotaExceededTimeout} <- asks config
@@ -2630,25 +2834,88 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
         atomically $ endAgentOperation c AOMsgDelivery -- this operation begins in submitPendingMsg
         let mId = unId msgId
             ri' = maybe id updateRetryInterval2 msgRetryState ri
+            -- A notice of the lease protocol to another device of the user: of a forced takeover (LMForced), or of
+            -- the removal of that device (LMRemoved). The sender counts on it when the router accepted it and it
+            -- aged; the device that it is for cannot act while it waits unread at its router (R-FENCE). A notice
+            -- that is not at the router fences nobody, so the time that it waited on this device does not make it
+            -- accepted (E8, F5, condition 4: not delivered is not aged; E9f3): it does not expire, and it is tried
+            -- until the router accepts it, or refuses it with AUTH while this device has a sign that the device is
+            -- gone (authNoticeWaits). Read from the message, so that it holds also for a notice that the client sends
+            -- itself (the chat sends LMRemoved with sendMessage to have its id), and after a restart.
+            leaseNotice :: AM Bool
+            leaseNotice = case pendingMsgPrepData_ of
+              Just PendingMsgPrepData {sndMsgBody = A_MSG noticeBody} | isLeaseNotice noticeBody -> withStore' c (`connIsDevice` connId)
+              _ -> pure False
+            isLeaseNotice noticeBody = case smpDecode noticeBody of
+              Right (DMLease LMForced {}) -> True
+              Right (DMLease LMRemoved) -> True
+              _ -> False
+            -- The grant (the connection and its epoch) when this message carries the last part of a grant to another
+            -- device of the user (E9vf7, see leaseGrantsUnclear).
+            lastGrantPart :: Maybe (ConnId, Epoch)
+            lastGrantPart = case pendingMsgPrepData_ of
+              Just PendingMsgPrepData {sndMsgBody = A_MSG grantBody}
+                | Right (DMLease (LMGrant leased grantEpoch _ pn np _)) <- smpDecode grantBody, pn + 1 == np -> Just (leased, grantEpoch)
+              _ -> Nothing
+            -- E9vf4 (E9v, finding 4; E8, F29 (a)): AUTH says that the queue of the device is not at its router. That is
+            -- what a device that left leaves, but also what a router that lost its store answers while the device
+            -- lives; if that router comes back from a backup before the device's session drops, the device never sees
+            -- AUTH and its fence opens with the notice lost (two writers). No safety step needs AUTH counted as read,
+            -- so a notice refused with AUTH counts as read only when this device has a sign that the device is gone:
+            -- the user forgot or removed it (the user's confirmation that it is off or wiped, as LeaseX's QuarExit),
+            -- or the connection is deleted (it said that it left). Otherwise the notice is tried again, as after other
+            -- refusals (MWARN), and the client is told once that the device cannot be reached (DEV_UNREACHABLE).
+            -- forgetDeviceConnection makes the delivery try again at once, so that a forget ends the wait.
+            authNoticeWaits :: AM Bool
+            authNoticeWaits = ifM leaseNotice (not <$> withStore' c (`deviceConnGone` connId)) (pure False)
+            -- the message waited on this device for longer than the time of its kind of failure
+            msgExpired :: UTCTime -> AM Bool
+            msgExpired expireTs = if internalTs < expireTs then not <$> leaseNotice else pure False
+        unreachableSent <- newTVarIO False
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
-          resp <- tryAllErrors $ case msgType of
-            AM_CONN_INFO -> sendConfirmation c NRMBackground sq msgBody
-            AM_CONN_INFO_REPLY -> sendConfirmation c NRMBackground sq msgBody
-            AM_RJCT -> sendConfirmation c NRMBackground sq msgBody
-            AM_SRV_RESP -> sendConfirmation c NRMBackground sq msgBody
-            _ -> case pendingMsgPrepData_ of
-              Nothing -> sendAgentMessage c sq msgFlags msgBody
-              Just PendingMsgPrepData {encryptKey, paddedLen, sndMsgBody} -> do
-                let agentMsgStr = encodeAgentMsgStr sndMsgBody internalSndId prevMsgHash
-                AgentConfig {smpAgentVRange} <- asks config
-                encAgentMessage <- liftError cryptoError $ CR.rcEncryptMsg encryptKey paddedLen agentMsgStr
-                let agentVersion = maxVersion smpAgentVRange
-                    msgBody' = smpEncode $ AgentMsgEnvelope {agentVersion, encAgentMessage}
-                sendAgentMessage c sq msgFlags msgBody'
+          -- this try carries a send deadline: the SEND is on a leased connection (E9vf3); and its fence check (E9vf3b)
+          leasedTry <- newTVarIO False
+          leasedAt <- newTVarIO Nothing
+          resp <- tryAllErrors $ do
+            -- A message of a connection that this device does not hold any more is not sent: another device took it
+            -- by force (its notice came after the message was encrypted here), or this device left. It was encrypted
+            -- with the keys that the peer replaced: the peer would drop it (E8: a stopped holder's outbox is empty).
+            unlessM (withStore' c (`connHeld` connId)) $ throwE $ CONN NOT_HELD "delivery: the connection is held by another device"
+            -- R-FENCE: checked before every attempt to send, also a repeated one
+            fenceAt <- lift (leaseFenceOpenAt c fenceSend connId) >>= maybe (lift (logFenceClosed c connId "send") >> throwE (leaseFenceError server)) pure
+            -- δ (E9vf3): on a leased connection the SMP client writes the SEND only within fenceSendDeadline of the
+            -- check, and drops it after (a network error: it is checked and tried again below)
+            deadline <- liftIO $ leaseSendDeadline c connId fenceAt
+            atomically $ writeTVar leasedTry (isJust deadline) >> writeTVar leasedAt fenceAt
+            case msgType of
+              AM_CONN_INFO -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_CONN_INFO_REPLY -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_RJCT -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_SRV_RESP -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              _ -> case pendingMsgPrepData_ of
+                Nothing -> sendAgentMessageBy c deadline sq msgFlags msgBody
+                Just PendingMsgPrepData {encryptKey, paddedLen, sndMsgBody} -> do
+                  let agentMsgStr = encodeAgentMsgStr sndMsgBody internalSndId prevMsgHash
+                  AgentConfig {smpAgentVRange} <- asks config
+                  encAgentMessage <- liftError cryptoError $ CR.rcEncryptMsg encryptKey paddedLen agentMsgStr
+                  let agentVersion = maxVersion smpAgentVRange
+                      msgBody' = smpEncode $ AgentMsgEnvelope {agentVersion, encAgentMessage}
+                  sendAgentMessageBy c deadline sq msgFlags msgBody'
           case resp of
             Left e -> do
+              when (leaseSendLate e) $ do
+                atomically $ modifyTVar' (leaseSendsLate c) (+ 1)
+                logWarn "delivery: a SEND on a leased connection was not written within the send deadline, checking the fence again"
+              -- R-REPORT (E8): a leased SEND that the router did not confirm, also one dropped as late or one whose
+              -- session was aborted (R-SEND-ABORT), makes the connection dirty: the router may have it, or get it late
+              -- The mark is stored before the try is recorded and tried again (E9vf3b; E8, task 322, (a)): a device that is
+              -- stopped after this reads the notice of a forced takeover after it starts again, and reports then.
+              whenM (readTVarIO leasedTry) $ when (leaseSendLate e || not (sendNotTaken e)) $ markSendDirty
+              -- E9vf7: the router may have this last part of a grant although it did not answer that it took it; the
+              -- device may get the grant, and it is not taken back when the device connection is deleted (reclaimGrants)
+              forM_ lastGrantPart $ \grant -> unless (sendNotTaken e) $ atomically $ modifyTVar' (leaseGrantsUnclear c) $ S.insert grant
               let err = if msgType == AM_A_MSG_ then MERR mId e else ERR e
               case e of
                 SMP _ SMP.QUOTA -> do
@@ -2658,7 +2925,8 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                     AM_CONN_INFO_REPLY -> connError msgId NOT_AVAILABLE
                     _ -> do
                       expireTs <- addUTCTime (-quotaExceededTimeout) <$> liftIO getCurrentTime
-                      if internalTs < expireTs
+                      expired <- msgExpired expireTs
+                      if expired
                         then notifyDelMsgs msgId e expireTs
                         else do
                           notify $ MWARN (unId msgId) e
@@ -2676,7 +2944,15 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                       Just _ -> connError msgId NOT_AVAILABLE
                       -- party joining connection
                       _ -> connError msgId NOT_ACCEPTED
-                    AM_A_MSG_ -> notifyDel msgId err
+                    AM_A_MSG_ ->
+                      ifM
+                        authNoticeWaits
+                        ( do
+                            notify $ MWARN mId e
+                            unlessM (atomically $ swapTVar unreachableSent True) $ notify $ DEV_UNREACHABLE mId
+                            retrySndMsg RISlow
+                        )
+                        (notifyDel msgId err)
                     AM_A_RCVD_ -> delMsg msgId
                     AM_QCONT_ -> notifyDel msgId err
                     AM_QADD_ -> qError msgId "QADD: AUTH"
@@ -2697,19 +2973,38 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                             AM_SRV_RESP -> serviceResponseTimeout
                             _ -> messageTimeout
                       expireTs <- addUTCTime (-msgTimeout) <$> liftIO getCurrentTime
-                      if internalTs < expireTs
+                      expired <- msgExpired expireTs
+                      if expired
                         then notifyDelMsgs msgId e expireTs
                         else do
                           when (serverHostError e) $ notify $ MWARN (unId msgId) e
                           retrySndMsg RIFast
                   | otherwise -> do
                       incSMPServerStat c userId server sentOtherErrs
-                      notifyDel msgId err
+                      -- a notice of the lease protocol is given up only when its queue is deleted and the device is
+                      -- gone (AUTH, above): any other refusal does not say that the device left, and it is tried again
+                      ifM leaseNotice (notify (MWARN (unId msgId) e) >> retrySndMsg RISlow) (notifyDel msgId err)
               where
                 retrySndMsg riMode = do
-                  withStore' c $ \db -> updatePendingMsgRIState db connId msgId riState
-                  retrySndOp c $ loop riMode
+                  -- a notice of a forced takeover that was cancelled is deleted from the queue while it is tried
+                  -- here (abandonConnections): it is not tried again
+                  dropped <- ifM leaseNotice (not <$> withStore' c (\db -> leaseNoticeWaits db connId msgId)) (pure False)
+                  unless dropped $ do
+                    withStore' c $ \db -> updatePendingMsgRIState db connId msgId riState
+                    retrySndOp c $ loop riMode
             Right proxySrv_ -> do
+              -- R-REPORT (E9vf3b; E8, task 322, (b)): an answer later than δ after the fence check makes the connection
+              -- dirty. The router took the SEND, but not provably within δ: possible where nothing aborts the session (a
+              -- proxy forwards it, SOCKS). When the clocks disagree, it counts as late. Stored before the delivery is
+              -- deleted: an agent that stops in between finds the delivery when it starts (markPendingSendsDirty).
+              readTVarIO leasedAt >>= mapM_ (\checkedAt -> do
+                leaseTestAnswerWait c connId
+                answeredAt <- liftIO getFenceTime
+                unless (maybe False (<= fenceSendDeadline) $ fenceElapsed checkedAt answeredAt) markSendDirty)
+              -- For tests only (E9vf7, leaseTestStopAfterGrant, off by default): the agent stops here after the router took
+              -- the last part of a grant and before it recorded that, as when it stopped between the two.
+              when (isJust lastGrantPart) $ whenM (readTVarIO $ leaseTestStopAfterGrant c) $
+                atomically $ readTVar (leaseTestStopAfterGrant c) >>= \stop -> when stop retry
               case msgType of
                 AM_CONN_INFO
                   | senderCanSecure queueMode -> notify (CON pqEncryption) >> setStatus Active
@@ -2734,7 +3029,15 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                         notify $ CON pqEncryption
                     -- this branch should never be reached as receive queue is created before the confirmation,
                     _ -> logError "HELLO sent without receive queue"
-                AM_A_MSG_ -> notify $ SENT mId proxySrv_
+                AM_A_MSG_ -> do
+                  -- the last part of a grant to another device of the user was sent: the grant is done
+                  leased_ <- atomically $ do
+                    leased_ <- stateTVar (leaseGrantMsgs c) $ \m -> (M.lookup (connId, mId) m, M.delete (connId, mId) m)
+                    -- a grant that is being put into the queue now can be this message
+                    when (isNothing leased_) $ readTVar (leaseGrantsQueuing c) >>= \n -> when (n > 0) $ modifyTVar' (leaseSentMsgs c) $ S.insert (connId, mId)
+                    pure leased_
+                  forM_ leased_ $ \(leased, epoch) -> withStore' c $ \db -> deleteLeaseGrant db leased epoch
+                  notify $ SENT mId proxySrv_
                 AM_A_RCVD_ -> pure ()
                 AM_QCONT_ -> pure ()
                 AM_QADD_ -> pure ()
@@ -2774,10 +3077,22 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
                 AM_QEND_ -> withConnLockNotify c connId "runSmpQueueMsgDelivery AM_QEND_" $ do
                   SomeConn _ conn <- withStore c (`getConn` connId)
                   case conn of
-                    DuplexConnection cData' rqs sqs ->
-                      forM (removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs) $ \case
+                    DuplexConnection cData' rqs sqs -> do
+                      let oldSq_ = removeQP (\sq' -> sndSwchStatus sq' == Just SSSendingQEND) sqs
+                      -- On a connection to another device of the user the old queue is removed only when QEND was sent
+                      -- to it, after all that it had: the other device reads the new queue only after QEND came on the
+                      -- old one (holdForOldQueue), so that it reads the messages of this device in their order (E9f3;
+                      -- E8, F18, Q2). Upstream removes it when QEND was sent to either queue.
+                      sentToNew <- case oldSq_ of
+                        Just (oldSq, _) | dbQId oldSq /= dbQId sq -> withStore' c (`connIsDevice` connId)
+                        _ -> pure False
+                      if sentToNew then pure Nothing else forM oldSq_ $ \case
                         (oldSq, sq'' : sqs') -> do
                           atomically $ TM.delete (qAddress oldSq) $ smpDeliveryWorkers c
+                          -- On a connection to another device of the user every message that waits for the old queue
+                          -- waits for the new one too, in the same order (copied at QADD, or sent to both): deleting
+                          -- these deliveries loses no lease message (E9f3; E8, F11, Q5 and F16, 2). The older rotation
+                          -- is refused there (checkDeviceRotation).
                           withStore' c $ \db -> do
                             deletePendingMsgs db connId oldSq
                             deleteConnSndQueue db connId oldSq
@@ -2799,17 +3114,53 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
     notifyDelMsgs :: InternalId -> AgentErrorType -> UTCTime -> AM ()
     notifyDelMsgs msgId err expireTs = do
       notifyDel msgId $ MERR (unId msgId) err
-      msgIds_ <- withStore' c $ \db -> do
+      -- On a connection to another device of the user only this message expires here: a notice of the lease
+      -- protocol can be among the messages after it, and it does not expire (leaseNotice). They are tried one by
+      -- one, and each one that is not a notice expires when its turn comes.
+      isDevice <- withStore' c (`connIsDevice` connId)
+      msgIds_ <- if isDevice then pure [] else withStore' c $ \db -> do
         msgIds_ <- getExpiredSndMessages db connId sq expireTs
         forM_ msgIds_ $ \msgId' -> deleteSndMsgDelivery db connId sq msgId' False `catchAll_` pure ()
         pure msgIds_
       forM_ (L.nonEmpty msgIds_) $ \msgIds -> do
         notify $ MERRS (L.map unId msgIds) err
       incSMPServerStat' c userId server sentExpiredErrs (length msgIds_ + 1)
+#if !defined(dbPostgres)
+      resendExpiredGrants (msgId : msgIds_)
+#endif
     delMsg :: InternalId -> AM ()
     delMsg = delMsgKeep False
+    -- R-REPORT (E9vf3b): the connection is dirty, stored (it is reported after the notice of a forced takeover)
+    markSendDirty :: AM ()
+    markSendDirty = do
+      atomically $ modifyTVar' (leaseSendsDirty c) $ S.insert connId
+      withStore' c (`markConnSendDirty` connId)
     delMsgKeep :: Bool -> InternalId -> AM ()
-    delMsgKeep keepForReceipt msgId = withStore' c $ \db -> deleteSndMsgDelivery db connId sq msgId keepForReceipt
+    delMsgKeep keepForReceipt msgId = withStore' c $ \db -> do
+      deleteSndMsgDelivery db connId sq msgId keepForReceipt
+#if !defined(dbPostgres)
+      -- The last part of a grant that was put into the queue before the agent started: leaseGrantMsgs may not have
+      -- it yet (the delivery is resumed before the grants are, resumeLeaseGrants). In the transaction that removes
+      -- the delivery: a grant with a last message that has its row and no delivery is sent (getLeaseGrantState).
+      when keepForReceipt $ deleteLeaseGrantSent db connId (unId msgId)
+#endif
+#if !defined(dbPostgres)
+    -- The last part of a grant to another device of the user expired (QUOTA, or the router of the device did not
+    -- answer for the time of a message): the grant stays in the store (the device did not get it, and no device
+    -- holds the connection), its entry of leaseGrantMsgs is removed, and its parts are put into the queue again
+    -- (E9g2b). Before that the entry said "queued" until the agent started again, and the conversation stayed on no
+    -- device. sendLeaseGrants finds the last message without its row (LGUnsent). A part before the last one that
+    -- expires has no entry: the last part is behind it and expires too, then the grant is sent again.
+    -- In a thread of its own, under the lock of the device connection as the other callers: not in this worker.
+    resendExpiredGrants :: [InternalId] -> AM ()
+    resendExpiredGrants expiredIds = do
+      let expired = S.fromList $ map (\i -> (connId, unId i)) expiredIds
+      resend <- atomically $ stateTVar (leaseGrantMsgs c) $ \m ->
+        let (gone, rest) = M.partitionWithKey (\k _ -> S.member k expired) m in (not $ M.null gone, rest)
+      when resend $ void . lift . forkIO . void . tryAllErrors' $
+        withConnLock c connId "resendExpiredGrants" $
+          withStore c (`getConn` connId) >>= \(SomeConn _ deviceConn) -> sendLeaseGrants c deviceConn
+#endif
     notify :: forall e. AEntityI e => AEvent e -> AM ()
     notify cmd = atomically $ writeTBQueue subQ ("", connId, AEvt (sAEntity @e) cmd)
     notifyDel :: AEntityI e => InternalId -> AEvent e -> AM ()
@@ -2837,7 +3188,7 @@ withConnLockNotify c connId name action = do
 
 ackMessage' :: AgentClient -> Maybe AsyncCmdId -> ConnId -> AgentMsgId -> Maybe MsgReceiptInfo -> AM ()
 ackMessage' c cmdId_ connId msgId rcptInfo_ = withConnLockNotify c connId "ackMessage" $ do
-  SomeConn _ conn <- withStore c (`getConn` connId)
+  SomeConn _ conn <- getHeldConn c connId "ackMessage"
   case conn of
     DuplexConnection {} -> ack $ sendRcpt conn
     RcvConnection {} -> ack $ pure ()
@@ -2850,7 +3201,9 @@ ackMessage' c cmdId_ connId msgId rcptInfo_ = withConnLockNotify c connId "ackMe
       -- the stored message was delivered via a specific queue, the rest failed to decrypt and were already acknowledged
       withStore' c (\db -> setMsgUserAck db connId $ InternalId msgId) >>= \case
         Right (rq, srvMsgId) -> do
-          t_ <- ackQueueMessage c rq srvMsgId
+          -- a message from another device was acknowledged to the router when it was stored (processSMP): another
+          -- acknowledgement would get NO_MSG, or its answer would be taken for the next message (the fence)
+          t_ <- ifM (withStore' c (`connIsDevice` connId)) (pure Nothing) (ackQueueMessage c rq srvMsgId)
           afterAck
           t_ <$ del
         Left (SEMsgNotFound _) -> Nothing <$ del
@@ -2885,14 +3238,30 @@ getConnectionQueueInfo' c nm connId = do
 switchConnection' :: AgentClient -> NetworkRequestMode -> ConnId -> AM ConnectionStats
 switchConnection' c nm connId =
   withConnLock c connId "switchConnection" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "switchConnection" >>= \case
       SomeConn _ conn@(DuplexConnection cData rqs@(rq :| _rqs) _)
         | isJust (switchingRQ rqs) -> throwE $ CMD PROHIBITED "switchConnection: already switching"
         | otherwise -> do
             when (ratchetSyncSendProhibited cData) $ throwE $ CMD PROHIBITED "switchConnection: send prohibited"
+            checkDeviceRotation c cData
             rq' <- withStore' c $ \db -> setRcvSwitchStatus db rq $ Just RSSwitchStarted
             switchDuplexConnection c nm Nothing conn rq'
       _ -> throwE $ CMD PROHIBITED "switchConnection: not duplex"
+
+-- | A connection to another device of the user rotates its queues only in the rotation of agent version 8 and above,
+-- where the sender secures the new queue: what waits for the old queue is copied to the new one at QADD, and every
+-- later message goes to both, so each queue has the messages in their order. In the older rotation (QKEY, QUSE,
+-- QTEST) a message that is sent between QADD and QUSE goes to the old queue only: its delivery is deleted when QTEST
+-- is sent, and the receiver deletes the old queue when the first message comes to the new one. A notice of the lease
+-- protocol (E9f3) would be lost and count as accepted, and moved to the new queue it would come after later messages of
+-- the same device: the lease messages of a device are read in their order (E8, F16, 2: PARK-DONE, F13, F15). The
+-- devices of a user run agents of this version, so the older rotation is refused there; the device that sends to the
+-- new queue refuses it too (qAddMsg).
+checkDeviceRotation :: AgentClient -> ConnData -> AM ()
+checkDeviceRotation c ConnData {connId, connAgentVersion} =
+  when (connAgentVersion < rpcAddressSMPAgentVersion) $
+    whenM (withStore' c (`connIsDevice` connId)) $
+      throwE $ CMD PROHIBITED "switchConnection: a connection to a device rotates only with agent version 8"
 
 switchDuplexConnection :: AgentClient -> NetworkRequestMode -> Maybe AsyncCmdId -> Connection 'CDuplex -> RcvQueue -> AM ConnectionStats
 switchDuplexConnection c nm cmdId_ (DuplexConnection cData@ConnData {connId, userId} rqs sqs) rq@RcvQueue {server, dbQueueId = DBEntityId dbQueueId, sndId} = do
@@ -2915,7 +3284,7 @@ switchDuplexConnection c nm cmdId_ (DuplexConnection cData@ConnData {connId, use
 abortConnectionSwitch' :: AgentClient -> ConnId -> AM ConnectionStats
 abortConnectionSwitch' c connId =
   withConnLock c connId "abortConnectionSwitch" $
-    withStore c (`getConn` connId) >>= \case
+    getHeldConn c connId "abortConnectionSwitch" >>= \case
       SomeConn _ (DuplexConnection cData rqs sqs) -> case switchingRQ rqs of
         Just rq
           | canAbortRcvSwitch cData rq -> do
@@ -2936,9 +3305,1327 @@ abortConnectionSwitch' c connId =
         _ -> throwE $ CMD PROHIBITED "abortConnectionSwitch: not allowed"
       _ -> throwE $ CMD PROHIBITED "abortConnectionSwitch: not duplex"
 
+#if !defined(dbPostgres)
+exportConnection' :: AgentClient -> ConnId -> AM ConnSnapshot
+exportConnection' c connId = withConnLock c connId "exportConnection" $ do
+  rqs :: [RcvQueue] <- withStore c (`getConn` connId) >>= \case
+    SomeConn _ (DuplexConnection _ rqs _) -> pure $ L.toList rqs
+    SomeConn cType _ -> throwE $ CONN SIMPLEX $ "exportConnection " <> show (connType cType)
+  -- the snapshot and the change of the holder are one transaction
+  snapshot <- liftEither <=< withStore c $ \db -> runExceptT $ do
+    held <- liftIO $ getConnHolds db connId
+    hasWork <- liftIO $ connHasWork db connId
+    device <- liftIO $ getDeviceConn db connId
+    case () of
+      _
+        | isJust device -> pure $ Left $ CMD PROHIBITED "exportConnection: device connection"
+        | not held -> pure $ Left $ CONN NOT_HELD "exportConnection"
+        | hasWork -> pure $ Left $ CMD PROHIBITED "exportConnection: messages or commands pending"
+        | otherwise -> do
+            snapshot <- ExceptT $ exportConnSnapshot db connId
+            liftIO $ setConnHolds db connId False
+            liftIO $ dropConnRatchet db connId
+            liftIO $ createLeaseLog db connId LLExported noEpoch
+            pure $ Right snapshot
+  -- SMP has no command to unsubscribe: the queues stay subscribed at the router until the new holder
+  -- subscribes (END), but this agent will not subscribe them again
+  atomically $ removeSubscriptions c [connId] rqs
+  pure snapshot
+
+prepareDeviceConnection' :: AgentClient -> ConnId -> AM ()
+prepareDeviceConnection' c connId = withConnLock c connId "prepareDeviceConnection" $ do
+  SomeConn _ _ <- getHeldConn c connId "prepareDeviceConnection"
+  withStore' c (`prepareDeviceConn` connId)
+
+setDeviceConnection' :: AgentClient -> ConnId -> AM ()
+setDeviceConnection' c connId = do
+  confirmedBefore <- withConnLock c connId "setDeviceConnection" $ do
+    SomeConn _ _ <- getHeldConn c connId "setDeviceConnection"
+    withStore' c $ \db -> do
+      confirmed <- maybe False (> 0) <$> getDeviceConn db connId
+      setDeviceConn db connId currentLeaseVersion
+      pure confirmed
+  -- the other device asks for connections and takes them by force only after this (E8, #199 comment 521); not under
+  -- the lock of the connection, which sending takes
+  -- The confirmation comes after what this device knows of the leases (deviceLeaseState, E9f3). When the user
+  -- confirmed the device before, they end with LMStateEnd, as after a resync: a message of this device that the other
+  -- one could not decrypt is no longer missed there then. Not at the first confirmation: the device connection gets
+  -- one message less there, and the leases of this device before it were not read by the other device (gap A, F7).
+  deviceLeaseState c connId confirmedBefore >>= mapM_ (void . sendMessage' c connId PQEncOn SMP.noMsgFlags . smpEncode . DMLease)
+
+sendDeviceMessage' :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AM (AgentMsgId, PQEncryption)
+sendDeviceMessage' c connId msgFlags msg =
+  withStore' c (`getDeviceConn` connId) >>= \case
+    Just _ -> sendMessage' c connId PQEncOn msgFlags $ smpEncode $ DMClient msg
+    Nothing -> throwE $ CMD PROHIBITED "sendDeviceMessage: not a device connection"
+
+importConnection' :: AgentClient -> UserId -> ConnSnapshot -> AM ()
+importConnection' c userId snapshot@ConnSnapshot {connId} = do
+  withConnLock c connId "importConnection" $
+    liftEither <=< withStore c $ \db -> runExceptT $ do
+      exists <- liftIO $ checkConnExists db connId
+      held <- liftIO $ getConnHolds db connId
+      if exists && held
+        then pure $ Left $ CONN DUPLICATE "importConnection"
+        else do
+          ExceptT $ importConnSnapshot db userId snapshot
+          liftIO $ deleteConnLease db connId
+          liftIO $ createLeaseLog db connId LLImported noEpoch
+          pure $ Right ()
+  subscribeConnection' c connId
+  where
+    checkConnExists db cId = isRight <$> getConn db cId
+#endif
+
+-- | The body of A_MSG for the client, or the lease message for the agent:
+-- on a connection to another device of the user the body is a device message.
+deviceMsgBody :: AgentClient -> ConnId -> MsgBody -> AM (Either LeaseMsg MsgBody)
+deviceMsgBody c connId body =
+  ifM
+    (withStore' c (`connIsDevice` connId))
+    (deviceHeard c connId >> either (\_ -> throwE $ AGENT $ A_MESSAGE "bad device message") (pure . fromDeviceMsg) (smpDecode body))
+    (pure $ Right body)
+  where
+    fromDeviceMsg = \case
+      DMClient body' -> Right body'
+      DMLease leaseMsg -> Left leaseMsg
+
+#if defined(dbPostgres)
+processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
+processLeaseMsg _ _ _ = pure ()
+
+resumeLeaseGrants' :: AgentClient -> AM ()
+resumeLeaseGrants' _ = pure ()
+
+redeliverDeviceMsgs :: AgentClient -> AM ()
+redeliverDeviceMsgs _ = pure ()
+
+releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
+releaseConnections' _ _ _ = pure []
+
+deviceLeaseState :: AgentClient -> ConnId -> Bool -> AM [LeaseMsg]
+deviceLeaseState _ _ _ = pure [LMConfirmed]
+
+deviceHeard :: AgentClient -> ConnId -> AM ()
+deviceHeard _ _ = pure ()
+
+loadLeaseRequests :: DBStore -> AgentClient -> IO ()
+loadLeaseRequests _ _ = pure ()
+
+leaseReportOnSync :: AgentClient -> ConnId -> AM ()
+leaseReportOnSync _ _ = pure ()
+
+markStartSendsDirty :: DBStore -> IO ()
+markStartSendsDirty _ = pure ()
+#else
+-- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
+-- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
+-- takeovers (the start of the chain of the holder, the newest notice that was read, or what was kept of a connection
+-- that was deleted here), the removal of the other device when it was removed here, the end of the state
+-- (LMStateEnd, when withEnd), and then the confirmation. The other device can have lost a notice of a forced
+-- takeover or of the removal that it could not decrypt; its lease fence stays closed until LMStateEnd comes (E8,
+-- F19, (i): a plain LMConfirmed of an older build is not enough). They never expire (as every notice, see
+-- runSmpQueueMsgDelivery).
+deviceLeaseState :: AgentClient -> ConnId -> Bool -> AM [LeaseMsg]
+deviceLeaseState c deviceConnId withEnd = withStore' c $ \db -> do
+  forced <- getUserForcedEpochs db deviceConnId
+  removed <- deviceConnForgotten db deviceConnId
+  pure $ map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMStateEnd | withEnd] <> [LMConfirmed]
+
+requestConnection' :: AgentClient -> UserId -> ConnId -> AM ()
+requestConnection' c userId connId = do
+  -- A request with an empty ID is read as LMStateEnd by the other devices (E9f3; E8, F20, Q1): it would end the loss
+  -- of a message of this device there without the leases sent again. No connection has an empty ID.
+  when (B.null connId) $ throwE $ CMD PROHIBITED "requestConnection: empty connection ID"
+  -- and one that starts with reportMarker as LMReport (E9vf3b); no connection ID does
+  when (reportMarker `B.isPrefixOf` connId) $ throwE $ CMD PROHIBITED "requestConnection: bad connection ID"
+  -- the model's quarantine (E9f3b; E8, F11, Q1 (b)): a device whose router answered AUTH for a queue of a device does
+  -- not ask for connections (Want, Request) while that device connection is there
+  whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "requestConnection: a queue of a device connection is not at its router"
+  -- the devices of this user only: the devices of another user of the agent must not learn of the connection
+  (held, deviceConnIds) <- withStore' c $ \db -> do
+    exists <- isRight <$> getConn db connId
+    held <- getConnHolds db connId
+    -- not to the devices that were removed (forgotten): they get no connections
+    (exists && held,) <$> getUserMemberDeviceConnIds db userId
+  -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): a request that
+  -- a device drops can end with a forced takeover that it does not read. The client asks again when a device
+  -- message comes (the confirmation comes before the first one after it).
+  confirmed <- withStore' c (`userDevicesConfirmed` userId)
+  -- A connection that this device gave with a grant that no device can get (its last part reached no router) comes
+  -- back at once, as in takeConnectionForced' (E9g3; E8, F16): this device holds it again, subscribes behind the
+  -- fence and the client gets LEASE True (withdrawGrant). Then no request is sent: the request would wait behind
+  -- the parts of the grant in the same queue, and no device has the connection to give. No device learns of it,
+  -- so it is done also before the devices confirmed this one.
+  taken <- if held then pure False else fromRight False <$> tryAllErrors (withdrawGrant c connId)
+  -- as after a grant that this device asked for (acceptGrant): the connection is given to another device only after
+  -- this device sent, or after 10 seconds (grantConnection)
+  when taken $ do
+    ts <- liftIO getCurrentTime
+    atomically $ modifyTVar' (leaseWanted c) $ M.insert connId (Just ts)
+  unless (held || taken || not confirmed) $ do
+    unless (null deviceConnIds) $ atomically $ modifyTVar' (leaseWanted c) $ M.insert connId Nothing
+    forM_ deviceConnIds $ \deviceConnId -> sendLeaseRequest c deviceConnId connId
+
+-- | Sends the request for the connection to the device, unless the device did not read the requests that it got
+-- (E9q). A request stays in the queue of the device at the router until the device reads it, and the queue holds
+-- 128 messages: a device that is offline for long had its queue filled with requests, and then the grants, notices
+-- and copies of messages for it waited behind them. A message of the device says that it read its queue (it was
+-- online), as far as this device can know: a device that is online answers the copies of the messages that the
+-- client sends to it (DCMAck), and every grant and notice is a message. So, until a message of the device comes:
+-- - a request for a connection goes again only 10 seconds after the request before it (three times), then twice
+--   as long after each, 15 minutes at most (leaseRequestRepeat): the device has the request and reads it when it
+--   comes back;
+-- - at most leaseRequestsUnheard requests go to the device (16): a group is a request for each member. The ones
+--   that do not go are deferred, and they go when a message of the device comes within 30 seconds
+--   (leaseRequestDeferred, deviceHeard): the device that has the group gives the first connections, and the next
+--   ones are asked for then; after a longer time the client asks again (it asks when a message of a device comes);
+-- - past that limit a request goes as a probe, 15 minutes after the last request to the device, then twice as long
+--   after each probe, 24 hours at most (leaseRequestProbeAfter; E9v5): a holder that is online, could not give the
+--   connections when the requests came and sends nothing else to this device is asked again, so the requests of the
+--   model stay fair (it sends a requester nothing but grants), at about 7 messages a day for a device that is offline.
+-- A device that comes back reads the requests in its queue, and answers each one for a connection that it holds as
+-- before (it gives it, or tries for 10 seconds, retryGrant); when it does not answer, the next request of this device
+-- goes to it after the time above, or after the first message of it. The client asks again by its timers as before.
+-- Stored (E9q3, storeLeaseRequest, loadLeaseRequests): the limits continue after a restart of the agent.
+sendLeaseRequest :: AgentClient -> ConnId -> ConnId -> AM ()
+sendLeaseRequest c deviceConnId connId = do
+  AgentConfig {leaseRequestsUnheard, leaseRequestProbe} <- asks config
+  now <- liftIO getCurrentTime
+  goes <- atomically $ leaseRequestSlot c leaseRequestsUnheard leaseRequestProbe now deviceConnId connId
+  when goes $ do
+    void $ tryAllErrors $ storeLeaseRequest c deviceConnId connId
+    void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
+
+-- | The request that goes is stored as it was recorded (E9q3): the time and the number of the requests for the
+-- connection, and the number of the probes to the device, so that the back-off, the limit and the probes continue after
+-- a restart of the agent (loadLeaseRequests). Under the lock of the device connection, as a message of the device
+-- (deviceHeard), so that the rows that a message of the device deletes are not written again from an older state.
+-- Before the request is sent, as it is recorded in memory: a request whose sending fails counts as sent.
+storeLeaseRequest :: AgentClient -> ConnId -> ConnId -> AM ()
+storeLeaseRequest c deviceConnId connId =
+  withConnLock c deviceConnId "storeLeaseRequest" $ do
+    sent <- (M.lookup connId <=< M.lookup deviceConnId) <$> readTVarIO (leaseReqsSent c)
+    probes <- M.lookup deviceConnId <$> readTVarIO (leaseReqsProbes c)
+    withStore' c $ \db -> do
+      forM_ sent $ \(ts, n) -> setLeaseRequestSent db deviceConnId connId ts n
+      forM_ probes $ setLeaseRequestProbes db deviceConnId
+
+-- | The requests to the other devices since a message of each came, and the probes, as they were stored (E9q3), when
+-- the agent starts. The deferred requests are not stored: they wait 30 seconds for a message of the device, and the
+-- client asks again for older ones.
+loadLeaseRequests :: DBStore -> AgentClient -> IO ()
+loadLeaseRequests st c = do
+  (sent, probes) <- withTransaction st (\db -> (,) <$> getLeaseRequestsSent db <*> getLeaseRequestProbes db) `catchOwn'` \_ -> pure ([], [])
+  atomically $ do
+    writeTVar (leaseReqsSent c) $ M.fromListWith M.union [(d, M.singleton k (ts, n)) | (d, k, ts, n) <- sent]
+    writeTVar (leaseReqsProbes c) $ M.fromList probes
+
+-- | R-REPORT (E9vf3b; E8, task 322, (c)): when the agent starts, before the deliveries resume, the held leased
+-- connections with a delivery waiting are marked dirty (markPendingSendsDirty). A failure is logged and does not stop
+-- the agent, as loadLeaseRequests.
+markStartSendsDirty :: DBStore -> IO ()
+markStartSendsDirty st = do
+  r <- (Right <$> withTransaction st markPendingSendsDirty) `catchOwn'` (pure . Left)
+  case r of
+    Right connIds
+      | null connIds -> pure ()
+      | otherwise -> logInfo $ "lease: " <> tshow (length connIds) <> " connections with deliveries waiting at the start are dirty"
+    Left e -> logError $ "lease: the connections with deliveries waiting at the start were not marked dirty: " <> tshow e
+
+-- | Whether the request for the connection goes to the device now, recorded when it goes; or deferred, when the
+-- device got as many requests as it may get without a message of it and no probe is due (see sendLeaseRequest).
+leaseRequestSlot :: AgentClient -> Int -> NominalDiffTime -> UTCTime -> ConnId -> ConnId -> STM Bool
+leaseRequestSlot c maxUnheard probe now deviceConnId connId = do
+  sent <- M.findWithDefault M.empty deviceConnId <$> readTVar (leaseReqsSent c)
+  probes <- M.findWithDefault 0 deviceConnId <$> readTVar (leaseReqsProbes c)
+  let prev = M.lookup connId sent
+      due = maybe True (\(t, n) -> diffUTCTime now t >= leaseRequestRepeat n) prev
+      unheard = sum $ map snd $ M.elems sent
+      lastSent = maximum $ map fst $ M.elems sent
+      probeDue = not (M.null sent) && diffUTCTime now lastSent >= leaseRequestProbeAfter probe probes
+      record = do
+        modifyTVar' (leaseReqsSent c) $ M.insert deviceConnId $ M.insert connId (now, maybe 1 ((+ 1) . snd) prev) sent
+        modifyTVar' (leaseReqsDeferred c) $ M.adjust (M.delete connId) deviceConnId
+        pure True
+  if not due
+    then pure False
+    else
+      if unheard < maxUnheard
+        then record
+        else
+          if probeDue
+            then modifyTVar' (leaseReqsProbes c) (M.insert deviceConnId $ probes + 1) >> record
+            else False <$ modifyTVar' (leaseReqsDeferred c) (M.insertWith M.union deviceConnId $ M.singleton connId now)
+
+-- | The time after the last request to a device after which a request goes to it as a probe, past the limit of the
+-- requests without a message of the device, by the number of the probes since then (E9v5): the configured time
+-- (15 minutes) after the last request, then twice as long after each probe, 24 hours at most.
+leaseRequestProbeAfter :: NominalDiffTime -> Int -> NominalDiffTime
+leaseRequestProbeAfter probe n = min nominalDay $ probe * 2 ^ n
+
+-- | The time after which a request for a connection goes to a device again while no message of the device came
+-- since the request before it, by the number of the requests (E9q): 10 seconds after each of the first three, as
+-- the client asks again while it waits (every 11 seconds; a holder tries for 10 seconds to give the connection,
+-- retryGrant), then twice as long after each one, 15 minutes at most.
+leaseRequestRepeat :: Int -> NominalDiffTime
+leaseRequestRepeat n = min 900 $ leaseRequestKept * 2 ^ max 0 (n - 3)
+
+-- | How long a request that did not go to a device waits for a message of the device (E9q).
+leaseRequestDeferred :: NominalDiffTime
+leaseRequestDeferred = 30
+
+-- | A message of another device of the user came (E9q): the device read its queue, and the requests of this device
+-- go to it again (sendLeaseRequest). The requests that were deferred in the last 30 seconds go now, for the
+-- connections that this device still waits for (it asked and did not get them) and does not hold. In a thread of
+-- their own: this runs under the lock of the device connection, as each message of the device, and sending to the
+-- device takes it.
+deviceHeard :: AgentClient -> ConnId -> AM ()
+deviceHeard c deviceConnId = do
+  (counted, deferred) <- atomically $ do
+    counted <- (||) <$> (M.member deviceConnId <$> readTVar (leaseReqsSent c)) <*> (M.member deviceConnId <$> readTVar (leaseReqsProbes c))
+    modifyTVar' (leaseReqsSent c) $ M.delete deviceConnId
+    modifyTVar' (leaseReqsProbes c) $ M.delete deviceConnId
+    (counted,) <$> stateTVar (leaseReqsDeferred c) (\m -> (maybe [] M.assocs $ M.lookup deviceConnId m, M.delete deviceConnId m))
+  -- the stored counts too (E9q3); only when there were any, not on every message of the device
+  when counted $ void $ tryAllErrors $ withStore' c (`deleteLeaseRequests` deviceConnId)
+  now <- liftIO getCurrentTime
+  let connIds = [connId | (connId, t) <- deferred, diffUTCTime now t < leaseRequestDeferred]
+  unless (null connIds) $ void . lift . forkIO . void . tryAllErrors' $ resendLeaseRequests c deviceConnId connIds
+
+-- | The deferred requests: for the connections that this device still waits for (it asked and did not get them),
+-- requestConnection' asks again, with all its checks (the connection is not held here, the devices confirmed this
+-- one, the device is a device of the profile and was not removed). The other devices get the request too, by the
+-- same limits (sendLeaseRequest), as when the client asks again.
+resendLeaseRequests :: AgentClient -> ConnId -> [ConnId] -> AM ()
+resendLeaseRequests c deviceConnId connIds =
+  withStore c (`getConn` deviceConnId) >>= \(SomeConn _ deviceConn) -> do
+    let ConnData {userId} = toConnData deviceConn
+    forM_ connIds $ \connId -> do
+      wanted <- M.lookup connId <$> readTVarIO (leaseWanted c)
+      when (wanted == Just Nothing) $ void $ tryAllErrors $ requestConnection' c userId connId
+
+-- | The connection to another device of the user is deleted (the device left the profile, or was removed): the
+-- connections that this device gave to it with grants that no router took come back to this device, with the
+-- state that the grant carries. Without this a device that comes online, finds the request of a device that was
+-- removed in the meantime and grants it, loses the connection for all devices (Kacper, 2026-12-18; chat test
+-- testDeviceRemovedWithRequest). Not part of the lease protocol that is model-checked (E8): there a device that is
+-- removed is not modelled.
+--
+-- E9vf7: the guard of withdrawGrant. A grant that is still in the store is not one that the device did not get: the
+-- agent can stop after the router took its last part and before it recorded that (the grant then waits in the queue
+-- again, LGQueued), the last part can be at the router while the worker waits for the answer, and a try that ended with
+-- a timeout may have reached the router. The device may have accepted such a grant and sent with the connection;
+-- taking it back here would give this device the connection with the ratchet of the grant, which the device may have
+-- used, while the device may still hold it. A grant is taken back only when it is known that no copy of its last part
+-- reached a router, in one transaction under the locks of the device connection (as everything that puts a grant into
+-- its queue) and of the connection, and only when all of this holds:
+-- - the grant was made in this run of the agent (leaseGrantsOwn), to this device connection, with this epoch;
+-- - the lease is as the grant left it: not held, the epoch of the grant, no forced takeover of another device was seen
+--   since (fs <= fe), and this device did not leave the profile;
+-- - and one of:
+--   (a) the check of withdrawGrant: the device connection has one queue, and its first message that waits to be
+--       delivered has a number below lastId + parts. Then some part of the grant was given to no router in any copy,
+--       and it is not the one that the worker is trying. The deliveries of the parts that wait are deleted with the
+--       grant: they are not delivered also when the connection is deleted after its deliveries (waitDelivery);
+--   (b) no message was put into the queue of the device connection since the grant was made (its parts were not);
+--   (c) the message with the last part was recorded, its delivery ended without the router taking it (the router
+--       refused it for good, or it expired: LGUnsent), and no try of the last part of this grant, in any copy, ended
+--       with an error after which the router may have it (leaseGrantsUnclear, sendNotTaken).
+-- Otherwise the grant is deleted and the connection stays with no holder on this device: the client takes it by force
+-- (the chat does when the device says that it left, getConnsGrantedTo; and for a lost device, forgetDevice), with the
+-- notices of the takeover and the keys agreed again with the peer.
+-- Precondition (E8, task 315): this runs only after the message of the device that says that it left was read, or for
+-- a device that never got a grant. The guard fs <= fe covers only the notices that were read: a notice of a forced
+-- takeover of that device that was not read is not covered once its connection is deleted. A path that deletes a
+-- device connection without reading it to the end would break this.
+reclaimGrants :: AgentClient -> ConnId -> AM ()
+reclaimGrants c deviceConnId = do
+  grants <- withStore' c (`getLeaseGrants` deviceConnId)
+  forM_ grants $ \LeaseGrant {connId, epoch = epoch@(Epoch n _), snapshot} -> void . tryAllErrors $ do
+    g <- asks random
+    newDeviceId <- atomically $ C.randomBytes 16 g
+    taken_ <- withConnLock c deviceConnId "reclaimGrants" $ withConnLock c connId "reclaimGrants" $ do
+      own_ <- M.lookup connId <$> readTVarIO (leaseGrantsOwn c)
+      withStore c $ \db -> runExceptT $ do
+        lease@ConnLease {holds, epoch = known, fe, fs} <- liftIO $ getConnLease db connId
+        grantState <- liftIO $ getLeaseGrantState db connId epoch
+        lastMsg_ <- liftIO $ getLeaseGrantMsg db connId epoch
+        pending <- liftIO $ getPendingSndMsgs db deviceConnId
+        lastNow <- liftIO $ getLastInternalId db deviceConnId
+        sq_ <- liftIO $ either (const Nothing) singleSndQueue <$> getConn db deviceConnId
+        -- read after the state of the grant: a try of its last part is recorded there before its delivery ends
+        unclear <- liftIO $ S.member (connId, epoch) <$> readTVarIO (leaseGrantsUnclear c)
+        liftIO $ deleteLeaseGrantTo db connId deviceConnId
+        SomeConn _ conn <- ExceptT $ getConn db connId
+        let ConnData {userId} = toConnData conn
+        left <- liftIO $ userLeft db userId
+        -- Nothing: a copy of the last part may have reached a router. Just: no copy did, with the parts that wait in
+        -- the queue of the device connection (a), the first waiting message, and its send queue.
+        let notSent_ :: Maybe (Maybe (SndQueue, Int64, [Int64]))
+            notSent_ = case own_ of
+              Just (ownDevice, ownEpoch, lastId)
+                | ownDevice == deviceConnId && ownEpoch == epoch -> case (sq_, pending) of
+                    (Just sq, (headId, _) : _)
+                      | headId < lastId + grantMsgCount snapshot ->
+                          Just $ Just (sq, headId, map fst $ filter (grantPartOf connId epoch . snd) pending)
+                    _
+                      | lastNow == lastId -> Just Nothing
+                      | isJust lastMsg_ && grantState == LGUnsent && not unclear -> Just Nothing
+                      | otherwise -> Nothing
+              _ -> Nothing
+        case (notSent_, smpDecode snapshot) of
+          -- not after the notice of a forced takeover of another device (fs > fe): that device has the connection.
+          -- Its epoch can be below the epoch of the grant, so the epoch alone does not say it.
+          (Just parts_, Right snap) | not holds && known == epoch && fs <= fe && not left -> do
+            ExceptT $ importConnSnapshot db userId snap
+            liftIO $ do
+              deleted <- case parts_ of
+                Just (sq, headId, partIds) -> do
+                  forM_ partIds $ \mId -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+                  -- the worker took the first waiting message from the queue already (or will not find it)
+                  pure $ length $ filter (/= headId) partIds
+                Nothing -> pure 0
+              deviceId <- getOrCreateDeviceId db userId newDeviceId
+              let epoch' = Epoch (n + 1) deviceId
+              setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
+              createLeaseLog db connId LLForced epoch'
+              pure $ Just deleted
+          _ -> pure Nothing
+    atomically $ do
+      modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) (leased, _) -> not (d == deviceConnId && leased == connId))
+      modifyTVar' (leaseGrantsUnclear c) $ S.delete (connId, epoch)
+    forM_ taken_ $ \deleted -> do
+      atomically $ do
+        modifyTVar' (leaseGrantsOwn c) $ M.delete connId
+        -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
+        replicateM_ deleted $ endAgentOperation c AOMsgDelivery
+      -- As after withdrawGrant and acceptGrant (E9vf7b; E8, task 315, R-SUB-HELD): in a thread of its own, as this runs
+      -- inside the deletion of the device connection, where the full fence check would wait for the thread that
+      -- processes the messages; and under the lock of the connection, only while this device has it.
+      void . lift . forkIO $ subscribeIfHeld c connId "reclaimGrants"
+
+takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
+takeConnectionForced' c userId connId = do
+  -- not before every device that this one confirmed confirmed this one (E8, #199 comment 521): its notice would be
+  -- dropped there
+  unlessM (withStore' c (`userDevicesConfirmed` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a device did not confirm this one yet"
+  -- not on a device that left the profile (it read its removal, abandonConnections): it has no devices to notify,
+  -- and what it does not have is on the devices of the profile
+  whenM (withStore' c (`userLeft` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: this device left the profile"
+  -- the model's quarantine (E9f3b; E8, F11, Q1 (b), ForceTake needs ~quar): its epochs can be stale, a notice of
+  -- another device may be lost
+  whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a queue of a device connection is not at its router"
+  -- A connection that this device gave with a grant that no device can get comes back without a takeover: this
+  -- device holds it then, and nothing is started below (E9g3).
+  withdrawn <- fromRight False <$> tryAllErrors (withdrawGrant c connId)
+  g <- asks random
+  newDeviceId <- atomically $ C.randomBytes 16 g
+  started <- withConnLock c connId "takeConnectionForced" $ withStore' c $ \db -> do
+    lease@ConnLease {holds, epoch = epoch@(Epoch n _), fe} <- getConnLease db connId
+    -- Not a connection that this device does not have (the client knows more connections than the agent has: from
+    -- the copy of the profile, and from the lists of other devices): it could not use it, and the device that has
+    -- it would be forced away (E8, F9). A lease that says "not held" can be there without the connection: it stays
+    -- after the connection was deleted, until a user is deleted.
+    known <- isRight <$> getConn db connId
+    if holds || not known
+      then pure Nothing
+      else do
+        deviceId <- getOrCreateDeviceId db userId newDeviceId
+        -- a takeover of this device that did not end keeps its epoch: the notices with it may be out already
+        let epoch' = if epoch == fe && epochDev epoch == deviceId && n > 0 then epoch else Epoch (n + 1) deviceId
+        -- R-CHAIN: a grant of an older chain is not accepted after this (fs), the epoch is the forced one (fe)
+        setConnLease db connId (lease {holds = False, epoch = epoch', fe = epoch', fs = epoch'} :: ConnLease)
+        createLeaseLog db connId LLForcing epoch'
+        pure $ Just epoch'
+  forM_ started $ startForce c userId connId
+  pure $ withdrawn || isJust started
+
+-- | E9g3 (#228). Takes back the grant of the connection that this device made, when the device that it is for
+-- cannot get it: the last part of the grant was not given to a router and is not being sent. This device then
+-- holds the connection again, with the state that the grant carries (its own state when it made the grant: no
+-- device used the connection since) and with a new epoch, as if it had not made the grant. No notice and no
+-- wait are needed: the other device has some parts at most, and a grant is accepted only with all its parts.
+--
+-- Why this is needed: the parts wait behind the full queue of a device that is offline (QUOTA), the notice of a
+-- forced takeover would wait behind them, and a takeover ends only when the routers accepted its notices and they
+-- aged (finishForce; E8, F10). So a takeover could not end before the other device was online.
+--
+-- The grant is taken back only when all of this holds, in one transaction and under the locks of the device
+-- connection (as everything that puts a grant into its queue) and of the connection:
+-- - the grant is still in the store (its last part is not recorded as sent), and it was made in this run of the
+--   agent (leaseGrantsOwn): after a restart the parts can be in the queue twice (resumeLeaseGrants), and what was
+--   sent of the first copy is not known;
+-- - the lease is as the grant left it: not held, the epoch of the grant, and no forced takeover of another device
+--   was seen since (fs <= fe);
+-- - this device did not leave the profile;
+-- - the device connection has one queue to send to, and its first message that waits to be delivered has a number
+--   below lastId + parts, where lastId is the last message of the device connection when the grant was made. The
+--   messages are delivered in the order of their numbers and the worker has the first waiting one at most, so
+--   fewer than `parts` messages after lastId were given to the router, counting the one that is being tried now:
+--   some part of the grant was given to no router in any of its copies, and it is not the one being tried.
+-- Then the deliveries of all parts of the grant that wait are deleted with the grant. The part that the worker has
+-- in memory, if any, is still sent: it is not the last one.
+withdrawGrant :: AgentClient -> ConnId -> AM Bool
+withdrawGrant c connId =
+  M.lookup connId <$> readTVarIO (leaseGrantsOwn c) >>= \case
+    Nothing -> pure False
+    Just (deviceConnId, ownEpoch, lastId) -> do
+      g <- asks random
+      newDeviceId <- atomically $ C.randomBytes 16 g
+      withdrawn_ <- withConnLock c deviceConnId "withdrawGrant" $ withConnLock c connId "withdrawGrant" $ withStore c $ \db -> runExceptT $ do
+        grant_ <- liftIO $ getLeaseGrant db connId
+        lease@ConnLease {holds, epoch = known, fe, fs} <- liftIO $ getConnLease db connId
+        pending <- liftIO $ getPendingSndMsgs db deviceConnId
+        sq_ <- singleSndQueue <$> ExceptT (getConn db deviceConnId)
+        case (grant_, sq_, pending) of
+          (Just (toConnId, grantEpoch@(Epoch n _), snapshot), Just sq, (headId, _) : _)
+            | toConnId == deviceConnId && grantEpoch == ownEpoch && not holds && known == grantEpoch && fs <= fe && headId < lastId + grantMsgCount snapshot -> do
+                SomeConn _ conn <- ExceptT $ getConn db connId
+                let ConnData {userId} = toConnData conn
+                left <- liftIO $ userLeft db userId
+                case smpDecode snapshot of
+                  Right snap | not left -> do
+                    ExceptT $ importConnSnapshot db userId snap
+                    liftIO $ do
+                      let partIds = map fst $ filter (grantPartOf connId grantEpoch . snd) pending
+                      forM_ partIds $ \mId -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+                      deleteLeaseGrant db connId grantEpoch
+                      deviceId <- getOrCreateDeviceId db userId newDeviceId
+                      let epoch' = Epoch (n + 1) deviceId
+                      setConnLease db connId (lease {holds = True, epoch = epoch'} :: ConnLease)
+                      createLeaseLog db connId LLWithdrawn epoch'
+                      -- the worker took the first waiting message from the queue already (or will not find it)
+                      pure $ Just $ length $ filter (/= headId) partIds
+                  _ -> pure Nothing
+          _ -> pure Nothing
+      forM_ withdrawn_ $ \deleted -> do
+        atomically $ do
+          modifyTVar' (leaseGrantsOwn c) $ M.delete connId
+          modifyTVar' (leaseGrantMsgs c) $ M.filterWithKey (\(d, _) (leased, _) -> not (d == deviceConnId && leased == connId))
+          -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
+          replicateM_ deleted $ endAgentOperation c AOMsgDelivery
+        -- As when a grant is accepted (acceptGrant; E8, F12, Q3): a holder subscribes only while its fence is open.
+        void . lift . forkIO $ subscribeIfHeld c connId "withdrawGrant"
+      pure $ isJust withdrawn_
+
+-- | Subscribes the queues of a connection that came to this device (a grant was accepted, withdrawn or taken back),
+-- and tells the client (E8, F12, Q3 and task 315, R-SUB-HELD). Run in a thread of its own: the full check of the fence
+-- waits for the thread that processes the messages, which takes the locks of the connections.
+-- 1. R-FENCE is checked in full before the lock is taken, with its result ignored: it opens the window that the
+--    subscription checks under the lock (subscribeQueues_). A device that has not read the notice of a takeover of
+--    another device would end the subscription of the device that holds the connection.
+-- 2. Under the lock of the connection, and only while this device has it: a grant of this connection to another device
+--    takes the same lock (grantConnection), so it waits for the answer of the router to this subscription. Without it
+--    this subscription could reach the router after the subscription of the device that got the connection next, the
+--    router would end that one (END), and that device would get no messages.
+-- 3. LEASE True when the queues are subscribed or will be later (a temporary error, also a closed fence), nothing when
+--    the connection was given or taken before the lock was taken, and ERR otherwise.
+subscribeIfHeld :: AgentClient -> ConnId -> Text -> AM' ()
+subscribeIfHeld c connId tag = do
+  -- the test knob (E9vf7b, leaseTestHeldDelay), used once
+  testDelay <- atomically $ readTVar (leaseTestHeldDelay c) >>= \case
+    Just (cId, d) | cId == connId -> d <$ writeTVar (leaseTestHeldDelay c) Nothing
+    _ -> pure 0
+  when (testDelay > 0) $ threadDelay testDelay
+  void $ leaseFenceOpen c fenceSend connId
+  r <- tryAllErrors' $ withConnLock c connId (tag <> " subscribe") $
+    ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
+  let leaseEvt_ = case r of
+        Right True -> Just $ LEASE True
+        Right False -> Nothing
+        Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
+  forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
+
+-- | The send queue of a connection that has one.
+singleSndQueue :: SomeConn -> Maybe SndQueue
+singleSndQueue = \case
+  SomeConn _ (DuplexConnection _ _ (sq :| sqs)) | null sqs -> Just sq
+  _ -> Nothing
+
+-- | The number of the messages that carry the grant with this snapshot (sendLeaseGrants).
+grantMsgCount :: ByteString -> Int64
+grantMsgCount s = fromIntegral $ max 1 $ (B.length s + grantPartSize - 1) `div` grantPartSize
+
+-- | The message (the body of a waiting delivery) carries a part of the grant of the connection with this epoch.
+grantPartOf :: ConnId -> Epoch -> Maybe ByteString -> Bool
+grantPartOf connId grantEpoch = \case
+  Just s
+    | Right (A_MSG body) <- smpDecode s,
+      Right (DMLease LMGrant {connId = leased, epoch = e}) <- smpDecode body ->
+        leased == connId && e == grantEpoch
+  _ -> False
+
+-- | The second part of a forced takeover, in its own thread (once for a connection).
+startForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
+startForce c userId connId e =
+  whenM (atomically $ stateTVar (leaseForcing c) $ \s -> (not $ S.member connId s, S.insert connId s)) $
+    void . lift . forkIO $ (void . tryAllErrors' $ finishForce c userId connId e) `E.finally` atomically (modifyTVar' (leaseForcing c) $ S.delete connId)
+
+finishForce :: AgentClient -> UserId -> ConnId -> Epoch -> AM ()
+finishForce c userId connId e = do
+  -- every device of the user, the forgotten ones too (they may still run and hold the connection)
+  -- the devices that confirmed this one, read before the notices are sent: only they process the notice
+  confirmed <- withStore' c (`getUserDeviceConnsConfirmed` userId)
+  deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
+  taken <- notifyForced deviceConnIds >>= maybe (pure False) (\sent -> finish $ filter (`elem` sent) confirmed)
+  when taken $ do
+    -- with a temporary error the queues are subscribed later. The agreement of the keys started in take_.
+    void $ tryAllErrors $ subscribeConnection' c connId
+    -- after the agreement of the keys started: the client waits for it before it sends
+    atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+  where
+    -- The notices of the takeover to these devices. Returns the devices whose notice is in the queue of its
+    -- connection, when these notices aged; Nothing when this is not the takeover of the connection any more.
+    -- A notice counts only when its router accepted it, or refused it with AUTH while this device has a sign that the
+    -- device is gone (forgotten or removed by the user, or the connection to the device was deleted here; E9vf4,
+    -- authNoticeWaits in runSmpQueueMsgDelivery). An AUTH without that sign keeps the delivery, and so this wait: a
+    -- router that lost its store answers AUTH while the device lives. A gone sign that comes later (the user forgets
+    -- the device) ends it: forgetDeviceConnection makes the delivery try again, and the delivery ends then. The time
+    -- that a notice waited on this device does not count, however long (E8, F5, condition 4: not delivered is not
+    -- aged; E9f3): the delivery does not give a notice up (leaseNotice in runSmpQueueMsgDelivery), so the takeover
+    -- waits here while the queue of a device is full or its router cannot be reached. Before E9f3 a notice that failed after
+    -- quotaExceededTimeout (7 days) or messageTimeout (2 days) counted as accepted, and so did a notice that could
+    -- not be put into the queue of its connection: the device could come back, find no notice and go on holding.
+    notifyForced deviceConnIds = do
+      sent <- fmap catMaybes . forM deviceConnIds $ \deviceConnId -> do
+        -- The notice of this takeover that waits in the queue already (the agent was started again): not a second
+        -- one, a takeover that waits for a device for long would fill its queue with them. Only a notice that was
+        -- put into the queue after the device confirmed this one (getSndPendingNotice; E8, F11, Q3): the router can
+        -- have accepted a notice whose delivery is still recorded here (the agent stopped before it recorded it),
+        -- a device that had not confirmed this one dropped that copy, and the same message sent again is dropped
+        -- there as a duplicate. Otherwise a new notice, with a new message: at most one more for a confirmation.
+        queued <- withStore' c $ \db -> getSndPendingNotice db deviceConnId forcedMsg
+        case queued of
+          Just mId -> pure $ Just (deviceConnId, mId)
+          Nothing -> giveForced deviceConnId
+      ifM (waitAccepted sent []) (Just (map fst sent) <$ unless (null sent) waitAged) (pure Nothing)
+    giveForced deviceConnId =
+      either (const Nothing) (Just . (deviceConnId,) . fst) <$> tryAllErrors (sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags forcedBody)
+    forcedBody = smpEncode $ DMLease $ LMForced connId e
+    forcedMsg = A_MSG forcedBody
+    -- Waits until no notice waits for its router; False when this is not the takeover of the connection any more.
+    -- A delivery that is marked as failed (the store could not read the message) is not accepted and is not tried
+    -- again by the delivery (E8, F11, Q5): the notice is given again, once for a device in this wait. When that
+    -- fails too the takeover waits (it is started again with the agent).
+    waitAccepted notices givenAgain = do
+      states <- withStore' c $ \db -> forM notices $ \n@(deviceConnId, mId) -> (n,) <$> sndNoticeState db deviceConnId mId
+      let waits = [n | (n, Just False) <- states]
+          (toGive, stuck) = partition ((`notElem` givenAgain) . fst) [n | (n, Just True) <- states]
+      if null waits && null toGive && null stuck
+        then pure True
+        else
+          ifM
+            (forcing <$> withStore' c (`getConnLease` connId))
+            ( do
+                given <- forM toGive $ \n -> fromMaybe n <$> giveForced (fst n)
+                liftIO $ threadDelay 500000
+                waitAccepted (waits <> stuck <> given) (givenAgain <> map fst toGive)
+            )
+            (pure False)
+    -- the wait after the routers accepted the notices
+    waitAged = do
+      FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
+      -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
+      -- (E9vf3) with δ, the longest time from a holder's fence check to its write (fenceSendDeadline, enforced in the
+      -- SMP client's send thread): a SEND checked just before the notice aged is written before Delta ends
+      let delta = fenceInterval + fenceGrace + fenceClockTolerance + fenceSendDeadline
+          waitDelta t0 = do
+            liftIO $ threadDelay 500000
+            now <- liftIO getFenceTime
+            case fenceElapsed t0 now of
+              Just d | d >= delta -> pure ()
+              Just _ -> waitDelta t0
+              -- the clocks disagree (a suspend, the wall clock was set): the wait starts again
+              Nothing -> waitDelta now
+      -- (not with no notice: there is no device to notify then, and none that a wait would stop)
+      liftIO getFenceTime >>= waitDelta
+    -- not when the connection came with a grant in the meantime, a newer takeover was seen, or this device left
+    forcing ConnLease {holds, epoch, fe} = not holds && epoch == e && fe == e
+    -- The takeover ends only when the notice of every device that this device knows aged (E8, F6; E9m):
+    -- - a device that became a device of the user during the wait gets the notice too, and the wait starts again
+    --   for it. A device gets it (again) when it confirmed this device: before that it drops the notice, and a
+    --   notice that was sent to it then does not count (E8, F7, gap A; `notified` has only the devices that had
+    --   confirmed this one when their notice was sent);
+    -- - not while a connection that was prepared for a device (prepareDeviceConnection: the invitation for a device
+    --   that the user adds, which this device knows of but cannot notify) is neither confirmed on both devices nor
+    --   deleted or forgotten: that device could get the connection from the device that had it, which may not have
+    --   read its notice;
+    -- - not while the fence is closed: a message of a device waits to be read by the agent, or the session of a queue
+    --   of a device is not confirmed;
+    -- - not while the client did not acknowledge a message of a device (it can say that a device was added, or that
+    --   this device was removed). The fence does not cover that: a message of a device is acknowledged to the router
+    --   when it is stored, and the client processes it later. Checked after the fence: what the agent read while
+    --   the fence was checked is in the store by then;
+    -- - not while the client waits for the list of the devices from its main device (setUserDevicesListWait; E9m,
+    --   E8 F19): a message of a device that was lost here can have said that a device was added, and the client does
+    --   not know that device yet. The F8 hold above covers a message that the client has; this one a message that
+    --   nobody has. It does not close the fence.
+    -- Until then the takeover waits, with a check every second, as long as it is the takeover of the connection (and
+    -- is started again when the agent starts, resumeLeaseGrants): the connection is not held and the client gets no
+    -- event; it gets LEASE True when the takeover ends.
+    finish notified = do
+      confirmed <- withStore' c (`getUserDeviceConnsConfirmed` userId)
+      case filter (`notElem` notified) confirmed of
+        [] ->
+          ifM
+            (withStore' c (`userDevicesPending` userId))
+            again
+            $ ifM
+              (lift $ leaseFenceOpen c fenceSend connId)
+              (ifM ((||) <$> withStore' c deviceMsgsUnacked <*> liftIO (userDevicesListWait c userId)) again (take_ >>= maybe again pure))
+              again
+        added ->
+          notifyForced added >>= \case
+            Nothing -> pure False
+            -- no notice could be put into the queue of its connection: they are given again
+            Just [] -> again
+            Just sent -> finish (notified <> sent)
+      where
+        again =
+          ifM
+            (forcing <$> withStore' c (`getConnLease` connId))
+            (liftIO (threadDelay 1000000) >> finish notified)
+            (pure False)
+    -- a message of a device of the user that the client did not acknowledge
+    deviceMsgsUnacked db = getUserDeviceConns db userId >>= fmap (any (not . null)) . mapM (getUnackedRcvMsgIds db)
+    -- Nothing: a connection for a device was prepared, or a message of a device came, in the meantime.
+    -- E9vf2 (E9v finding 2; Lease.tla SendRK, where Subscribe and RK are one step from the stored state needsync):
+    -- this device holds the connection and starts to agree new keys with the peer in one transaction, as
+    -- synchronizeRatchet' does with force: the ratchet key message waits for its delivery, and the ratchet is
+    -- RSStarted. Before, the agreement was started after this transaction, under another lock. An agent that stopped
+    -- in between held the connection without a ratchet and with RSOk for good: no takeover was left to finish
+    -- (getUnfinishedForces), nothing started the agreement, and every send failed. A request that came in between
+    -- was granted with a snapshot without a ratchet. Now a restart finds the ratchet key in the delivery queue
+    -- (resumeAllDelivery) and the connection held (the client asks with connectionLeases), and grantConnection
+    -- refuses the connection while it is not RSOk, while the ratchet key waits to be delivered, and without a ratchet.
+    take_ = do
+      AgentConfig {e2eEncryptVRange, smpAgentVRange, leaseForceStopAfterTake} <- asks config
+      g <- asks random
+      (pks, e2eParams) <- liftIO $ CR.generateRcvE2EParams @'C.X448 g (maxVersion e2eEncryptVRange) PQSupportOn
+      withConnLock c connId "takeConnectionForced" $ do
+        r <- withStore c $ \db -> runExceptT $ do
+          lease <- liftIO $ getConnLease db connId
+          listWait <- liftIO $ userDevicesListWait c userId
+          stillPending <- liftIO $ (listWait ||) <$> ((||) <$> userDevicesPending db userId <*> deviceMsgsUnacked db)
+          if not (forcing lease)
+            then pure $ Just Nothing
+            else
+              if stillPending
+                then pure Nothing
+                else do
+                  -- Everything that can fail is read before the first write (withStore does not roll back on Left).
+                  rk_ :: Maybe (ConnData, NonEmpty SndQueue, InternalId) <-
+                    ExceptT (getConn db connId) >>= \case
+                      SomeConn _ (DuplexConnection cData@ConnData {pqSupport} _ sqs) -> do
+                        msgId <- storeRatchetKey db (L.head sqs) (maxVersion smpAgentVRange) e2eParams Nothing
+                        liftIO $ do
+                          when (pqSupport /= PQSupportOn) $ setConnPQSupport db connId PQSupportOn
+                          setConnRatchetSync db connId RSStarted
+                          setRatchetX3dhKeys db connId pks
+                        pure $ Just (cData {pqSupport = PQSupportOn} :: ConnData, sqs, msgId)
+                      -- not a duplex connection: there are no keys to agree (synchronizeRatchet' refuses it)
+                      _ -> pure Nothing
+                  liftIO $ do
+                    setConnLease db connId (lease {holds = True} :: ConnLease)
+                    createLeaseLog db connId LLForced e
+                  pure $ Just $ Just rk_
+        case r of
+          Nothing -> pure Nothing
+          Just Nothing -> pure $ Just False
+          Just (Just rk_)
+            -- tests: as if the agent stopped right after the transaction
+            | leaseForceStopAfterTake -> pure $ Just False
+            | otherwise -> do
+                forM_ rk_ $ \(cData, sqs, msgId) -> lift $ enqueueRatchetKeyMsgs c cData sqs msgId
+                pure $ Just True
+
+abandonConnections' :: AgentClient -> UserId -> [ConnId] -> AM [ConnId]
+abandonConnections' c userId connIds = do
+  withStore' c $ \db -> setUserLeft db userId True
+  forcing <- map fst . filter ((== userId) . snd) <$> withStore' c getUnfinishedForces
+  -- One transaction under the locks of all these connections, and what follows it cannot fail: the removal of this
+  -- device (LMRemoved) is processed again when its processing failed (E8, F19, (1a)), and a second run finds nothing
+  -- to stop, so the first run stops all or nothing. Before, a connection whose step failed was skipped and stayed
+  -- held, and the removal was acknowledged.
+  (stopped, cancelled) <- ExceptT . withConnLocks c (S.fromList $ connIds <> forcing) "abandonConnections" . runExceptT $ do
+    r@(stops, _) <- withStore' c $ \db -> do
+      stops <- fmap catMaybes . forM connIds $ \connId -> do
+        lease@ConnLease {holds, epoch} <- getConnLease db connId
+        isDevice <- isJust <$> getDeviceConn db connId
+        if holds && not isDevice
+          then do
+            setConnLease db connId (lease {holds = False} :: ConnLease)
+            dropConnRatchet db connId
+            createLeaseLog db connId LLAbandoned epoch
+            Just . (connId,) . heldRcvQueues <$> getConn db connId
+          else pure Nothing
+      -- a takeover ends only while the forced epoch is the epoch (finishForce)
+      cancels <- fmap catMaybes . forM forcing $ \connId -> do
+        lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
+        if not holds && epoch == fe
+          then do
+            setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
+            createLeaseLog db connId LLAbandoned epoch
+            pure $ Just (connId, epoch)
+          else pure Nothing
+      pure (stops, cancels)
+    atomically $ forM_ stops $ uncurry (stopHoldingQueues c)
+    pure r
+  let held = map fst stopped
+  -- The notices of the cancelled takeovers that no router accepted yet are deleted (E8, F11, Q4): they do not
+  -- expire (E9f3), and one that came to a device late would stop a device that took the connection later with an
+  -- epoch that is lower in its own count; the connection would have no holder. It is safe: this device never held
+  -- by these takeovers, so their notices protect nobody. A notice that is being sent at this moment is not tried
+  -- again (retrySndMsg); a device that got one already is as after a takeover of a device that was lost.
+  unless (null cancelled) $ do
+    deviceConnIds <- withStore' c (`getUserDeviceConns` userId)
+    forM_ deviceConnIds $ \deviceConnId -> void . tryAllErrors . withStore' c $ \db ->
+      getConn db deviceConnId >>= \case
+        Right (SomeConn _ (DuplexConnection _ _ sqs)) ->
+          forM_ cancelled $ \(connId, epoch) -> do
+            mIds <- getUndeliveredMsgIdsWith db deviceConnId $ A_MSG $ smpEncode $ DMLease $ LMForced connId epoch
+            forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+        _ -> pure ()
+  pure $ held <> map fst cancelled
+
+-- | The receive queues that a device subscribes while it holds the connection, read in the transaction that stops
+-- holding it: what is left after it (stopHoldingQueues) cannot fail, so the step is done in full or not at all and a
+-- lease message that is processed again finds it done (E8, F19, (1a)).
+heldRcvQueues :: Either StoreError SomeConn -> [RcvQueue]
+heldRcvQueues = \case
+  Right (SomeConn _ (DuplexConnection _ rqs _)) -> L.toList rqs
+  Right (SomeConn _ (RcvConnection _ rq)) -> [rq]
+  _ -> []
+
+-- | The queues of a connection that this device does not hold any more are not subscribed by it again.
+stopHoldingQueues :: AgentClient -> ConnId -> [RcvQueue] -> STM ()
+stopHoldingQueues c connId rqs = do
+  unless (null rqs) $ removeSubscriptions c [connId] rqs
+  writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
+
+-- | A notice of a forced takeover from another device (R-TAKEOVER): the epoch and the chain are moved on, and a
+-- holder of an older forced chain stops holding (its ratchet is dropped: the device that forced agrees new keys).
+-- The notice came by this device connection (under its lock): a dirty connection is reported to the devices of the user
+-- (R-REPORT, E9vf3b).
+processForcedNotice :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> AM ()
+processForcedNotice c userId deviceConnId connId e = do
+  cfg <- asks config
+  -- the lease and the queues to stop are one transaction, and stopping the subscriptions cannot fail (E8, F19, (1a))
+  withConnLock c connId "forcedNotice" $ do
+    (stopped_, report_) <- withStore' c $ \db -> do
+      conn_ <- getConn db connId
+      if isRight conn_
+        then do
+          lease@ConnLease {holds, epoch, fe, fs} <- getConnLease db connId
+          let stops = holds && e > fe
+              -- E9vf1 (E8, F28, mode "fix"): a notice of a newer chain (e > fs) sets the epoch to the start of that
+              -- chain, also when it is below the epoch here. Each device takes its epochs from its own view (n + 1 of
+              -- the epoch it knows), so the counter of an older chain can be above the counter of the chain that
+              -- forced it away: with the maximum the grants of the newer chain were refused here, and after a
+              -- forced takeover no device could get the connection. A notice of this chain or an older one keeps the
+              -- maximum, as before. The epoch here stays at or above fs (also after a grant: its epoch is above its
+              -- chain), so a takeover or a grant of this device (n + 1) is still above every notice that it read.
+              epoch' = if e > fs then e else max epoch e
+          when (e > epoch || e > fs || stops) $ do
+            setConnLease db connId (lease {holds = holds && not stops, epoch = epoch', fs = max fs e} :: ConnLease)
+            when stops $ do
+              dropConnRatchet db connId
+              createLeaseLog db connId LLForcedAway e
+          -- R-REPORT (E9vf3b; E8, task 322, 4): a takeover that is not of an older chain (e > fe), also when this
+          -- device does not hold the connection any more (it gave it away after a SEND that may still land, and that
+          -- copy can come after the forcer's new keys). The report is put into the queues of all confirmed device
+          -- connections of the user (E8, comment 944), in this transaction and with the end of the mark, before the
+          -- notice is acknowledged: a crash neither loses it nor sends it twice. Not only to the device that the notice
+          -- came by: a notice that another device relays (deviceLeaseState) can come before the forcer's own, and the
+          -- mark is gone then; and the forcer may have given the connection on in its chain. Only a device with fe = e
+          -- keeps it (processLeaseReport). A device that is not dirty sends nothing.
+          report_ <-
+            if e > fe
+              then ifM (getConnSendDirty db connId) (queueLeaseReports cfg db userId deviceConnId connId e) (pure [])
+              else pure []
+          pure (if stops then Just (heldRcvQueues conn_) else Nothing, report_)
+        else do
+          -- A device that does not have the connection yet (it gets its connections with grants) records the notice
+          -- too: a grant of the older chain that was on its way to it when the takeover ended is refused then
+          -- (acceptGrant). It has nothing to stop. The notice is kept for the user of the device that sent it, apart
+          -- from the leases of the connections (E8, F9): no lease says "not held" for a connection that is not there.
+          setLeaseNotice db userId connId e
+          pure (Nothing, [])
+    forM_ stopped_ $ atomically . stopHoldingQueues c connId
+    -- the report is in the store: a failure here leaves it to the delivery when the agent starts again
+    forM_ report_ $ \r -> lift (submitSentMsg c r) >>= mapM_ (mapM_ (lift . enqueueSavedMessageB c . Identity) . snd)
+
+-- | Stores the report of the dirty connection (LMReport) for the delivery to every confirmed device connection of the
+-- user and to the one that the notice came by, and clears the mark when at least one is stored, in the transaction of
+-- the caller (processForcedNotice). Only the lock of the device connection that the notice came by is held: the
+-- message IDs, the hash chain and the ratchet of each device connection are read and written in this transaction, so
+-- it is atomic with other sends, as a lease message sent by the client. When none can be stored (no duplex device
+-- connection with agreed keys, or the store refused it), the mark stays and the next notice of a newer chain tries again.
+queueLeaseReports :: AgentConfig -> DB.Connection -> UserId -> ConnId -> ConnId -> Epoch -> IO [((Either AgentErrorType (ConnData, NonEmpty SndQueue), Maybe PQEncryption, MsgFlags, ValueOrRef AMessage), InternalId, PQEncryption)]
+queueLeaseReports cfg db userId fromConnId connId e = do
+  confirmed <- getUserDeviceConnsConfirmed db userId
+  stored <- fmap catMaybes . forM (S.toList $ S.fromList $ fromConnId : confirmed) $ \deviceConnId ->
+    getConn db deviceConnId >>= \case
+      Right (SomeConn _ (DuplexConnection cData _ sqs)) | not (ratchetSyncSendProhibited cData) -> do
+        let req = Right (Right (cData, sqs), Nothing, SMP.noMsgFlags, VRValue Nothing (A_MSG $ smpEncode $ DMLease $ LMReport connId e))
+        (_, r) <- storeSentMsg db cfg IM.empty req
+        case r of
+          Right sent -> pure $ Just sent
+          Left err -> Nothing <$ logError ("lease: the report of a dirty connection was not stored: " <> tshow err)
+      _ -> pure Nothing
+  unless (null stored) $ setConnSendDirty db connId False
+  pure stored
+
+-- | The messages from other devices that the client did not acknowledge: the agent acknowledged them to the router
+-- when it stored them (processSMP), so the router does not deliver them again. In order, before the queues are
+-- subscribed (a message that the router has comes after these). The client processed some of them already, when it
+-- stopped before its acknowledgement: as with a message that the router delivers again.
+redeliverDeviceMsgs :: AgentClient -> AM ()
+redeliverDeviceMsgs c = do
+  deviceConnIds <- withStore' c getDeviceConnIds
+  forM_ deviceConnIds $ \connId -> void . tryAllErrors . withConnLock c connId "redeliverDeviceMsgs" $ do
+    msgIds <- withStore' c (`getUnackedRcvMsgIds` connId)
+    forM_ msgIds $ \msgId -> void . tryAllErrors $ do
+      RcvMsg {msgMeta, msgBody} <- withStore c $ \db -> getRcvMsg db connId (InternalId msgId)
+      case parse smpP (AGENT $ A_MESSAGE "redeliver device msg") msgBody of
+        Right (AgentMessage _ (A_MSG body)) ->
+          deviceMsgBody c connId body >>= \case
+            Right body' -> atomically $ writeTBQueue (subQ c) ("", connId, AEvt SAEConn $ MSG msgMeta {redelivered = True} SMP.noMsgFlags body')
+            -- a lease message is processed before it is acknowledged: it is not stored unacknowledged
+            Left _ -> pure ()
+        _ -> pure ()
+
+resumeLeaseGrants' :: AgentClient -> AM ()
+resumeLeaseGrants' c = do
+  -- forced takeovers that did not end before the agent stopped
+  forces <- withStore' c getUnfinishedForces
+  forM_ forces $ \(connId, userId) -> do
+    ConnLease {epoch} <- withStore' c (`getConnLease` connId)
+    startForce c userId connId epoch
+  deviceConnIds <- withStore' c getDeviceConnIds
+  forM_ deviceConnIds $ \deviceConnId ->
+    withConnLock c deviceConnId "resumeLeaseGrants" $
+      withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+
+-- As a grant for a request: under the lock of the connection to the device, the lock of each connection inside it.
+-- Only to a device that the user confirmed, and only the connections of its user.
+releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
+releaseConnections' c deviceConnId connIds =
+  withConnLock c deviceConnId "releaseConnections" $
+    withStore c (`getConn` deviceConnId) >>= \(SomeConn _ deviceConn) -> do
+      let ConnData {userId} = toConnData deviceConn
+      confirmed <- maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)
+      if not confirmed
+        then pure []
+        else do
+          -- not the connection to the device itself: its lock is taken here
+          granted <- fmap catMaybes . forM (filter (/= deviceConnId) connIds) $ \connId -> do
+            sameUser <- either (const False) (\(SomeConn _ conn) -> (\ConnData {userId = u} -> u == userId) (toConnData conn)) <$> withStore' c (`getConn` connId)
+            r <- if sameUser then lift (tryAllErrors' $ grantConnection c deviceConnId connId) else pure (Right False)
+            pure $ case r of
+              Right True -> Just connId
+              _ -> Nothing
+          unless (null granted) $ sendLeaseGrants c deviceConn
+          pure granted
+
+-- | Processes a lease message from another device of the user, under the lock of the connection to this device.
+-- The lock of the leased connection is taken inside this lock, never the other way.
+processLeaseMsg :: AgentClient -> Connection c -> LeaseMsg -> AM ()
+processLeaseMsg c deviceConn leaseMsg =
+  -- A request of this device that is kept for a connection that is not here yet (keepLeaseRequest) is the last
+  -- message that was read from it, or it is dropped: any other lease message of the device after it drops it, as
+  -- if the request was never sent (E8, F13: the model reads the messages of a device in their order, and a kept
+  -- request is a request that is read later). Under the lock of the device connection, as the request is kept.
+  -- The same for a request of the device that this device tries to answer (retryGrant, E9q2b): without this, a
+  -- device that got the connection from the device that asked gave it back to it after it sent.
+  -- Only a message about the same connection, or about the whole user, drops them (E8, F26): the leases are one
+  -- instance for each connection, and the order of the messages of a device holds for each one. A device that was
+  -- asked for one connection and got another one from the device that asked still answers the request.
+  atomically (modifyTVar' (leaseReqs c) (M.filterWithKey $ \(_, k) (d, _) -> requestStays k d) >> modifyTVar' (leaseAsked c) (M.filterWithKey $ \k (d, _) -> requestStays k d)) >>
+  -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
+  -- It does not say that the other device sent its leases again (an older build sends it alone): a message of it
+  -- that was lost here is missed until LMStateEnd (E9f3; E8, F19, (i)).
+  -- Each step below is one transaction, or gives the same result when it is processed again: a message whose
+  -- processing failed is not acknowledged and is processed again (handleNotifyAck; E8, F19, (1a)).
+  if leaseMsg == LMConfirmed then withStore' c (`setDevicePeerConfirmed` deviceConnId) else
+  -- the lease messages of a device that the user did not confirm are ignored
+  whenM (maybe False (> 0) <$> withStore' c (`getDeviceConn` deviceConnId)) $ case leaseMsg of
+    LMReq connId ->
+      -- a device gets the connections of its user only, and a device that was removed gets none
+      -- (not the connection to the device itself: its lock is taken here, and it is never given)
+      unlessM ((connId == deviceConnId ||) <$> withStore' c (`deviceConnForgotten` deviceConnId)) $ do
+        -- Under the lock of the connection, as the grant that brings it (acceptGrant): the request is either kept
+        -- before the grant is accepted, or it finds the connection.
+        connUser_ <- withConnLock c connId "leaseRequest" $ connUser connId >>= \case
+          Nothing -> Nothing <$ keepLeaseRequest c userId deviceConnId connId
+          u -> pure u
+        when (connUser_ == Just userId) $ do
+          granted <- grantConnection c deviceConnId connId
+          -- Also when this request did not give the connection now: a grant to this device that was made when this
+          -- request was processed before, and was not put into the delivery queue then (the processing failed after
+          -- the grant was written), is sent now. A grant that is queued is not queued again (sendLeaseGrants).
+          sendLeaseGrants c deviceConn
+          unless granted $ retryGrant c deviceConnId connId
+    LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
+      -- A grant does not replace a connection of another user. And not from a device that this device forgot
+      -- (removed, or lost): its conversations are taken by force instead (the chat's takeForgotten), at an epoch above
+      -- every notice that this device read, which notifies the other devices as any takeover does. A grant of the
+      -- forgotten device can come from a chain whose forced takeover a device did not read (E9f3; E8, F22, Q2 (a)).
+      -- Its notices of forced takeovers are still processed (LMForced below).
+      whenM ((&&) <$> notOtherUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $
+        acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
+    LMForced {connId, epoch} ->
+      -- also from a device that was removed: it may still run and have taken the connection
+      -- also for a connection that this device does not have yet (not for a connection of another user)
+      whenM (notOtherUser connId) $ processForcedNotice c userId deviceConnId connId epoch
+    -- R-REPORT (E9vf3b; E8, task 322, 5): a device that read the notice of the forced takeover with this epoch may have
+    -- a SEND of the connection that reaches the router late. Also from a device that was forgotten or removed, as
+    -- LMForced. Not for a connection of another user.
+    LMReport {connId, epoch} -> whenM (notOtherUser connId) $ processLeaseReport c connId epoch
+    -- The device removed this one from the profile (or forgot it): before this message is acknowledged, this device
+    -- stops holding all connections of the user and gives none, and its forced takeovers that did not end stop
+    -- (abandonConnections). The client then gives away what waits, tells the devices what it left, and leaves.
+    LMRemoved -> do
+      connIds <- withStore' c (`getUserConnIdsAll` userId)
+      abandoned <- abandonConnections' c userId connIds
+      atomically $ writeTQueue (leaseQ c) ("", deviceConnId, AEvt SAEConn $ DEV_REMOVED abandoned)
+    LMConfirmed -> pure ()
+    -- The end of what the device knows of the leases, after the ratchet was agreed again: the messages of the device
+    -- after the one that was lost here were read in their order before this, so every notice that was lost was sent
+    -- again before it (deviceLeaseState; E9f3; E8, F18 and F19, (i)). Only from a device that the user confirmed: the
+    -- lease messages of another one are ignored, so its state was not read.
+    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False
+  where
+    connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
+    notOtherUser connId = maybe True (== userId) <$> connUser connId
+    -- a request for connection k that came by device connection d; a message that names no connection is about the user
+    requestStays k d = d /= deviceConnId || case leaseMsg of
+      LMReq _ -> True
+      LMGrant {connId} -> k /= connId
+      LMForced {connId} -> k /= connId
+      LMReport {connId} -> k /= connId
+      _ -> False
+    ConnData {connId = deviceConnId, userId} = toConnData deviceConn
+
+-- | R-REPORT, the forcer's step (E9vf3b; E8, task 322, 5, as changed in comment 944): a report for the chain of the
+-- forced takeover that this device's lease is in (fe = e) is kept (report_pending), in the transaction that processes
+-- it, before it is acknowledged. That covers the device that holds the connection in that chain and the forcer whose
+-- takeover still waits (it does not hold yet, fe = e): an online device reads the notice within the wait, so its
+-- report comes then, and the late copy that it reports can land after the takeover's keys (it is in a proxy, a SOCKS
+-- circuit or a suspended socket). Any other report is ignored. The kept report is acted on (leaseReportResync) at
+-- once when this device holds with agreed keys, or when the keys of the connection are agreed (leaseReportOnSync).
+processLeaseReport :: AgentClient -> ConnId -> Epoch -> AM ()
+processLeaseReport c connId e = withConnLock c connId "leaseReport" $ do
+  kept <- withStore' c $ \db -> do
+    ConnLease {fe} <- getConnLease db connId
+    let keep = fe == e && e /= noEpoch
+    when keep $ setConnReportPending db connId True
+    pure keep
+  when kept $ leaseReportResync c connId
+
+-- | The kept report of the connection is acted on when this device holds it and its keys are agreed (RSOk): one more
+-- forced agreement of the keys with the peer, as the takeover's (take_ in finishForce), started in one transaction
+-- with the end of report_pending and the lease log entry (LLReported), so that a crash neither loses it nor starts it
+-- twice (the ratchet key waits for its delivery). Several reports before that make one agreement; a report after it
+-- makes another. Under the lock of the connection (the caller has it).
+leaseReportResync :: AgentClient -> ConnId -> AM ()
+leaseReportResync c connId =
+  whenM (withStore' c (`getConnReportPending` connId)) $ do
+    AgentConfig {e2eEncryptVRange, smpAgentVRange} <- asks config
+    g <- asks random
+    (pks, e2eParams) <- liftIO $ CR.generateRcvE2EParams @'C.X448 g (maxVersion e2eEncryptVRange) PQSupportOn
+    rk_ <- withStore c $ \db -> runExceptT $ do
+      ConnLease {holds, fe} <- liftIO $ getConnLease db connId
+      pending <- liftIO $ getConnReportPending db connId
+      ExceptT (getConn db connId) >>= \case
+        SomeConn _ (DuplexConnection cData@ConnData {pqSupport, ratchetSyncState = RSOk} _ sqs)
+          | pending && holds && fe /= noEpoch -> do
+              msgId <- storeRatchetKey db (L.head sqs) (maxVersion smpAgentVRange) e2eParams Nothing
+              liftIO $ do
+                when (pqSupport /= PQSupportOn) $ setConnPQSupport db connId PQSupportOn
+                setConnRatchetSync db connId RSStarted
+                setRatchetX3dhKeys db connId pks
+                setConnReportPending db connId False
+                createLeaseLog db connId LLReported fe
+              pure $ Just (cData {pqSupport = PQSupportOn} :: ConnData, sqs, msgId)
+        _ -> pure Nothing
+    forM_ rk_ $ \(cData, sqs, msgId) -> do
+      lift $ enqueueRatchetKeyMsgs c cData sqs msgId
+      atomically $ modifyTVar' (leaseReportsResynced c) (+ 1)
+
+-- | The keys of the connection were agreed (RSOk), under its lock (processSMP): a kept report is acted on now. A failure
+-- leaves the report kept, for the next report or the next agreement.
+leaseReportOnSync :: AgentClient -> ConnId -> AM ()
+leaseReportOnSync c connId = void $ tryAllErrors $ leaseReportResync c connId
+
+-- | The holder cannot give the connection at this moment (it has a message to send or to acknowledge, or its
+-- fence is closed). The other device asks again only after seconds, and a holder that receives all the time
+-- (a group, a contact that writes) can be busy every time it is asked. So the holder tries again itself for
+-- some seconds, in the short times between its work: one thread for a connection, for the device that asked
+-- first. It stops when the connection is given to that device, or after 10 seconds.
+-- Also a device that does not have the connection keeps the request for this time: a request reaches all devices
+-- once, and a connection that was on its way to this device when the request came was asked for again only by
+-- the timer of the other device (seconds for each device that the connection passed). The device gives the
+-- connection when it gets it and has sent (leaseWanted).
+-- Only a device that asked for the connection itself and waits for it keeps the request: a device that gave the
+-- connection and got a second request of the same device after that kept it, and gave the connection away again
+-- when it had it the next time, seconds later, to a device that did not want it any more.
+-- A device that never had the connection has no record of it and cannot tell whose it is: it keeps such a request
+-- apart (keepLeaseRequest), and this starts when the grant brought the connection (acceptGrant).
+-- It stops when the device that asked sends another lease message about this connection or the user
+-- (processLeaseMsg), as a kept request. When this device gets the connection while it tries, it tries until a
+-- second after it stops keeping the connection for itself (leaseWantedFor, grantConnection), not only for 10
+-- seconds from the request: the end of the trying and the end of the keeping were both 10 seconds, and the
+-- connection was given only when the last try came after the end of the keeping (E9q2b).
+retryGrant :: AgentClient -> ConnId -> ConnId -> AM ()
+retryGrant c deviceConnId connId = do
+  retryStart <- liftIO getCurrentTime
+  let retryKey = (deviceConnId, retryStart)
+  whenM (atomically $ stateTVar (leaseAsked c) $ \m -> if M.member connId m then (False, m) else (True, M.insert connId retryKey m)) $
+    void . lift . forkIO $ do
+      let loop :: UTCTime -> AM' ()
+          loop retryEnd = do
+            liftIO $ threadDelay 100000
+            r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
+              ifM ((/= Just retryKey) . M.lookup connId <$> readTVarIO (leaseAsked c)) (pure True) $
+                ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
+                  granted <- grantConnection c deviceConnId connId
+                  when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+                  pure granted
+            case r of
+              Right False -> do
+                now <- liftIO getCurrentTime
+                wanted <- M.lookup connId <$> readTVarIO (leaseWanted c)
+                let retryEnd' = case wanted of
+                      Just (Just t) -> max retryEnd $ addUTCTime (leaseWantedFor + 1) t
+                      _ -> retryEnd
+                when (now < retryEnd') $ loop retryEnd'
+              _ -> pure ()
+      loop (addUTCTime leaseRequestKept retryStart) `E.finally` atomically (modifyTVar' (leaseAsked c) $ M.update (\r -> if r == retryKey then Nothing else Just r) connId)
+
+-- | A request for a connection that this device has no record of. A device gets its connections with grants, so
+-- this is the state of a device that asked for a connection for the first time while its grant is on its way: the
+-- device that had the connection gave it away and drops the request, and without this the request was lost here
+-- too (the other device got the connection only when it asked again, E9q2).
+-- The request is kept in memory for 10 seconds, as a request to a device that has the connection (retryGrant):
+-- - only when this device asked for the connection itself and waits for it (leaseWanted), as there;
+-- - one for a connection and a user, of the device that asked first;
+-- - for the user of the device connection that it came by. Only a grant that is accepted for the same user reads
+--   it (acceptGrant), and the connection belongs to that user then. Without a record of the connection its user
+--   is not known here, so the request of a device of another user of this agent is kept apart: it does not
+--   replace this user's request, and it is never answered with this user's connection.
+-- Called under the lock of the connection.
+keepLeaseRequest :: AgentClient -> UserId -> ConnId -> ConnId -> AM ()
+keepLeaseRequest c userId deviceConnId connId =
+  whenM (M.member connId <$> readTVarIO (leaseWanted c)) $ do
+    now <- liftIO getCurrentTime
+    atomically $ modifyTVar' (leaseReqs c) $ M.alter (Just . keep now) (userId, connId)
+  where
+    keep now = \case
+      Just r@(_, t) | diffUTCTime now t < leaseRequestKept -> r
+      _ -> (deviceConnId, now)
+
+-- | The request that was kept for the connection before this device had it, to answer now: the grant that brought
+-- the connection was accepted for this user. Not a request that is older than 10 seconds: the device asked again,
+-- or gave up. A request of the device that gave the connection is not here: its grant dropped it (processLeaseMsg).
+takeLeaseRequest :: AgentClient -> UserId -> ConnId -> UTCTime -> STM (Maybe ConnId)
+takeLeaseRequest c userId connId now =
+  stateTVar (leaseReqs c) $ \m -> (M.lookup (userId, connId) m >>= fresh, M.delete (userId, connId) m)
+  where
+    fresh (deviceConnId, t)
+      | diffUTCTime now t < leaseRequestKept = Just deviceConnId
+      | otherwise = Nothing
+
+leaseRequestKept :: NominalDiffTime
+leaseRequestKept = 10
+
+-- | How long a device that asked for a connection and got it keeps it for itself when it does not send.
+leaseWantedFor :: NominalDiffTime
+leaseWantedFor = 10
+
+-- | Gives the connection to the device that asked for it, when this device holds it and has nothing to deliver.
+-- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
+grantConnection :: AgentClient -> ConnId -> ConnId -> AM Bool
+grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" $ do
+  -- R-FENCE: a holder gives a connection away only while the fence is open.
+  -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
+  fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
+  kept' <- S.member connId <$> readTVarIO (leaseKept c)
+  -- A device that asked for the connection and got it has not sent yet: the chat learns of the connection after
+  -- the subscription, and the request of another device that waited for the lock of the connection in that time
+  -- would take the connection before it was used (three devices passed a connection around and none of them
+  -- sent). The request is granted after the device sent, or 10 seconds after it got the connection.
+  now <- liftIO getCurrentTime
+  wanted <- atomically $ stateTVar (leaseWanted c) $ \m -> case M.lookup connId m of
+    Just (Just t) | diffUTCTime now t < leaseWantedFor -> (True, m)
+    Just (Just _) -> (False, M.delete connId m)
+    _ -> (False, m)
+  let kept = kept' || wanted
+  withStore' c (`getConn` connId) >>= \case
+    Right (SomeConn _ (DuplexConnection ConnData {userId, ratchetSyncState = RSOk} rqs _)) -> do
+      g <- asks random
+      newDeviceId <- atomically $ C.randomBytes 16 g
+      granted <- withStore c $ \db -> runExceptT $ do
+        lease@ConnLease {holds, epoch = Epoch n0 _, fe} <- liftIO $ getConnLease db connId
+        -- E9vf1: above the grant of this device that is not sent yet, if any. The epoch here can go down to the start
+        -- of a newer chain (processForcedNotice), so n + 1 could be the epoch of an older grant of this device whose
+        -- parts still wait in the queue: the parts and the store entries of a grant are found by its epoch.
+        n <- liftIO $ maybe n0 (\(_, Epoch gn _, _) -> max n0 gn) <$> getLeaseGrant db connId
+        hasWork <- liftIO $ connHasWork db connId
+        device <- liftIO $ getDeviceConn db connId
+        -- not to a device that left or was removed: its connection is being deleted, a grant would not reach it
+        targetLive <- liftIO $ (&&) <$> deviceConnLive db deviceConnId <*> (not <$> deviceConnForgotten db deviceConnId)
+        -- Lease.tla ProcessG req: rat[d].g # 0. A connection without a ratchet is not given (E9vf2): the device that
+        -- gets it could not use it. A device that took it by force has none until the keys are agreed, and an agent
+        -- that stopped inside a forced takeover before E9vf2 could be left without one and with RSOk.
+        hasRatchet <- liftIO $ connHasRatchet db connId
+        if not fenceOpen' || not holds || hasWork || isJust device || kept || not targetLive || not hasRatchet
+          then do
+            fenceWhy <- liftIO $ readTVarIO (leaseFenceWhy c)
+            let why = T.unwords $ ["fence (" <> fenceWhy <> ")" | not fenceOpen'] <> ["work" | hasWork] <> ["device" | isJust device] <> ["kept" | kept'] <> ["wanted" | wanted] <> ["gone" | not targetLive] <> ["no ratchet" | not hasRatchet]
+            when holds $ liftIO $ createLeaseLog db connId (LLRefused why) (Epoch n0 "")
+            pure False
+          else do
+            snapshot <- ExceptT $ exportConnSnapshot db connId
+            liftIO $ do
+              deviceId <- getOrCreateDeviceId db userId newDeviceId
+              let epoch' = Epoch (n + 1) deviceId
+              setConnLease db connId (lease {holds = False, epoch = epoch'} :: ConnLease)
+              setConnGrantedTo db connId deviceConnId
+              dropConnRatchet db connId
+              createLeaseGrant db LeaseGrant {connId, toConnId = deviceConnId, epoch = epoch', fe, snapshot = smpEncode snapshot}
+              createLeaseLog db connId LLGranted epoch'
+            pure True
+      when granted $ do
+        -- For withdrawGrant: the parts of this grant are put into the queue of the device connection after this,
+        -- by the thread that has the lock of the device connection (sendLeaseGrants), so each has a later number.
+        (ConnLease {epoch = granted'}, lastId) <- withStore' c $ \db -> (,) <$> getConnLease db connId <*> getLastInternalId db deviceConnId
+        atomically $ modifyTVar' (leaseGrantsOwn c) $ M.insert connId (deviceConnId, granted', lastId)
+        atomically $ removeSubscriptions c [connId] (L.toList rqs)
+        atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE False)
+      pure granted
+    _ -> pure False
+
+-- | Puts the parts of the grants to this device into its delivery queue.
+-- A grant can still be sent more than once (the agent stopped after it put the parts into the queue and before it
+-- recorded that, or the router got a part and the agent stopped before it knew): the receiver accepts an epoch once.
+sendLeaseGrants :: AgentClient -> Connection c -> AM ()
+sendLeaseGrants c = \case
+  DuplexConnection cData@ConnData {connId = deviceConnId} _ sqs -> do
+    grants <- withStore' c (`getLeaseGrants` deviceConnId)
+    forM_ grants $ \LeaseGrant {connId, epoch, fe, snapshot} -> do
+      let ps = splitParts snapshot
+          parts = fromIntegral $ length ps
+      -- A grant stays in the store until its last part is sent (see the SENT of the delivery): when the device
+      -- connection is deleted before that, the device did not get the grant and this device takes the connection
+      -- back (reclaimGrants). A grant that is in the delivery queue is not put there again.
+      -- The grant, not the connection: the device can give the connection back and get it again before the
+      -- delivery of the first grant is recorded as sent here.
+      queued <- (\m -> (connId, epoch) `elem` [g | ((d, _), g) <- M.toList m, d == deviceConnId]) <$> readTVarIO (leaseGrantMsgs c)
+      -- leaseGrantMsgs is empty when the agent starts, so the store says where the parts are (E9g2): the message
+      -- with the last part is recorded in the grant when the parts are in the queue. Before that an agent that
+      -- started while the other device was offline put all parts into the queue again, at every start.
+      unless queued $ withStore' c (\db -> getLeaseGrantState db connId epoch) >>= \case
+        LGUnsent -> do
+          -- the delivery of the last part can end before its message is recorded here: it waits (leaseGrantsQueuing)
+          atomically $ modifyTVar' (leaseGrantsQueuing c) (+ 1)
+          (`allFinally` atomically queued') $ do
+            mIds <- forM (zip [0 ..] ps) $ \(partNo, part) ->
+              fst <$> enqueueMessages c cData sqs SMP.noMsgFlags (A_MSG $ smpEncode $ DMLease LMGrant {connId, epoch, forcedEpoch = fe, partNo, parts, part})
+            case reverse mIds of
+              mId : _ -> do
+                sent <- atomically $ do
+                  sent <- S.member (deviceConnId, mId) <$> readTVar (leaseSentMsgs c)
+                  unless sent $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+                  pure sent
+                -- when the grant was deleted in the meantime (its last part was sent) nothing is recorded
+                withStore' c $ \db -> if sent then deleteLeaseGrant db connId epoch else setLeaseGrantMsg db connId epoch mId
+              [] -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+        -- the parts wait in the queue since before the agent started: they are not put there again
+        LGQueued mId -> do
+          atomically $ modifyTVar' (leaseGrantMsgs c) $ M.insert (deviceConnId, mId) (connId, epoch)
+          -- The delivery can send the part and delete the grant between the read of the state and this entry (it
+          -- removes the entry first, then the grant, then the delivery): the entry would stay.
+          withStore' c (\db -> getLeaseGrantState db connId epoch) >>= \case
+            LGQueued _ -> pure ()
+            _ -> atomically $ modifyTVar' (leaseGrantMsgs c) $ M.delete (deviceConnId, mId)
+        -- the last part was sent and the agent stopped before it deleted the grant
+        LGSent -> withStore' c $ \db -> deleteLeaseGrant db connId epoch
+        LGGone -> pure ()
+  _ -> pure ()
+  where
+    queued' = do
+      n <- stateTVar (leaseGrantsQueuing c) $ \n -> (n - 1, n - 1)
+      when (n <= 0) $ writeTVar (leaseSentMsgs c) S.empty
+    splitParts s
+      | B.length s <= grantPartSize = [s]
+      | otherwise = let (p, rest) = B.splitAt grantPartSize s in p : splitParts rest
+
+-- | Keeps the part of a grant; with all its parts, takes the connection if the grant is newer than what this device
+-- knows, chain first (E9vf1; E8, F28, mode "fix"): its chain (fe, the forced takeover that it descends from) is newer
+-- than the last forced takeover that this device has seen (fs), or it is that chain and the grant is above the epoch
+-- that this device knows in it. A grant of an older chain is refused (fe < fs). Then this device holds and subscribes.
+-- The epoch is compared within the chain only: epochs are taken from each device's own view, and the counter of
+-- an older chain can be above the counters of a newer one.
+acceptGrant :: AgentClient -> UserId -> ConnId -> ConnId -> Epoch -> Epoch -> Int -> Int -> ByteString -> AM ()
+acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
+  ps <- withStore' c $ \db -> do
+    saveGrantPart db deviceConnId connId fe epoch partNo part
+    getGrantParts db deviceConnId connId fe epoch
+  when (map fst ps == [0 .. parts - 1]) $ do
+    accepted <- withConnLock c connId "acceptGrant" $ withStore c $ \db -> runExceptT $ do
+      -- also what a notice of a forced takeover said before this device had the connection (for this user only)
+      (knownEpoch, fs) <- liftIO $ getLeaseBounds db userId connId
+      left <- liftIO $ userLeft db userId
+      let newer = fe > fs || (fe == fs && epoch > knownEpoch)
+      accepted <- case smpDecode $ B.concat $ map snd ps of
+        Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && newer && not left -> do
+          ExceptT $ importConnSnapshot db userId snapshot
+          liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}
+          -- the lease has all that the notice said now (fs = fe >= the epoch of the notice, a chain start)
+          liftIO $ deleteLeaseNotice db userId connId
+          liftIO $ createLeaseLog db connId LLAccepted epoch
+          pure True
+        _ -> False <$ liftIO (createLeaseLog db connId LLRejected epoch)
+      liftIO $ deleteGrantParts db deviceConnId connId
+      pure accepted
+    when accepted $ do
+      ts <- liftIO getCurrentTime
+      atomically $ modifyTVar' (leaseWanted c) $ M.adjust (const $ Just ts) connId
+      -- The request of another device that came before this grant (keepLeaseRequest): this device gives the
+      -- connection to it when it has sent, or after 10 seconds (grantConnection), without another request.
+      -- After the lock of the connection: a request is kept only under it, while the connection is not here.
+      atomically (takeLeaseRequest c userId connId ts) >>= mapM_ (\reqDeviceConnId -> retryGrant c reqDeviceConnId connId)
+    -- subscribing waits for the router: not in the thread that processes the messages from the routers
+    -- (the fence can be closed until the grant is acknowledged: the queues are subscribed later then)
+    when accepted . void . lift . forkIO $ subscribeIfHeld c connId "acceptGrant"
+#endif
+
+-- | Diagnostic: why the fence keeps the connection from receiving or sending, in the lease log (a reason that is
+-- the last entry already is not written again). The reason is the last one that the fence found.
+logFenceClosed :: AgentClient -> ConnId -> Text -> AM' ()
+#if !defined(dbPostgres)
+logFenceClosed c connId what = do
+  why <- readTVarIO (leaseFenceWhy c)
+  void . runExceptT . withStore' c $ \db -> do
+    ConnLease {epoch} <- getConnLease db connId
+    createLeaseLog db connId (LLRefused $ what <> " fence (" <> why <> ")") epoch
+#else
+logFenceClosed _ _ _ = pure ()
+#endif
+
+-- | The connection, when this device holds it: commands that change the connection or its queues,
+-- or send to the peer, belong to the holder.
+getHeldConn :: AgentClient -> ConnId -> String -> AM SomeConn
+getHeldConn c connId cmd = do
+  held <- withStore' c (`connHeld` connId)
+  unless held $ throwE $ CONN NOT_HELD cmd
+  withStore c (`getConn` connId)
+
 synchronizeRatchet' :: AgentClient -> ConnId -> PQSupport -> Bool -> AM ConnectionStats
 synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchronizeRatchet" $ do
-  withStore c (`getConn` connId) >>= \case
+  getHeldConn c connId "synchronizeRatchet" >>= \case
     SomeConn _ (DuplexConnection cData@ConnData {pqSupport} rqs sqs)
       | ratchetSyncAllowed cData || force -> do
           -- check queues are not switching?
@@ -2961,15 +4648,27 @@ synchronizeRatchet' c connId pqSupport' force = withConnLock c connId "synchroni
     _ -> throwE $ CMD PROHIBITED "synchronizeRatchet: not duplex"
 
 ackQueueMessage :: AgentClient -> RcvQueue -> SMP.MsgId -> AM (Maybe ATransmission)
-ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvSwchStatus} srvMsgId = do
+ackQueueMessage c rq@RcvQueue {userId, connId, server, rcvId, rcvSwchStatus} srvMsgId = do
   incSMPServerStat c userId server ackAttempts
+  sentAt <- liftIO getFenceTime
   tryAllErrors (sendAck c rq srvMsgId) >>= \case
-    Right drained -> sendMsgNtf ackMsgs $ drained && rcvSwchStatus == Just RSReceivedQEND
-    Left (SMP _ SMP.NO_MSG) -> sendMsgNtf ackNoMsgErrs False
+    Right drained -> do
+      -- the router answered OK: the queue was empty (R-FENCE, deviceEmptyAt), only for the queues of the devices
+      when drained $ liftIO getFenceTime >>= \answeredAt -> atomically $ whenM (TM.member (server, rcvId) (deviceUnacked c)) $ TM.insert (server, rcvId) (sentAt, answeredAt) (deviceEmptyAt c)
+      deviceAcked
+      sendMsgNtf ackMsgs (drained && rcvSwchStatus == Just RSReceivedQEND)
+    Left (SMP _ SMP.NO_MSG) -> deviceAcked >> sendMsgNtf ackNoMsgErrs False
     Left e -> do
       unless (temporaryOrHostError e) $ incSMPServerStat c userId server ackOtherErrs
+      -- the queue of a device is not at its router: the lease fence of the user is closed for good (E9f3b)
+      case e of
+        SMP _ SMP.AUTH -> withStore' c $ \db -> markDeviceRcvAuth db connId rcvId
+        _ -> pure ()
       throwE e
   where
+    -- the lease fence: the router answered, the next message from this device, if there is one, is received
+    deviceAcked =
+      atomically $ whenM (isJust <$> TM.lookupDelete (server, rcvId) (deviceUnacked c)) $ modifyTVar' (deviceAckSeq c) (+ 1)
     sendMsgNtf stat ended = do
       incSMPServerStat c userId server stat
       ifM (liftIO $ hasGetLock c rq)
@@ -3029,6 +4728,8 @@ prepareDeleteConnections_ ::
   [ConnId] ->
   AM (Map ConnId (Either AgentErrorType ()), [RcvQueue], [ConnId])
 prepareDeleteConnections_ getConnections c waitDelivery connIds = do
+  -- the connection to another device of the user: what was given to it and not sent comes back
+  forM_ connIds $ \connId -> void $ tryAllErrors $ reclaimGrants c connId
   conns <- withStore' c (`getConnections` connIds)
   let res@(delRs, rqs, connIds') = foldr partitionResultsConns (M.empty, [], []) $ zip connIds conns
   atomically $ removeSubscriptions c connIds' rqs
@@ -3059,7 +4760,11 @@ prepareDeleteConnections_ getConnections c waitDelivery connIds = do
 
 deleteConnQueues :: AgentClient -> NetworkRequestMode -> Bool -> Bool -> [RcvQueue] -> AM' (Map ConnId (Either AgentErrorType ()))
 deleteConnQueues c nm waitDelivery ntf rqs = do
-  rs <- connResults <$> (deleteQueueRecs =<< deleteQueues c nm rqs)
+  -- The queues of a connection that another device of the user has are removed from this device only:
+  -- at the routers they belong to the device that has the connection.
+  held <- S.fromList . map fst . filter snd . rights <$> withStoreBatch' c (\db -> map (\cId -> (cId,) <$> connHeld db cId) $ S.toList $ S.fromList $ map qConnId rqs)
+  let (heldRqs, otherRqs) = partition ((`S.member` held) . qConnId) rqs
+  rs <- connResults <$> (deleteQueueRecs . (map (,Right ()) otherRqs <>) =<< deleteQueues c nm heldRqs)
   let connIds = M.keys $ M.filter isRight rs
   deliveryTimeout <- if waitDelivery then asks (Just . connDeleteDeliveryTimeout . config) else pure Nothing
   cIds_ <- L.nonEmpty . catMaybes . rights <$> withStoreBatch' c (\db -> map (deleteConn db deliveryTimeout) connIds)
@@ -3483,13 +5188,28 @@ getNextSMPServer c userId = getNextServer c userId storageSrvs
 {-# INLINE getNextSMPServer #-}
 
 subscriber :: AgentClient -> AM' ()
-subscriber c@AgentClient {msgQ, subQ} = run $ forever $ do
-  t <- atomically $ readTBQueue msgQ
-  agentOperationBracket c AORcvNetwork waitUntilActive $
-    processSMPTransmissions c t
+-- | Passes the LEASE events to the client, in their order (see leaseQ).
+leaseNotifier :: AgentClient -> AM' ()
+leaseNotifier AgentClient {leaseQ, subQ} = forever $ atomically (readTQueue leaseQ) >>= atomically . writeTBQueue subQ
+
+subscriber c@AgentClient {msgQ, subQ, rcvBusy, rcvDone} = run $ forever $ do
+  t <- atomically $ readTBQueue msgQ <* writeTVar rcvBusy True
+  -- the lease fence waits until what was received is processed
+  agentOperationBracket c AORcvNetwork waitUntilActive (processSMPTransmissions c t)
+    `E.finally` atomically (writeTVar rcvBusy False >> modifyTVar' rcvDone (+ 1))
   where
     run a = a `catchOwn` \e -> notify $ CRITICAL True $ "Agent subscriber stopped: " <> show e
     notify err = atomically $ writeTBQueue subQ ("", "", AEvt SAEConn $ ERR err)
+
+-- | While the device is in use, the sessions of the device connections are confirmed before the fence needs it.
+leaseFenceMonitor :: AgentClient -> AM' ()
+leaseFenceMonitor c = do
+  FenceConfig {fenceInterval} <- asks $ leaseFence . config
+  forever $ do
+    liftIO $ threadDelay' $ diffToMicroseconds $ fenceInterval / 4
+    active <- liftIO $ E.tryAny $ waitUntilActive c
+    foreground <- (ASForeground ==) <$> readTVarIO (agentState c)
+    when (isRight active && foreground) $ void $ E.tryAny $ confirmLeaseFence c
 
 maxRatchetKeyHashes :: Int
 maxRatchetKeyHashes = 100
@@ -3580,8 +5300,18 @@ cleanupManager c@AgentClient {subQ} = do
           withStore c (`getConn` connId) >>= \case
             SomeConn _ (DuplexConnection _ rqs _) -> do
               let (ended, current) = L.partition ((Just RSReceivedQEND ==) . rcvSwchStatus) rqs
+              -- On a connection to another device of the user an old queue is given up only while it is subscribed
+              -- and none of its messages waits for its acknowledgement: its router delivered what it had. A message
+              -- that its router accepted before the rotation is in this queue only, and it can be a notice of a
+              -- forced takeover: while the router cannot be reached the queue stays, and the lease fence, which waits
+              -- for the subscriptions of all queues of the device connections, stays closed (deviceFenceOpen; E9f3;
+              -- E8, F16, 2).
+              isDevice <- withStore' c (`connIsDevice` connId)
+              let readOut rq =
+                    atomically $
+                      (&&) <$> hasActiveSubscription c rq <*> (not <$> TM.member (qServer rq, queueId rq) (deviceUnacked c))
               whenM (anyM $ map (atomically . hasActiveSubscription c) current) $
-                forM_ ended $ \rq ->
+                forM_ ended $ \rq -> whenM (if isDevice then readOut rq else pure True) $
                   if deleteErrors rq + 1 < maxErrs
                     then withStore' c (`incRcvDeleteErrors` rq)
                     else deleteRcvQueueAsync c rq
@@ -3688,7 +5418,9 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
       smpMsg
       pendingMsgs =
         withConnLock c connId "processSMP" $ case smpMsg of
-          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> do
+          -- a message to a connection held by another device stays at the router for the holder:
+          -- it is not processed and not acknowledged
+          SMP.MSG msg@SMP.RcvMessage {msgId = srvMsgId} -> whenM (withStore' c (`connHeld` connId)) $ whenM rcvFenceOpen $ unlessM holdForOldQueue $ do
             incSMPServerStat c userId srv recvMsgs
             void . handleNotifyAck $ do
               msg' <- decryptSMPMessage rq msg
@@ -3696,6 +5428,43 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                 SMP.ClientRcvMsgBody {msgTs = srvTs, msgFlags, msgBody} -> processClientMsg srvTs msgFlags msgBody
                 SMP.ClientRcvMsgQuota {} -> queueDrained >> ack
             where
+              -- R-FENCE: the holder reads the queue of a leased connection only while the fence is open.
+              -- The message it does not read is not acknowledged: the router delivers it again when the queue
+              -- is subscribed, and it is subscribed when the fence opens.
+              -- A message from another device is not acknowledged yet: it closes the fence.
+              rcvFenceOpen =
+                ifM
+                  (withStore' c (`connIsDevice` connId))
+                  (True <$ atomically (TM.insert (srv, rId) srvMsgId $ deviceUnacked c))
+                  (ifM (lift $ leaseFenceOpen c fenceReceive connId) (pure True) (False <$ (lift (logFenceClosed c connId "receive") >> subscribeLater)))
+              -- E8, F18, Q2 (E9f3): on a connection to another device of the user the messages of a new queue are read
+              -- only when the queue that it replaces is finished (QEND was read on it, and it is deleted). A message
+              -- that the router of the old queue accepted before the other device processed QADD is only in the old
+              -- queue, and the later messages are in the new one too: read first, they would be processed before it.
+              -- The lease messages of a device are read in their order (PARK-DONE, F13, F15). The message stays at the
+              -- router (subscribeLater), and it is not acknowledged: it closes the lease fence meanwhile
+              -- (rcvFenceOpen). The device that sends removes the old queue only when QEND was sent to it (AM_QEND_).
+              holdForOldQueue = case conn of
+                DuplexConnection _ rqs _
+                  | any (\q -> dbQId q /= dbQId rq && isJust (rcvSwchStatus q)) rqs ->
+                      ifM
+                        (withStore' c (`connIsDevice` connId))
+                        (True <$ (logServer "<--" c srv rId "MSG held: the replaced queue is not finished" >> subscribeLater))
+                        (pure False)
+                _ -> pure False
+              -- The message stays at the router: it is delivered again when the queue is subscribed again.
+              -- That is done a moment later and whatever the state of the subscription is now: when this message
+              -- came during another subscription of the queue, the answer to it marks the queue as subscribed after
+              -- this, and without a new subscription the message would stay at the router until the next connection.
+              -- Under the lock of the connection, and only while this device has it (see acceptGrant).
+              subscribeLater = void . lift . forkIO $ do
+                liftIO $ threadDelay 1000000
+                void . tryAllErrors' $ withConnLock c connId "subscribeLater" $
+                  whenM (withStore' c (`connHeld` connId)) $ do
+                    atomically $ do
+                      SS.deleteSub tSess rId $ currentSubs c
+                      SS.addPendingSub tSess (rcvQueueSub rq) $ currentSubs c
+                    lift $ resubscribeSMPSession c tSess
               queueDrained = case conn of
                 DuplexConnection _ _ sqs -> void $ enqueueMessages c cData sqs SMP.noMsgFlags $ A_QCONT (sndAddress rq)
                 _ -> pure ()
@@ -3748,8 +5517,9 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                               -- note that there is no ACK sent for A_MSG, it is sent with agent's user ACK command
                               A_MSG body -> do
                                 logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
-                                notify $ MSG msgMeta msgFlags body
-                                pure ACKPending
+                                deviceMsgBody c connId body >>= \case
+                                  Right body' -> notify (MSG msgMeta msgFlags body') >> ackDevice
+                                  Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel msgId
                               A_RCVD rcpts -> qDuplex conn'' "RCVD" $ messagesRcvd rcpts msgMeta
                               A_QCONT addr -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QCONT" (continueSending srvMsgId addr)
                               QADD qs -> notifyIntegrity msgMeta >> qDuplexAckDel conn'' "QADD" (qAddMsg srvMsgId qs)
@@ -3759,7 +5529,8 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                               -- any message in the new queue will mark it active and trigger deletion of the old queue
                               QTEST _ -> notifyIntegrity msgMeta >> logServer "<--" c srv rId ("MSG <QTEST>:" <> logSecret' (SMP.unMsgId srvMsgId)) >> ackDel msgId
                               QEND addrs -> qDuplexAckDel conn'' "QEND" $ qEndMsg srvMsgId addrs
-                              EREADY _ -> qDuplexAckDel conn'' "EREADY" $ ereadyMsg rcPrev
+                              -- R-REPORT (E9vf3b): a kept report is acted on after the EREADY of this device is queued
+                              EREADY _ -> qDuplexAckDel conn'' "EREADY" $ \cn -> ereadyMsg rcPrev cn >> leaseReportOnSync c connId
                             where
                               qDuplexAckDel :: Connection c -> String -> (Connection 'CDuplex -> AM ()) -> AM ACKd
                               qDuplexAckDel conn'' name a = qDuplex conn'' name a >> ackDel msgId
@@ -3769,8 +5540,29 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                     let cData'' = (toConnData conn') {ratchetSyncState = RSOk} :: ConnData
                                         conn'' = updateConnection cData'' conn'
                                     cStats <- connectionStats c conn''
+                                    -- the ratchet is agreed again: on a connection to another device of the user, what
+                                    -- this device knows of the leases is sent again, then its end and the confirmation.
+                                    -- The other device can have lost a message of this one (E9f3; E8, F18, Q1). Both
+                                    -- devices come here, each at the first message of the other after the ratchet was
+                                    -- agreed. Before the state is set: when sending fails, the next message comes here
+                                    -- again and sends it all again (what was sent twice gives the same result there),
+                                    -- as this message is processed again only as a duplicate (E8, F19, (1a)).
+                                    case conn'' of
+                                      DuplexConnection cData3 _ sqs ->
+                                        whenM (withStore' c (`connIsDevice` connId)) $
+                                          deviceLeaseState c connId True >>= mapM_ (enqueueMessages c cData3 sqs SMP.noMsgFlags . A_MSG . smpEncode . DMLease)
+                                      _ -> pure ()
                                     notify $ RSYNC RSOk Nothing cStats
                                     withStore' c $ \db -> setConnRatchetSync db connId RSOk
+                                    -- R-REPORT (E9vf3b): a report kept while the keys were agreed is acted on now, or,
+                                    -- at an EREADY, after this device queued its own EREADY (ereadyMsg): the device
+                                    -- whose ratchet was initialised as receiving reaches RSOk at the other side's EREADY
+                                    -- and answers it with one, which ends the agreement at the other side. A ratchet key
+                                    -- sent before that answer comes to the other side while it is RSAgreed: it agrees the
+                                    -- new keys without ever reaching RSOk with the old ones (b25, RCRelayed).
+                                    case aMessage of
+                                      EREADY _ -> pure ()
+                                      _ -> leaseReportOnSync c connId
                                     pure conn''
                                 | otherwise = pure conn'
                           Right Nothing -> prohibited "msg: bad agent msg" >> ack
@@ -3785,7 +5577,10 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                     let firstTs = snd $ recipient msgMeta
                                         brokerTs = snd $ broker msgMeta
                                     now <- liftIO getCurrentTime
-                                    if attempts >= rcvExpireCount && diffUTCTime now firstTs >= rcvExpireInterval
+                                    -- not on a connection to another device of the user: a lease message that is
+                                    -- not processed is not dropped (E9f3; E8, F18, Q1)
+                                    isDevice <- withStore' c (`connIsDevice` connId)
+                                    if not isDevice && attempts >= rcvExpireCount && diffUTCTime now firstTs >= rcvExpireInterval
                                       then do
                                         notify $ ERR (AGENT $ A_DUPLICATE $ Just DroppedMsg {brokerTs, attempts})
                                         ackDel internalId
@@ -3793,20 +5588,41 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                         liftEither (parse smpP (AGENT $ A_MESSAGE "parse msg body 1") agentMsgBody) >>= \case
                                           AgentMessage _ (A_MSG body) -> do
                                             logServer "<--" c srv rId $ "MSG <MSG>:" <> logSecret' (SMP.unMsgId srvMsgId)
-                                            notify $ MSG msgMeta {redelivered = True} msgFlags body
-                                            pure ACKPending
+                                            deviceMsgBody c connId body >>= \case
+                                              -- from another device: the client got it when it came first or, after a
+                                              -- restart, from the store (redeliverDeviceMsgs); the router has it only
+                                              -- because its acknowledgement failed
+                                              Right body' ->
+                                                ifM
+                                                  (withStore' c (`connIsDevice` connId))
+                                                  ack
+                                                  (notify (MSG msgMeta {redelivered = True} msgFlags body') $> ACKPending)
+                                              -- a lease message is acknowledged after it is processed: this one was not processed
+                                              Left leaseMsg -> processLeaseMsg c conn leaseMsg >> ackDel internalId
                                           AgentMessage _ (A_RCVD rcpts) -> qDuplex conn' "RCVD" $ messagesRcvd rcpts msgMeta {redelivered = True}
                                           _ -> ackDel internalId
                               _ -> checkDuplicateHash e encryptedMsgHash >> ack
                           Left (AGENT (A_CRYPTO e)) -> do
                             incSMPServerStat c userId srv recvCryptoErrs
                             exists <- withStore' c $ \db -> checkRcvMsgHashExists db connId encryptedMsgHash
-                            unless exists notifySync
+                            -- E8, F18, Q1 (E9f3): a message of another device of the user that is lost here can have
+                            -- been a notice of a forced takeover or of a removal. The lease fence of the user is closed
+                            -- (deviceFenceOpen) until the device sent what it knows of the leases again after the
+                            -- ratchet was agreed again (deviceLeaseState); recorded before it is acknowledged.
+                            onDevice <- withStore' c (`connIsDevice` connId)
+                            unless exists $ when onDevice $ withStore' c (`markDeviceRcvLost` connId)
+                            unless exists $ notifySync onDevice
                             ack
                             where
-                              notifySync :: AM ()
-                              notifySync = qDuplex conn' "AGENT A_CRYPTO error" $ \connDuplex -> do
-                                let rss' = cryptoErrToSyncState e
+                              notifySync :: Bool -> AM ()
+                              notifySync onDevice = qDuplex conn' "AGENT A_CRYPTO error" $ \connDuplex -> do
+                                -- E8, F19, Q2 (E9f3): on a connection to another device of the user every message that
+                                -- cannot be decrypted is lost (an error that upstream lets pass without a resync,
+                                -- RSAllowed, too), and the other device sends its leases again only after a resync
+                                -- (resetRatchetSync): the client must synchronize the ratchet.
+                                let rss' = case cryptoErrToSyncState e of
+                                      RSAllowed | onDevice -> RSRequired
+                                      rss0 -> rss0
                                 whenM ((`elem` ([RSOk, RSAllowed, RSRequired] :: [RatchetSyncState])) <$> getRatchetSyncState) $ do
                                   let cData'' = (toConnData conn') {ratchetSyncState = rss'} :: ConnData
                                       conn'' = updateConnection cData'' connDuplex
@@ -3862,19 +5678,34 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                   Nothing -> pure conn'
               ack :: AM ACKd
               ack = enqueueCmd (ICAck rId srvMsgId) $> ACKd
+              -- A message from another device of the user is acknowledged to the router when it is stored, not when
+              -- the client acknowledges it: the next message of the queue comes at once, and the fence of the holder
+              -- (R-FENCE) waits only for what the agent did not read. The lease messages in it are processed before
+              -- this, as before. The client gets what it did not acknowledge from the store when the agent starts
+              -- (redeliverDeviceMsgs), and its acknowledgement does not go to the router (ackMessage').
+              ackDevice :: AM ACKd
+              ackDevice = ifM (withStore' c (`connIsDevice` connId)) ack (pure ACKPending)
               ackDel :: InternalId -> AM ACKd
               ackDel aId = enqueueCmd (ICAckDel rId srvMsgId aId) $> ACKd
+              -- E8, F18, Q1 (E9f3): a message of another device of the user that was not processed is not acknowledged.
+              -- It can be a notice of a forced takeover or of a removal: it stays at the router, and in deviceUnacked,
+              -- which keeps the lease fence closed, and it is processed again a moment later (subscribeLater), as a
+              -- duplicate when it was stored (the lease messages that were not acknowledged are processed again then).
               handleNotifyAck :: AM ACKd -> AM ACKd
-              handleNotifyAck m = m `catchAllOwnErrors` \e -> notify (ERR e) >> ack
+              handleNotifyAck m =
+                m `catchAllOwnErrors` \e -> do
+                  notify (ERR e)
+                  isDevice <- either (const True) id <$> tryAllErrors (withStore' c (`connIsDevice` connId))
+                  if isDevice then ACKPending <$ subscribeLater else ack
           SMP.END ->
-            atomically (ifM (activeClientSession c tSess sessId) (removeSubscription c tSess connId rq $> True) (pure False))
+            atomically (clearFenceWindows c >> ifM (activeClientSession c tSess sessId) (removeSubscription c tSess connId rq $> True) (pure False))
               >>= notifyEnd
             where
               notifyEnd removed
                 | removed = notify END >> logServer "<--" c srv rId "END"
                 | otherwise = logServer "<--" c srv rId "END from disconnected client - ignored"
           SMP.ENDS n idsHash ->
-            atomically (ifM (activeClientSession c tSess sessId) (SS.deleteServiceSub tSess (currentSubs c) $> True) (pure False))
+            atomically (clearFenceWindows c >> ifM (activeClientSession c tSess sessId) (SS.deleteServiceSub tSess (currentSubs c) $> True) (pure False))
               >>= notifyEnd
             where
               notifyEnd removed
@@ -3884,7 +5715,7 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                     logServer "<--" c srv rId "ENDS"
                 | otherwise = logServer "<--" c srv rId "ENDS from disconnected client - ignored"
           -- TODO [certs rcv] Possibly, we need to add some flag to connection that it was deleted
-          SMP.DELD -> atomically (removeSubscription c tSess connId rq) >> notify DELD
+          SMP.DELD -> atomically (clearFenceWindows c >> removeSubscription c tSess connId rq) >> notify DELD
           SMP.ERR e -> notify $ ERR $ SMP (B.unpack $ strEncode srv) e
           r -> unexpected r
         where
@@ -4114,6 +5945,10 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
           qAddMsg _ ((_, Nothing) :| _) _ = qError "adding queue without switching is not supported"
           qAddMsg srvMsgId ((qUri, Just addr) :| _) (DuplexConnection cData'@ConnData {connAgentVersion} rqs sqs) = do
             when (ratchetSyncSendProhibited cData') $ throwE $ AGENT (A_QUEUE "ratchet is not synchronized")
+            -- the older rotation is refused on a connection to another device of the user (checkDeviceRotation)
+            when (connAgentVersion < rpcAddressSMPAgentVersion) $
+              whenM (withStore' c (`connIsDevice` connId)) $
+                qError "QADD: a connection to a device rotates only with agent version 8"
             clientVRange <- asks $ smpClientVRange . config
             case qUri `compatibleVersion` clientVRange of
               Just qInfo@(Compatible sqInfo@SMPQueueInfo {queueAddress}) ->

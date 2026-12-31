@@ -431,6 +431,16 @@ data AEvent (e :: AEntity) where
   SERVICE_END :: SMPServer -> ServiceSub -> AEvent AENone
   SWITCH :: QueueDirection -> SwitchPhase -> ConnectionStats -> AEvent AEConn
   RSYNC :: RatchetSyncState -> Maybe AgentCryptoError -> ConnectionStats -> AEvent AEConn
+  -- | this device now holds the connection (True), or gave it to another device of the user (False)
+  LEASE :: Bool -> AEvent AEConn
+  -- | the device of this connection removed this device from the profile: this device stopped holding these
+  -- connections of the user when it read it (and all others of the user that it held)
+  DEV_REMOVED :: [ConnId] -> AEvent AEConn
+  -- | the router of the device of this connection refused a notice of the lease protocol (the message, a forced
+  -- takeover or a removal) with AUTH, and this device has no sign that the device is gone (E9vf4): the notice is
+  -- tried again, and what waits for it (a forced takeover, a removal) does not end until the router accepts it, the
+  -- user forgets or removes the device (only if it is off or wiped), or the connection is deleted
+  DEV_UNREACHABLE :: AgentMsgId -> AEvent AEConn
   SENT :: AgentMsgId -> Maybe SMPServer -> AEvent AEConn
   MWARN :: AgentMsgId -> AgentErrorType -> AEvent AEConn
   MERR :: AgentMsgId -> AgentErrorType -> AEvent AEConn
@@ -516,6 +526,9 @@ data AEventTag (e :: AEntity) where
   SERVICE_END_ :: AEventTag AENone
   SWITCH_ :: AEventTag AEConn
   RSYNC_ :: AEventTag AEConn
+  LEASE_ :: AEventTag AEConn
+  DEV_REMOVED_ :: AEventTag AEConn
+  DEV_UNREACHABLE_ :: AEventTag AEConn
   SENT_ :: AEventTag AEConn
   MWARN_ :: AEventTag AEConn
   MERR_ :: AEventTag AEConn
@@ -583,6 +596,9 @@ aEventTag = \case
   SERVICE_END {} -> SERVICE_END_
   SWITCH {} -> SWITCH_
   RSYNC {} -> RSYNC_
+  LEASE {} -> LEASE_
+  DEV_REMOVED {} -> DEV_REMOVED_
+  DEV_UNREACHABLE {} -> DEV_UNREACHABLE_
   SENT {} -> SENT_
   MWARN {} -> MWARN_
   MERR {} -> MERR_
@@ -2231,6 +2247,8 @@ data ConnectionErrorType
     NOT_ACCEPTED
   | -- | connection not available on reply confirmation/HELLO after timeout
     NOT_AVAILABLE
+  | -- | connection is held by another device of the user
+    NOT_HELD
   deriving (Eq, Read, Show, Exception)
 
 -- | Errors of another SMP agent.

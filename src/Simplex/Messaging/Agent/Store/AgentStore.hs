@@ -61,6 +61,19 @@ module Simplex.Messaging.Agent.Store.AgentStore
     removeRcvServiceAssocs,
     getConnIds,
     getConn,
+    connHeld,
+    getNotHeldConns,
+    connIsDevice,
+    deviceConnGone,
+    markDeviceRcvLost,
+    markConnSendDirty,
+    devicesRcvLost,
+    markDeviceRcvAuth,
+    devicesRcvAuth,
+    getDeviceConns,
+    getUserDeviceConns,
+    getConnDeviceConns,
+    deleteOrphanLeases,
     getDeletedConn,
     getConns,
     getConnSubs,
@@ -134,6 +147,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     updateSndMsgHash,
     createSndMsgDelivery,
     copyPendingSndDeliveries,
+    leaseNoticeWaits,
     countSndQueueDeliveries,
     getSndMsgViaRcpt,
     updateSndMsgRcpt,
@@ -356,6 +370,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -589,7 +604,12 @@ createConnRecord db connId ConnData {userId, connAgentVersion, enableNtfs, pqSup
     (userId, connId, cMode, connAgentVersion, BI enableNtfs, pqSupport, serviceRequestExpiresAt, BI True, createdAt)
 
 deleteConnRecord :: DB.Connection -> ConnId -> IO ()
-deleteConnRecord db connId = DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
+deleteConnRecord db connId = do
+#if !defined(dbPostgres)
+  -- what the lease of the connection knows of forced takeovers is kept for its user (E9f3; E8, F19, (ii))
+  keepConnLeaseTombstone db connId
+#endif
+  DB.execute db "DELETE FROM connections WHERE conn_id = ?" (Only connId)
 
 checkConfirmedSndQueueExists_ :: DB.Connection -> NewSndQueue -> IO Bool
 checkConfirmedSndQueueExists_ db SndQueue {server, sndId} =
@@ -1069,6 +1089,12 @@ copyPendingSndDeliveries db SndQueue {connId, dbQueueId = fromQueueId} SndQueue 
       WHERE conn_id = ? AND snd_queue_id = ? AND failed = 0
     |]
     (toQueueId, connId, fromQueueId)
+
+-- | The delivery of the message still waits (it was not deleted: the notices of a forced takeover that was
+-- cancelled are, E9f3).
+leaseNoticeWaits :: DB.Connection -> ConnId -> InternalId -> IO Bool
+leaseNoticeWaits db connId msgId =
+  not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, msgId) :: IO [Only Int])
 
 countSndQueueDeliveries :: DB.Connection -> SndQueue -> IO Int
 countSndQueueDeliveries db SndQueue {connId, dbQueueId} =
@@ -2622,6 +2648,116 @@ removeUserRcvServiceAssocs db userId =
 
 getConnIds :: DB.Connection -> IO [ConnId]
 getConnIds db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM connections WHERE deleted = 0"
+
+-- | Whether this device holds the connection: sending and receiving on it belong to the holder.
+connHeld :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+connHeld _ _ = pure True
+#else
+connHeld = getConnHolds
+#endif
+
+-- | The connections held by other devices: they are not subscribed here.
+getNotHeldConns :: DB.Connection -> IO (S.Set ConnId)
+#if defined(dbPostgres)
+getNotHeldConns _ = pure S.empty
+#else
+getNotHeldConns = getNotHeldConnIds
+#endif
+
+-- | Whether this is a connection to another device of the user.
+connIsDevice :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+connIsDevice _ _ = pure False
+#else
+connIsDevice db connId = isJust <$> getDeviceConn db connId
+#endif
+
+-- | This device has a sign that the device of this connection is gone: forgotten or removed by the user, or the
+-- connection is deleted (E9vf4). A notice of the lease protocol that its router refuses with AUTH counts as read
+-- only then.
+deviceConnGone :: DB.Connection -> ConnId -> IO Bool
+#if defined(dbPostgres)
+deviceConnGone _ _ = pure True
+#else
+deviceConnGone = getDeviceConnGone
+#endif
+
+-- | A message of another device of the user could not be decrypted here (E9f3; E8, F18, Q1).
+markDeviceRcvLost :: DB.Connection -> ConnId -> IO ()
+#if defined(dbPostgres)
+markDeviceRcvLost _ _ = pure ()
+#else
+markDeviceRcvLost db connId = setDeviceRcvLost db connId True
+#endif
+
+-- | A SEND of this leased connection may reach the router at a time that this device does not know (E9vf3b, R-REPORT:
+-- the connection is dirty, see setConnSendDirty). Nothing without the lease tables.
+markConnSendDirty :: DB.Connection -> ConnId -> IO ()
+#if defined(dbPostgres)
+markConnSendDirty _ _ = pure ()
+#else
+markConnSendDirty db connId = setConnSendDirty db connId True
+#endif
+
+-- | A message of one of these devices was lost here, and the device did not send its leases again yet: the lease
+-- fence is closed (E9f3).
+devicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesRcvLost _ _ = pure False
+#else
+devicesRcvLost = getDevicesRcvLost
+#endif
+
+-- | The router of this receive queue of a connection to another device of the user answered AUTH (E9f3b; E8, F11,
+-- Q1 (b)). Nothing for other connections.
+markDeviceRcvAuth :: DB.Connection -> ConnId -> SMP.RecipientId -> IO ()
+#if defined(dbPostgres)
+markDeviceRcvAuth _ _ _ = pure ()
+#else
+markDeviceRcvAuth db connId (EntityId rcvId) = setDeviceRcvAuth db connId rcvId
+#endif
+
+-- | The router of a receive queue of one of these device connections answered AUTH: the lease fence is closed for good
+-- while they are there (E9f3b).
+devicesRcvAuth :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesRcvAuth _ _ = pure False
+#else
+devicesRcvAuth = getDevicesRcvAuth
+#endif
+
+-- | The connections to the other devices of the user.
+getDeviceConns :: DB.Connection -> IO [ConnId]
+#if defined(dbPostgres)
+getDeviceConns _ = pure []
+#else
+getDeviceConns = getDeviceConnIds
+#endif
+
+-- | The connections to the other devices of this user.
+getUserDeviceConns :: DB.Connection -> UserId -> IO [ConnId]
+#if defined(dbPostgres)
+getUserDeviceConns _ _ = pure []
+#else
+getUserDeviceConns = getUserDeviceConnIds
+#endif
+
+-- | The connections to the other devices of the user of this connection.
+getConnDeviceConns :: DB.Connection -> ConnId -> IO [ConnId]
+#if defined(dbPostgres)
+getConnDeviceConns _ _ = pure []
+#else
+getConnDeviceConns = getConnDeviceConnIds
+#endif
+
+-- | Removes the lease records of the connections that were deleted.
+deleteOrphanLeases :: DB.Connection -> IO ()
+#if defined(dbPostgres)
+deleteOrphanLeases _ = pure ()
+#else
+deleteOrphanLeases = deleteOrphanConnLeases
+#endif
 
 getConn :: DB.Connection -> ConnId -> IO (Either StoreError SomeConn)
 getConn = getAnyConn False False
