@@ -7381,15 +7381,17 @@ testForcedOnDeviceRotation rn ps@(t, ASType qsType _) = do
               lg2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
               checkEq "check 12, the lease log of the device that takes" (map logEvent lg1) [LLGranted, LLForcing, LLForced]
               -- the holder's log: the grant, then only the refusals of its fence (at least one: it tried to write
-              -- while fenced), then the takeover
+              -- while fenced), then the takeover, then only refusals of its fence again (a write tried after it was
+              -- forced away is refused too)
               let holderLog = map logEvent lg2
                   fenceRefusal = \case LLRefused why -> "send fence" `T.isPrefixOf` why; _ -> False
-                  refusals = drop 1 $ take (length holderLog - 1) holderLog
+                  (whileFenced, fromForced) = break (== LLForcedAway) $ drop 1 holderLog
                   holderLogOk =
                     take 1 holderLog == [LLAccepted]
-                      && take 1 (reverse holderLog) == [LLForcedAway]
-                      && length holderLog >= 3
-                      && all fenceRefusal refusals
+                      && not (null whileFenced)
+                      && all fenceRefusal whileFenced
+                      && take 1 fromForced == [LLForcedAway]
+                      && all fenceRefusal (drop 1 fromForced)
               unless holderLogOk $ liftIO $ expectationFailure $ "check 12, the lease log of the holder: " <> show holderLog
   where
     -- the next event that matches, within 30 seconds; the others are skipped (the setup, before the events are collected)
