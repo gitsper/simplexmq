@@ -322,6 +322,7 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
       currentTs <- liftIO getCurrentTime
       notices <- liftIO $ withTransaction store (`getClientNotices` presetServers) `catchOwn'` \_ -> pure []
       c@AgentClient {acThread} <- liftIO . newAgentClient clientId initServers currentTs notices =<< ask
+      liftIO $ loadLeaseRequests store c
       t <- runAgentThreads c `forkFinally` const (liftIO $ disconnectAgentClient c)
       atomically . writeTVar acThread . Just =<< mkWeakThreadId t
       pure c
@@ -3376,6 +3377,9 @@ deviceLeaseState _ _ _ = pure [LMConfirmed]
 
 deviceHeard :: AgentClient -> ConnId -> AM ()
 deviceHeard _ _ = pure ()
+
+loadLeaseRequests :: DBStore -> AgentClient -> IO ()
+loadLeaseRequests _ _ = pure ()
 #else
 -- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
 -- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
@@ -3444,13 +3448,39 @@ requestConnection' c userId connId = do
 -- A device that comes back reads the requests in its queue, and answers each one for a connection that it holds as
 -- before (it gives it, or tries for 10 seconds, retryGrant); when it does not answer, the next request of this device
 -- goes to it after the time above, or after the first message of it. The client asks again by its timers as before.
--- Not stored: after a restart the requests go again, once for each connection and device until a message comes.
+-- Stored (E9q3, storeLeaseRequest, loadLeaseRequests): the limits continue after a restart of the agent.
 sendLeaseRequest :: AgentClient -> ConnId -> ConnId -> AM ()
 sendLeaseRequest c deviceConnId connId = do
   AgentConfig {leaseRequestsUnheard, leaseRequestProbe} <- asks config
   now <- liftIO getCurrentTime
   goes <- atomically $ leaseRequestSlot c leaseRequestsUnheard leaseRequestProbe now deviceConnId connId
-  when goes $ void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
+  when goes $ do
+    void $ tryAllErrors $ storeLeaseRequest c deviceConnId connId
+    void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease $ LMReq connId
+
+-- | The request that goes is stored as it was recorded (E9q3): the time and the number of the requests for the
+-- connection, and the number of the probes to the device, so that the back-off, the limit and the probes continue after
+-- a restart of the agent (loadLeaseRequests). Under the lock of the device connection, as a message of the device
+-- (deviceHeard), so that the rows that a message of the device deletes are not written again from an older state.
+-- Before the request is sent, as it is recorded in memory: a request whose sending fails counts as sent.
+storeLeaseRequest :: AgentClient -> ConnId -> ConnId -> AM ()
+storeLeaseRequest c deviceConnId connId =
+  withConnLock c deviceConnId "storeLeaseRequest" $ do
+    sent <- (M.lookup connId <=< M.lookup deviceConnId) <$> readTVarIO (leaseReqsSent c)
+    probes <- M.lookup deviceConnId <$> readTVarIO (leaseReqsProbes c)
+    withStore' c $ \db -> do
+      forM_ sent $ \(ts, n) -> setLeaseRequestSent db deviceConnId connId ts n
+      forM_ probes $ setLeaseRequestProbes db deviceConnId
+
+-- | The requests to the other devices since a message of each came, and the probes, as they were stored (E9q3), when
+-- the agent starts. The deferred requests are not stored: they wait 30 seconds for a message of the device, and the
+-- client asks again for older ones.
+loadLeaseRequests :: DBStore -> AgentClient -> IO ()
+loadLeaseRequests st c = do
+  (sent, probes) <- withTransaction st (\db -> (,) <$> getLeaseRequestsSent db <*> getLeaseRequestProbes db) `catchOwn'` \_ -> pure ([], [])
+  atomically $ do
+    writeTVar (leaseReqsSent c) $ M.fromListWith M.union [(d, M.singleton k (ts, n)) | (d, k, ts, n) <- sent]
+    writeTVar (leaseReqsProbes c) $ M.fromList probes
 
 -- | Whether the request for the connection goes to the device now, recorded when it goes; or deferred, when the
 -- device got as many requests as it may get without a message of it and no probe is due (see sendLeaseRequest).
@@ -3501,10 +3531,13 @@ leaseRequestDeferred = 30
 -- device takes it.
 deviceHeard :: AgentClient -> ConnId -> AM ()
 deviceHeard c deviceConnId = do
-  deferred <- atomically $ do
+  (counted, deferred) <- atomically $ do
+    counted <- (||) <$> (M.member deviceConnId <$> readTVar (leaseReqsSent c)) <*> (M.member deviceConnId <$> readTVar (leaseReqsProbes c))
     modifyTVar' (leaseReqsSent c) $ M.delete deviceConnId
     modifyTVar' (leaseReqsProbes c) $ M.delete deviceConnId
-    stateTVar (leaseReqsDeferred c) $ \m -> (maybe [] M.assocs $ M.lookup deviceConnId m, M.delete deviceConnId m)
+    (counted,) <$> stateTVar (leaseReqsDeferred c) (\m -> (maybe [] M.assocs $ M.lookup deviceConnId m, M.delete deviceConnId m))
+  -- the stored counts too (E9q3); only when there were any, not on every message of the device
+  when counted $ void $ tryAllErrors $ withStore' c (`deleteLeaseRequests` deviceConnId)
   now <- liftIO getCurrentTime
   let connIds = [connId | (connId, t) <- deferred, diffUTCTime now t < leaseRequestDeferred]
   unless (null connIds) $ void . lift . forkIO . void . tryAllErrors' $ resendLeaseRequests c deviceConnId connIds

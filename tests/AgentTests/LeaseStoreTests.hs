@@ -9,7 +9,10 @@ module AgentTests.LeaseStoreTests (leaseStoreTests) where
 import Control.Exception (IOException, catch, finally)
 import Control.Monad
 import Data.ByteString.Char8 (ByteString)
+import Data.List (sortOn)
 import Data.Text (Text)
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
 import Database.SQLite.Simple (Only (..), Query)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
 import Simplex.Messaging.Agent.Store (createStore)
@@ -44,6 +47,7 @@ leaseStoreTests = around withDB $ do
     it "should compare a grant with the notice of a newer chain, not with the epoch of the lease of an older one" testLeaseBoundsChain
     it "should keep apart the parts of two grants of a device with the same epoch in different chains" testGrantPartsChain
     it "should say where the parts of a grant are from the store" testLeaseGrantState
+    it "should keep the requests and probes to a device until a message of it, and not after its connection was deleted" testLeaseRequestCounts
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
 withDB :: (DBOpts -> IO a) -> IO a
@@ -68,7 +72,7 @@ applied st table = withTransaction st $ \db ->
   map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
 
 leaseTables :: [Text]
-leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_notices", "lease_snd_taken", "lease_user_devices", "lease_users_left"]
+leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_notices", "lease_request_probes", "lease_requests_sent", "lease_snd_taken", "lease_user_devices", "lease_users_left"]
 
 testNewDatabase :: DBOpts -> IO ()
 testNewDatabase opts = do
@@ -324,6 +328,56 @@ testLeaseGrantState opts = do
     e1 = Epoch 1 "device1"
     e2 = Epoch 2 "device1"
     grant e = LeaseGrant {connId = "conn1", toConnId = "dev1", epoch = e, fe = noEpoch, snapshot = "snapshot"}
+
+-- E9q3: the requests of this device to another device since a message of that device came, and the probes past the
+-- limit, are kept over a restart of the agent (the back-off, the limit and the probes continue). A message of the
+-- device deletes them, and so does the deletion of the device connection.
+testLeaseRequestCounts :: DBOpts -> IO ()
+testLeaseRequestCounts opts = do
+  Right st <- createStore opts $ cfg MCError
+  let t1 = UTCTime (fromGregorian 2027 1 16) 36000
+      t2 = UTCTime (fromGregorian 2027 1 16) 36030
+      sentRows :: String -> [(ByteString, ByteString, UTCTime, Int)] -> IO ()
+      sentRows check expected = withTransaction st $ \db -> ((check,) . sortOn (\(d, k, _, _) -> (d, k)) <$> getLeaseRequestsSent db) `shouldReturn` (check, expected)
+      probeRows :: String -> [(ByteString, Int)] -> IO ()
+      probeRows check expected = withTransaction st $ \db -> ((check,) . sortOn fst <$> getLeaseRequestProbes db) `shouldReturn` (check, expected)
+  withTransaction st $ \db -> do
+    DB.execute_ db "INSERT INTO users (user_id) VALUES (1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('dev1' AS BLOB), 'INV', 1, 1)"
+    DB.execute_ db "INSERT INTO connections (user_id, conn_id, conn_mode, smp_agent_version, duplex_handshake) VALUES (1, CAST('dev2' AS BLOB), 'INV', 1, 1)"
+    setLeaseRequestSent db "dev1" "conn1" t1 1
+    setLeaseRequestSent db "dev1" "conn2" t1 1
+    setLeaseRequestSent db "dev2" "conn1" t1 1
+    -- the next request for the same connection replaces the time and the number
+    setLeaseRequestSent db "dev1" "conn1" t2 2
+    setLeaseRequestProbes db "dev1" 1
+    setLeaseRequestProbes db "dev1" 2
+    setLeaseRequestProbes db "dev2" 1
+  -- check 1: read back as written, one row for each device and connection
+  sentRows "check 1" [("dev1", "conn1", t2, 2), ("dev1", "conn2", t1, 1), ("dev2", "conn1", t1, 1)]
+  -- check 2: one probe count for each device, the last one written
+  probeRows "check 2" [("dev1", 2), ("dev2", 1)]
+  -- check 3: kept when the store is opened again (a restart of the agent)
+  closeDBStore st
+  Right st' <- createStore opts $ cfg MCError
+  withTransaction st' $ \db -> do
+    rows <- sortOn (\(d, k, _, _) -> (d, k)) <$> getLeaseRequestsSent db
+    labelled "check 3" rows [("dev1", "conn1", t2, 2), ("dev1", "conn2", t1, 1), ("dev2", "conn1", t1, 1)]
+    -- check 4: a message of the first device deletes its rows only
+    deleteLeaseRequests db "dev1"
+    rows4 <- getLeaseRequestsSent db
+    probes4 <- getLeaseRequestProbes db
+    labelled "check 4" (rows4, probes4) ([("dev2", "conn1", t1, 1)], [("dev2", 1)])
+    -- check 5: the connection of the second device is deleted: its rows go too
+    DB.execute_ db "DELETE FROM connections WHERE conn_id = CAST('dev2' AS BLOB)"
+    deleteOrphanConnLeases db
+    rows5 <- getLeaseRequestsSent db
+    probes5 <- getLeaseRequestProbes db
+    labelled "check 5" (rows5, probes5) ([], [])
+  closeDBStore st'
+  where
+    labelled :: (Eq a, Show a) => String -> a -> a -> IO ()
+    labelled check actual expected = (check, actual) `shouldBe` (check, expected)
 
 testOrphans :: DBOpts -> IO ()
 testOrphans opts = do

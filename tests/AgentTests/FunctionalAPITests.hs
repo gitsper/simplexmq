@@ -152,7 +152,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
 #endif
@@ -582,6 +582,7 @@ functionalAPITests ps = do
     it "should limit the requests to a device that is offline and send the deferred ones when it comes back" $ withSmpServer ps testRequestsToOfflineDevice
     it "should send a request again to a device that did not answer it after 10 seconds" $ withSmpServer ps testRequestRepeatedToQuietDevice
     it "should send probe requests past the limit of requests to a device that sends nothing" $ withSmpServer ps testRequestProbes
+    it "should keep the back-off, the limit and the probes of the requests to a device that sends nothing after a restart" $ withSmpServer ps testRequestCountsAfterRestart
     it "should give connections to a device that did not ask for them" $ withSmpServer ps testReleaseConnections
     it "should give a connection with many messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 0
     it "should give a connection with 10000 messages that have no receipt" $ withSmpServer ps $ testGrantSize 100 10000
@@ -5247,6 +5248,112 @@ testRequestProbes =
       pGet c >>= \case
         ("", c', AEvt SAEConn (LEASE True)) | c' == connId -> pure ()
         _ -> untilLease c connId
+
+-- | E9q3: the requests of a device to another device that sends nothing are stored, so the back-off for each
+-- connection, the limit of the requests without a message of the device (2 here) and the doubling of the probe time
+-- (6 seconds here) continue after a restart of the agent that asks. A message of the device deletes the stored counts.
+-- The first device is offline while the second device asks for its four connections and restarts twice; then it
+-- comes back and gives them.
+testRequestCountsAfterRestart :: HasTestEnv => IO ()
+testRequestCountsAfterRestart =
+  withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+    -- run 1 of the second device: the connections are made, then the first device stops
+    (bIds, d21, tB) <- withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+      (bIds, d21) <- withAgent 1 cfg1 initAgentServers testDB $ \a1 -> runRight $ do
+        (aId1, bId1) <- makeConnection a1 b
+        (aId2, bId2) <- makeConnection a1 b
+        (aId3, bId3) <- makeConnection a1 b
+        (aId4, bId4) <- makeConnection a1 b
+        (d21, d12) <- makeConnection a1 a2
+        confirmDevices a1 d12 a2 d21
+        exchangeGreetings a1 bId1 b aId1
+        exchangeGreetings a1 bId2 b aId2
+        exchangeGreetings a1 bId3 b aId3
+        exchangeGreetings a1 bId4 b aId4
+        liftIO $ threadDelay 500000
+        pure ((bId1, bId2, bId3, bId4), d21)
+      let (bId1, bId2, bId3, _) = bIds
+      void $ sentTo a2 d21 1000000
+      runRight_ $ requestConnection a2 1 bId1
+      -- check 1: the first request goes
+      sentCheck "check 1" a2 d21 1000000 1
+      tB <- getCurrentTime
+      runRight_ $ requestConnection a2 1 bId2
+      -- check 2: the second one goes, the limit is reached
+      sentCheck "check 2" a2 d21 1000000 1
+      runRight_ $ requestConnection a2 1 bId3
+      -- check 3: the third one is deferred
+      sentCheck "check 3" a2 d21 500000 0
+      pure (bIds, d21, tB)
+    let (bId1, bId2, bId3, bId4) = bIds
+        atSecond t0 s = do
+          now <- getCurrentTime
+          threadDelay $ max 0 $ round ((s - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
+    -- run 2: the second device was restarted
+    tP <- withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+      runRight_ $ subscribeAllConnections a2 False Nothing
+      runRight_ $ requestConnection a2 1 bId1
+      -- check 4: the back-off of the first connection continues: no request within 10 seconds of the first one
+      sentCheck "check 4" a2 d21 500000 0
+      runRight_ $ requestConnection a2 1 bId3
+      -- check 5: the limit continues: the third connection is deferred again (no probe is due before 6 seconds)
+      sentCheck "check 5" a2 d21 500000 0
+      -- check 6: what was loaded, and the deferral of this run
+      reqs6 <- runRight $ deviceReqs a2 d21
+      labelled "check 6" reqs6 (S.fromList [(bId1, 1), (bId2, 1)], S.fromList [bId3])
+      atSecond tB 6.8
+      tP <- getCurrentTime
+      runRight_ $ requestConnection a2 1 bId3
+      -- check 7: 6 seconds after the last request, a probe goes
+      sentCheck "check 7" a2 d21 500000 1
+      pure tP
+    -- run 3: restarted again
+    withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+      runRight_ $ subscribeAllConnections a2 False Nothing
+      -- 8 seconds after the probe: a probe time that starts at 6 seconds again would send now, the doubled one (12 s)
+      -- does not
+      atSecond tP 8
+      runRight_ $ requestConnection a2 1 bId4
+      -- check 8: the probe time doubled over the restart
+      sentCheck "check 8" a2 d21 500000 0
+      -- check 9: the probe was counted and loaded
+      probes9 <- M.lookup d21 <$> readTVarIO (leaseReqsProbes a2)
+      labelled "check 9" probes9 (Just 1)
+      atSecond tP 12.8
+      runRight_ $ requestConnection a2 1 bId4
+      -- check 10: the second probe goes 12 seconds after the first one
+      sentCheck "check 10" a2 d21 500000 1
+      -- the first device comes back and reads the four requests; its events are read all the time (the queue of the
+      -- events of a test agent holds 4)
+      withAgent 1 cfg1 initAgentServers testDB $ \a1 ->
+        withAsync (forever $ void $ pGet a1) $ \_ -> do
+          runRight_ $ subscribeAllConnections a1 False Nothing
+          -- check 11: the second device gets the four connections
+          r <- timeout 60000000 $ leasesTrue a2 $ S.fromList [bId1, bId2, bId3, bId4]
+          when (isNothing r) $ expectationFailure "check 11: no LEASE True for all four connections in 60 seconds"
+          -- check 12: the messages of the first device deleted the stored counts
+          threadDelay 500000
+          stored12 <- withTransaction (store $ agentEnv a2) $ \db -> (,) <$> getLeaseRequestsSent db <*> getLeaseRequestProbes db
+          labelled "check 12" (filter (\(d, _, _, _) -> d == d21) (fst stored12), filter ((== d21) . fst) (snd stored12)) ([], [])
+    -- run 4: nothing is loaded for the first device
+    withAgent 3 cfg2 initAgentServers testDB3 $ \a2 -> do
+      reqs13 <- runRight $ deviceReqs a2 d21
+      probes13 <- M.lookup d21 <$> readTVarIO (leaseReqsProbes a2)
+      -- check 13: no requests and no probes are counted after the restart
+      labelled "check 13" (reqs13, probes13) ((S.empty, S.empty), Nothing)
+  where
+    cfg1 = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
+    cfg2 = agentCfg {leaseRequestsUnheard = 2, leaseRequestProbe = 6}
+    sentCheck :: String -> AgentClient -> ConnId -> Int -> Int -> IO ()
+    sentCheck check c connId t expected = ((check,) <$> sentTo c connId t) `shouldReturn` (check, expected)
+    labelled :: (Eq a, Show a) => String -> a -> a -> IO ()
+    labelled check actual expected = (check, actual) `shouldBe` (check, expected)
+    leasesTrue :: AgentClient -> S.Set ConnId -> IO ()
+    leasesTrue c cs =
+      unless (S.null cs) $
+        pGet c >>= \case
+          ("", c', AEvt SAEConn (LEASE True)) -> leasesTrue c (S.delete c' cs)
+          _ -> leasesTrue c cs
 
 -- the number of messages of the connection that the router took (SENT), until no event comes for the time (in
 -- microseconds); the other events are skipped

@@ -88,6 +88,11 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     LeaseLogEntry (..),
     createLeaseLog,
     getLeaseLog,
+    getLeaseRequestsSent,
+    setLeaseRequestSent,
+    getLeaseRequestProbes,
+    setLeaseRequestProbes,
+    deleteLeaseRequests,
   )
 where
 
@@ -133,7 +138,8 @@ schemaMigrations =
     ("l20261227_device_peer_confirmed_msg", l20261227_device_peer_confirmed_msg, Just down_l20261227_device_peer_confirmed_msg),
     ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost),
     ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth),
-    ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe)
+    ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe),
+    ("l20270116_e9q3_request_counts", l20270116_e9q3_request_counts, Just down_l20270116_e9q3_request_counts)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -307,6 +313,36 @@ INSERT OR IGNORE INTO lease_grant_parts_old (from_conn_id, conn_id, epoch_n, epo
   SELECT from_conn_id, conn_id, epoch_n, epoch_dev, part_no, part FROM lease_grant_parts;
 DROP TABLE lease_grant_parts;
 ALTER TABLE lease_grant_parts_old RENAME TO lease_grant_parts;
+|]
+
+-- | E9q3: the requests of this device to another device of the user since a message of that device came, kept over a
+-- restart of the agent (they were in memory only, E9q, E9v5): for the device connection and the connection asked for,
+-- the time of the last request and the number of the requests; for the device connection, the number of the probes.
+-- They drive the back-off for each connection, the limit of the requests without a message of the device and the
+-- probes past it (sendLeaseRequest). A message of the device deletes its rows (deviceHeard), and the rows of a device
+-- connection that was deleted go with deleteOrphanConnLeases. The connection asked for is one that this device does
+-- not have, so it has no foreign key (as all lease tables).
+l20270116_e9q3_request_counts :: Query
+l20270116_e9q3_request_counts =
+  [sql|
+CREATE TABLE lease_requests_sent(
+  device_conn_id BLOB NOT NULL,
+  conn_id BLOB NOT NULL,
+  sent_at TEXT NOT NULL,
+  sent_count INTEGER NOT NULL,
+  PRIMARY KEY (device_conn_id, conn_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE lease_request_probes(
+  device_conn_id BLOB NOT NULL PRIMARY KEY,
+  probes INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+|]
+
+down_l20270116_e9q3_request_counts :: Query
+down_l20270116_e9q3_request_counts =
+  [sql|
+DROP TABLE lease_request_probes;
+DROP TABLE lease_requests_sent;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -515,6 +551,8 @@ deleteOrphanConnLeases db = do
   DB.execute_ db "DELETE FROM lease_grants WHERE to_conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM lease_grant_parts WHERE from_conn_id NOT IN (SELECT conn_id FROM connections)"
   DB.execute_ db "DELETE FROM lease_user_devices WHERE user_id NOT IN (SELECT user_id FROM users)"
+  DB.execute_ db "DELETE FROM lease_requests_sent WHERE device_conn_id NOT IN (SELECT conn_id FROM connections)"
+  DB.execute_ db "DELETE FROM lease_request_probes WHERE device_conn_id NOT IN (SELECT conn_id FROM connections)"
   -- The notices for connections that this device does not have (lease_notices) have no connection by definition:
   -- they stay while their user does, also when another user is deleted (E8, F9).
   DB.execute_ db "DELETE FROM lease_notices WHERE user_id NOT IN (SELECT user_id FROM users WHERE deleted = 0)"
@@ -1160,3 +1198,38 @@ getLeaseLog db connId =
   concatMap entry <$> DB.query db "SELECT log_ts, log_event, epoch_n, epoch_dev FROM lease_log WHERE conn_id = ? ORDER BY lease_log_id" (Only connId)
   where
     entry (logTs, event, en, ed) = [LeaseLogEntry {logTs, logEvent, logEpoch = Epoch en ed} | logEvent <- maybe [] (: []) (leaseLogEvent event)]
+
+-- | E9q3: the requests to the other devices since a message of each came (see l20270116_e9q3_request_counts): the
+-- device connection, the connection, the time of the last request and the number of the requests.
+getLeaseRequestsSent :: DB.Connection -> IO [(ConnId, ConnId, UTCTime, Int)]
+getLeaseRequestsSent db = DB.query_ db "SELECT device_conn_id, conn_id, sent_at, sent_count FROM lease_requests_sent"
+
+setLeaseRequestSent :: DB.Connection -> ConnId -> ConnId -> UTCTime -> Int -> IO ()
+setLeaseRequestSent db deviceConnId connId ts n =
+  DB.execute
+    db
+    [sql|
+      INSERT INTO lease_requests_sent (device_conn_id, conn_id, sent_at, sent_count) VALUES (?, ?, ?, ?)
+      ON CONFLICT (device_conn_id, conn_id) DO UPDATE SET sent_at = EXCLUDED.sent_at, sent_count = EXCLUDED.sent_count
+    |]
+    (deviceConnId, connId, ts, n)
+
+-- | E9q3: the number of the probes to each device since a message of it came (E9v5).
+getLeaseRequestProbes :: DB.Connection -> IO [(ConnId, Int)]
+getLeaseRequestProbes db = DB.query_ db "SELECT device_conn_id, probes FROM lease_request_probes"
+
+setLeaseRequestProbes :: DB.Connection -> ConnId -> Int -> IO ()
+setLeaseRequestProbes db deviceConnId n =
+  DB.execute
+    db
+    [sql|
+      INSERT INTO lease_request_probes (device_conn_id, probes) VALUES (?, ?)
+      ON CONFLICT (device_conn_id) DO UPDATE SET probes = EXCLUDED.probes
+    |]
+    (deviceConnId, n)
+
+-- | E9q3: a message of the device came: its requests and probes are not counted any more.
+deleteLeaseRequests :: DB.Connection -> ConnId -> IO ()
+deleteLeaseRequests db deviceConnId = do
+  DB.execute db "DELETE FROM lease_requests_sent WHERE device_conn_id = ?" (Only deviceConnId)
+  DB.execute db "DELETE FROM lease_request_probes WHERE device_conn_id = ?" (Only deviceConnId)

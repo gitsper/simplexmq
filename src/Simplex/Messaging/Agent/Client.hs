@@ -394,13 +394,13 @@ data AgentClient = AgentClient
     -- The requests of this device that went to another device of the user since a message of that device came last
     -- (E9q): for the device connection, the connections with the time of the last request and the number of the
     -- requests. A device that is offline reads them when it comes back, and its queue at the router holds 128
-    -- messages (see sendLeaseRequest). A message of the device clears its entry (deviceHeard). Not stored.
+    -- messages (see sendLeaseRequest). A message of the device clears its entry (deviceHeard). Stored (E9q3).
     leaseReqsSent :: TVar (Map ConnId (Map ConnId (UTCTime, Int))),
     -- The requests that did not go to a device because it got as many as it may get without a message of it
     -- (leaseRequestsUnheard), with the time of the request: they go when a message of the device comes soon after.
     leaseReqsDeferred :: TVar (Map ConnId (Map ConnId UTCTime)),
     -- The number of the requests that went to a device past that limit, as probes, since a message of it came (E9v5,
-    -- see leaseRequestProbeAfter).
+    -- see leaseRequestProbeAfter). Stored (E9q3).
     leaseReqsProbes :: TVar (Map ConnId Int),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
