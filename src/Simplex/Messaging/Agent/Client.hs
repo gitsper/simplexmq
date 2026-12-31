@@ -216,7 +216,7 @@ module Simplex.Messaging.Agent.Client
 where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (ThreadId, killThread)
+import Control.Concurrent (ThreadId, killThread, threadDelay)
 import Control.Concurrent.Async (Async, uninterruptibleCancel)
 import Control.Concurrent.STM (lengthTBQueue, retry)
 import Control.Exception (AsyncException (..), BlockedIndefinitelyOnSTM (..))
@@ -399,13 +399,13 @@ data AgentClient = AgentClient
     -- The requests of this device that went to another device of the user since a message of that device came last
     -- (E9q): for the device connection, the connections with the time of the last request and the number of the
     -- requests. A device that is offline reads them when it comes back, and its queue at the router holds 128
-    -- messages (see sendLeaseRequest). A message of the device clears its entry (deviceHeard). Not stored.
+    -- messages (see sendLeaseRequest). A message of the device clears its entry (deviceHeard). Stored (E9q3).
     leaseReqsSent :: TVar (Map ConnId (Map ConnId (UTCTime, Int))),
     -- The requests that did not go to a device because it got as many as it may get without a message of it
     -- (leaseRequestsUnheard), with the time of the request: they go when a message of the device comes soon after.
     leaseReqsDeferred :: TVar (Map ConnId (Map ConnId UTCTime)),
     -- The number of the requests that went to a device past that limit, as probes, since a message of it came (E9v5,
-    -- see leaseRequestProbeAfter).
+    -- see leaseRequestProbeAfter). Stored (E9q3).
     leaseReqsProbes :: TVar (Map ConnId Int),
     -- The grants that are in the delivery queue of a device connection: the message with the last part of the
     -- grant (device connection, message), and the connection that is given with the epoch of the grant. See sendLeaseGrants, reclaimGrants.
@@ -427,13 +427,26 @@ data AgentClient = AgentClient
     -- For tests only, off by default (E9vf3): the next SEND of this connection after its fence check waits this long
     -- (microseconds) in the SMP client's send thread before the thread checks its send-by time, as a stalled thread.
     leaseTestSendDelay :: TVar (Maybe (ConnId, Int64)),
+    -- For tests only, off by default (E9vf7b): the next subscription of the queues of this connection waits this long
+    -- (microseconds) after its fence window was checked and before the SUB goes to the router, as a SUB on its way.
+    leaseTestSubDelay :: TVar (Maybe (ConnId, Int)),
+    -- For tests only, off by default (E9vf7b): the next subscription of this connection after it came to this device
+    -- (subscribeIfHeld) waits this long (microseconds) before its full fence check and the lock of the connection.
+    leaseTestHeldDelay :: TVar (Maybe (ConnId, Int)),
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
-    -- The leased connections with a SEND that the router did not confirm in a try: dropped as late, aborted with its
-    -- session (R-SEND-ABORT), timed out, or failed after it may have been written (E9vf3; E8, R-REPORT's "dirty": the
-    -- peer may have it or get it late). Not cleared, not stored, as leaseGrantsUnclear. Nothing sends the REPORT yet.
+    -- The leased connections that this run of the agent marked dirty in the delivery (E9vf3; E8, R-REPORT): a try
+    -- dropped as late, aborted with its session (R-SEND-ABORT), timed out, or failed after it may have been written, or
+    -- an answer later than δ after the fence check (E9vf3b). The mark that counts is stored (setConnSendDirty) and is
+    -- cleared when the report is sent; this set is for tests and diagnostics, and is not cleared.
     leaseSendsDirty :: TVar (Set ConnId),
+    -- For tests only, off by default (E9vf3b): the delivery waits this long (microseconds) after the router answered
+    -- the next SEND of this connection, before it reads the clock, as an answer that came late.
+    leaseTestAnswerDelay :: TVar (Maybe (ConnId, Int)),
+    -- The number of reports of other devices (LMReport, E9vf3b) after which this device agreed the keys of a
+    -- connection with the peer once more (R-REPORT, the forcer's step).
+    leaseReportsResynced :: TVar Int,
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -645,8 +658,12 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantsUnclear <- newTVarIO S.empty
   leaseTestStopAfterGrant <- newTVarIO False
   leaseTestSendDelay <- newTVarIO Nothing
+  leaseTestSubDelay <- newTVarIO Nothing
+  leaseTestHeldDelay <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
   leaseSendsDirty <- newTVarIO S.empty
+  leaseTestAnswerDelay <- newTVarIO Nothing
+  leaseReportsResynced <- newTVarIO 0
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -715,8 +732,12 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantsUnclear,
         leaseTestStopAfterGrant,
         leaseTestSendDelay,
+        leaseTestSubDelay,
+        leaseTestHeldDelay,
         leaseSendsLate,
         leaseSendsDirty,
+        leaseTestAnswerDelay,
+        leaseReportsResynced,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
@@ -1833,10 +1854,16 @@ subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
         Just lqs' ->
           ifM
             (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_)
-            (L.toList <$> subscribe lqs')
+            (testSubDelay lqs' >> L.toList <$> subscribe lqs')
             (resubscribe $> map (,Left $ leaseFenceError srv) lqs)
       pure $ L.fromList $ drs <> lrs
   where
+    -- the test knob (E9vf7b, leaseTestSubDelay), used once
+    testSubDelay qs' = do
+      d_ <- atomically $ readTVar (leaseTestSubDelay c) >>= \case
+        Just (cId, d) | any ((== cId) . qConnId) qs' -> Just d <$ writeTVar (leaseTestSubDelay c) Nothing
+        _ -> pure Nothing
+      forM_ d_ $ liftIO . threadDelay
     subscribe qs' = do
       (rs, active) <- subscribeSessQueues_ c withEvents (tSess, qs')
       if active

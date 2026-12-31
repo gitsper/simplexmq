@@ -66,6 +66,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     connIsDevice,
     deviceConnGone,
     markDeviceRcvLost,
+    markConnSendDirty,
     devicesRcvLost,
     markDeviceRcvAuth,
     devicesRcvAuth,
@@ -369,7 +370,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setDeviceRcvAuth, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth, setDeviceRcvLost)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2688,6 +2689,15 @@ markDeviceRcvLost :: DB.Connection -> ConnId -> IO ()
 markDeviceRcvLost _ _ = pure ()
 #else
 markDeviceRcvLost db connId = setDeviceRcvLost db connId True
+#endif
+
+-- | A SEND of this leased connection may reach the router at a time that this device does not know (E9vf3b, R-REPORT:
+-- the connection is dirty, see setConnSendDirty). Nothing without the lease tables.
+markConnSendDirty :: DB.Connection -> ConnId -> IO ()
+#if defined(dbPostgres)
+markConnSendDirty _ _ = pure ()
+#else
+markConnSendDirty db connId = setConnSendDirty db connId True
 #endif
 
 -- | A message of one of these devices was lost here, and the device did not send its leases again yet: the lease
