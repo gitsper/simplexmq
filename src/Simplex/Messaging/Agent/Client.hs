@@ -58,6 +58,7 @@ module Simplex.Messaging.Agent.Client
     addNewQueueSubscription,
     getSubscriptions,
     sendConfirmation,
+    sendConfirmationBy,
     sendInvitation,
     temporaryAgentError,
     temporaryOrHostError,
@@ -77,6 +78,7 @@ module Simplex.Messaging.Agent.Client
     DisableQueueNtfReq,
     disableQueuesNtfs,
     sendAgentMessage,
+    sendAgentMessageBy,
     getQueueInfo,
     agentNtfRegisterToken,
     agentNtfVerifyToken,
@@ -117,6 +119,9 @@ module Simplex.Messaging.Agent.Client
     fenceReceive,
     fenceRelease,
     leaseFenceOpen,
+    leaseFenceOpenAt,
+    leaseSendDeadline,
+    leaseSendLate,
     userDevicesFenceOpen,
     setUserDevicesListWait,
     userDevicesListWait,
@@ -419,6 +424,12 @@ data AgentClient = AgentClient
     -- For tests only, off by default (E9vf7): while it is True, the delivery of the last part of a grant stops after
     -- the router took it and before the agent recorded that, as an agent that stopped at that point.
     leaseTestStopAfterGrant :: TVar Bool,
+    -- For tests only, off by default (E9vf3): the next SEND of this connection after its fence check waits this long
+    -- (microseconds) in the SMP client's send thread before the thread checks its send-by time, as a stalled thread.
+    leaseTestSendDelay :: TVar (Maybe (ConnId, Int64)),
+    -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
+    -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
+    leaseSendsLate :: TVar Int,
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -629,6 +640,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantsOwn <- newTVarIO M.empty
   leaseGrantsUnclear <- newTVarIO S.empty
   leaseTestStopAfterGrant <- newTVarIO False
+  leaseTestSendDelay <- newTVarIO Nothing
+  leaseSendsLate <- newTVarIO 0
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -696,6 +709,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantsOwn,
         leaseGrantsUnclear,
         leaseTestStopAfterGrant,
+        leaseTestSendDelay,
+        leaseSendsLate,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
@@ -1307,16 +1322,20 @@ withSMPClient c nm q cmdStr action = do
   withLogClient c nm tSess (unEntityId $ queueId q) cmdStr $ action . connectedClient
 
 sendOrProxySMPMessage :: AgentClient -> NetworkRequestMode -> UserId -> SMPServer -> ConnId -> ByteString -> Maybe SMP.SndPrivateAuthKey -> SMP.SenderId -> MsgFlags -> SMP.MsgBody -> AM (Maybe SMPServer)
-sendOrProxySMPMessage c nm userId destSrv connId cmdStr spKey_ senderId msgFlags msg =
+sendOrProxySMPMessage c = sendOrProxySMPMessageBy c Nothing
+
+-- | As sendOrProxySMPMessage, with the send-by time of a SEND on a leased connection (E9vf3)
+sendOrProxySMPMessageBy :: AgentClient -> Maybe SendDeadline -> NetworkRequestMode -> UserId -> SMPServer -> ConnId -> ByteString -> Maybe SMP.SndPrivateAuthKey -> SMP.SenderId -> MsgFlags -> SMP.MsgBody -> AM (Maybe SMPServer)
+sendOrProxySMPMessageBy c deadline nm userId destSrv connId cmdStr spKey_ senderId msgFlags msg =
   fst <$> sendOrProxySMPCommand c nm userId destSrv False connId cmdStr senderId sendViaProxy sendDirectly
   where
     sendViaProxy smp proxySess = do
       incSMPServerStat c userId destSrv sentViaProxyAttempts
       incSMPServerStat c userId (protocolClientServer' smp) sentProxiedAttempts
-      proxySMPMessage smp nm proxySess spKey_ senderId msgFlags msg
+      proxySMPMessageBy smp deadline nm proxySess spKey_ senderId msgFlags msg
     sendDirectly smp = do
       incSMPServerStat c userId destSrv sentDirectAttempts
-      sendSMPMessage smp nm spKey_ senderId msgFlags msg
+      sendSMPMessageBy smp deadline nm spKey_ senderId msgFlags msg
 
 sendOrProxySMPCommand ::
   forall a.
@@ -2168,6 +2187,31 @@ leaseFenceOpen c chk connId =
       | otherwise -> deviceFenceOpen c chk deviceConnIds
     Nothing -> pure False
 
+-- | As leaseFenceOpen, with the time when the fence was found open (E9vf3): the send-by time of a SEND starts there.
+-- Nothing: closed; Just Nothing: the connection has no fence (no other devices, or it is a device connection).
+leaseFenceOpenAt :: AgentClient -> FenceCheck -> ConnId -> AM' (Maybe (Maybe FenceTime))
+leaseFenceOpenAt c chk connId =
+  leaseConnDeviceConns c connId >>= \case
+    Just deviceConnIds
+      | null deviceConnIds || connId `elem` deviceConnIds -> pure $ Just Nothing
+      | otherwise -> fmap Just <$> deviceFenceOpenAt c chk deviceConnIds
+    Nothing -> pure Nothing
+
+-- | The send-by time of a SEND whose fence was found open at the time (E9vf3), with the delay of the test knob when it
+-- is set for the connection (it is used once).
+leaseSendDeadline :: AgentClient -> ConnId -> Maybe FenceTime -> IO (Maybe SendDeadline)
+leaseSendDeadline c connId = mapM $ \checkedAt -> do
+  testDelay <- atomically $ readTVar (leaseTestSendDelay c) >>= \case
+    Just (cId, d) | cId == connId -> d <$ writeTVar (leaseTestSendDelay c) Nothing
+    _ -> pure 0
+  pure SendDeadline {fenceCheckedAt = checkedAt, sendTestDelay = testDelay}
+
+-- | The SMP client dropped the SEND: its fence check was older than δ (E9vf3, sendLateReason)
+leaseSendLate :: AgentErrorType -> Bool
+leaseSendLate = \case
+  BROKER _ (NETWORK (NEConnectError e)) -> e == sendLateReason
+  _ -> False
+
 -- | The fence of the devices of the user, for the client (E8, F16/F18): its steps that change the devices of the
 -- profile (the chat's main device adds and removes devices, and a device makes itself the main device) happen only
 -- while the fence is open, as a holder sends only then. The same check as leaseFenceOpen does for a connection of the
@@ -2204,7 +2248,11 @@ leaseDeviceConns :: AgentClient -> AM' (Maybe [ConnId])
 leaseDeviceConns c = either (const Nothing) Just <$> runExceptT (withStore' c getDeviceConns)
 
 deviceFenceOpen :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
-deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
+deviceFenceOpen c chk deviceConnIds = isJust <$> deviceFenceOpenAt c chk deviceConnIds
+
+-- | The time when the fence was found open (E9vf3), or Nothing when it is closed
+deviceFenceOpenAt :: AgentClient -> FenceCheck -> [ConnId] -> AM' (Maybe FenceTime)
+deviceFenceOpenAt c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
   cfg <- asks $ leaseFence . config
   -- A message of a device that could not be decrypted here can have been a notice of a forced takeover: closed until
   -- the device sent what it knows of the leases again (E9f3; E8, F18, Q1). A store error closes it too.
@@ -2214,14 +2262,14 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowO
   -- model's quarantine). A store error closes it too.
   refused <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvAuth` deviceConnIds))
   if lost
-    then why "lost" $> False
+    then why "lost" $> Nothing
     else
       if refused
-        then why "auth" $> False
+        then why "auth" $> Nothing
         else
           deviceQueues c deviceConnIds >>= \case
             Just rqs -> liftIO $ check cfg rqs fencePing
-            Nothing -> why "queues" $> False
+            Nothing -> why "queues" $> Nothing
   where
     why :: MonadIO m => Text -> m ()
     why = liftIO . atomically . writeTVar (leaseFenceWhy c)
@@ -2237,16 +2285,16 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowO
       (sequence <$> deviceSessions c rqs) >>= \case
         Nothing -> do
           ss <- deviceSessions c rqs
-          why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> False
+          why ("sessions " <> tshow (length $ filter isNothing ss) <> "/" <> tshow (length rqs)) $> Nothing
         Just smps -> do
           now <- getFenceTime
           let fenceKeys = S.fromList [(qServer rq, queueId rq) | rq <- rqs]
               sessIds = map (sessionId . thParams) smps
           -- the window of the last full check is not over: the fence is open (every check checks it again)
           TM.lookupIO fenceKeys (leaseFenceOk c) >>= \case
-            Just (sIds, used) | sIds == sessIds && not (null used) && all (confirmedLive cfg now) used -> pure True
+            Just (sIds, used) | sIds == sessIds && not (null used) && all (confirmedLive cfg now) used -> pure $ Just now
             _
-              | fenceWindowOnly -> why "no window" $> False
+              | fenceWindowOnly -> why "no window" $> Nothing
               | otherwise -> fullCheck cfg rqs ping smps now fenceKeys sessIds
     fullCheck cfg rqs ping smps now fenceKeys sessIds = do
           -- the confirmations are read before the wait for what was received: all that the routers sent
@@ -2263,14 +2311,14 @@ deviceFenceOpen c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowO
                   -- only a check of all the queues, after the wait for what was received, opens it for the others
                   when (open && fenceWaitRcv && isNothing fenceExcept) $
                     atomically $ TM.insert fenceKeys (sessIds, catMaybes confs <> oks) (leaseFenceOk c)
-                  pure open
-                Nothing -> unackedWhy rqs >>= why >> pure False
+                  pure $ if open then Just now' else Nothing
+                Nothing -> unackedWhy rqs >>= why >> pure Nothing
             else
               if ping
                 then do
                   pingSessions [smp | (smp, conf) <- zip smps confs, not $ maybe False (confirmedLive cfg now) conf]
                   check cfg rqs False
-                else why "not confirmed" $> False
+                else why "not confirmed" $> Nothing
     -- No message from another device is unacknowledged (the router delivers the next one, which can be the notice
     -- of a takeover, only after that), and what was received before is processed.
     -- The router can deliver the next message in its response to the acknowledgement, while this waits:
@@ -2431,12 +2479,16 @@ logSecret' = B64.encode . B.take 3
 {-# INLINE logSecret' #-}
 
 sendConfirmation :: AgentClient -> NetworkRequestMode -> SndQueue -> ByteString -> AM (Maybe SMPServer)
-sendConfirmation c nm sq@SndQueue {userId, server, connId, sndId, queueMode, sndPrivateKey, e2ePubKey = e2ePubKey@Just {}} agentConfirmation = do
+sendConfirmation c = sendConfirmationBy c Nothing
+
+-- | As sendConfirmation, with the send-by time of a SEND on a leased connection (E9vf3)
+sendConfirmationBy :: AgentClient -> Maybe SendDeadline -> NetworkRequestMode -> SndQueue -> ByteString -> AM (Maybe SMPServer)
+sendConfirmationBy c deadline nm sq@SndQueue {userId, server, connId, sndId, queueMode, sndPrivateKey, e2ePubKey = e2ePubKey@Just {}} agentConfirmation = do
   let (privHdr, spKey) = if senderCanSecure queueMode then (SMP.PHEmpty, Just sndPrivateKey) else (SMP.PHConfirmation (C.toPublic sndPrivateKey), Nothing)
       clientMsg = SMP.ClientMessage privHdr agentConfirmation
   msg <- agentCbEncrypt sq e2ePubKey $ smpEncode clientMsg
-  sendOrProxySMPMessage c nm userId server connId "<CONF>" spKey sndId (MsgFlags {notification = True}) msg
-sendConfirmation _ _ _ _ = throwE $ INTERNAL "sendConfirmation called without snd_queue public key(s) in the database"
+  sendOrProxySMPMessageBy c deadline nm userId server connId "<CONF>" spKey sndId (MsgFlags {notification = True}) msg
+sendConfirmationBy _ _ _ _ _ = throwE $ INTERNAL "sendConfirmation called without snd_queue public key(s) in the database"
 
 sendInvitation :: AgentClient -> NetworkRequestMode -> UserId -> ConnId -> Compatible SMPQueueInfo -> AgentMsgEnvelope -> AM (Maybe SMPServer)
 sendInvitation c nm userId connId (Compatible (SMPQueueInfo v SMPQueueAddress {smpServer, senderId, dhPublicKey})) agentEnvelope = do
@@ -2607,10 +2659,14 @@ deleteQueues c nm = sendTSessionBatches "DEL" mkSMPTSession deleteQueues_ c nm
 
 -- This is only used in background
 sendAgentMessage :: AgentClient -> SndQueue -> MsgFlags -> ByteString -> AM (Maybe SMPServer)
-sendAgentMessage c sq@SndQueue {userId, server, connId, sndId, sndPrivateKey} msgFlags agentMsg = do
+sendAgentMessage c = sendAgentMessageBy c Nothing
+
+-- | As sendAgentMessage, with the send-by time of a SEND on a leased connection (E9vf3)
+sendAgentMessageBy :: AgentClient -> Maybe SendDeadline -> SndQueue -> MsgFlags -> ByteString -> AM (Maybe SMPServer)
+sendAgentMessageBy c deadline sq@SndQueue {userId, server, connId, sndId, sndPrivateKey} msgFlags agentMsg = do
   let clientMsg = SMP.ClientMessage SMP.PHEmpty agentMsg
   msg <- agentCbEncrypt sq Nothing $ smpEncode clientMsg
-  sendOrProxySMPMessage c NRMBackground userId server connId "<MSG>" (Just sndPrivateKey) sndId msgFlags msg
+  sendOrProxySMPMessageBy c deadline NRMBackground userId server connId "<MSG>" (Just sndPrivateKey) sndId msgFlags msg
 
 data ServerQueueInfo = ServerQueueInfo
   { server :: SMPServer,

@@ -71,6 +71,9 @@ module Simplex.Messaging.Client
     enableSMPQueuesNtfs,
     disableSMPQueuesNtfs,
     sendSMPMessage,
+    sendSMPMessageBy,
+    SendDeadline (..),
+    sendLateReason,
     QueueDrained,
     ackSMPMessage,
     suspendSMPQueue,
@@ -78,6 +81,7 @@ module Simplex.Messaging.Client
     deleteSMPQueues,
     connectSMPProxiedRelay,
     proxySMPMessage,
+    proxySMPMessageBy,
     proxyResolveName,
     directResolveName,
     forwardSMPTransmission,
@@ -171,7 +175,7 @@ import Network.Socket (HostName, ServiceName)
 import Network.Socks5 (SocksCredentials (..))
 import Numeric.Natural
 import qualified Simplex.Messaging.Crypto as C
-import Simplex.Messaging.Agent.Lease.Clock (FenceTime, getFenceTime)
+import Simplex.Messaging.Agent.Lease.Clock (FenceTime, fenceElapsed, fenceSendDeadline, getFenceTime)
 import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (defaultJSON, dropPrefix, enumJSON, sumTypeJSON)
@@ -550,8 +554,25 @@ data Request err msg = Request
     pending :: TVar Bool,
     responseVar :: TMVar (Either (ProtocolClientError err) msg),
     -- | read before the command is written to the connection
-    sentAt :: FenceTime
+    sentAt :: FenceTime,
+    -- | the send-by time of a SEND on a leased connection (E9vf3): the send thread drops it when it is past
+    sendDeadline :: Maybe SendDeadline
   }
+
+-- | A SEND on a connection under a lease is written only within δ (fenceSendDeadline) of the check of the fence that
+-- allowed it (E9vf3; E8, R-FENCE). Local to this client: nothing of it goes on the wire.
+data SendDeadline = SendDeadline
+  { -- | when the fence was found open for this SEND
+    fenceCheckedAt :: FenceTime,
+    -- | for tests only (0 otherwise): the send thread waits this long (microseconds) before it checks the time, as a
+    -- send thread that was stalled or suspended
+    sendTestDelay :: Int64
+  }
+
+-- | The reason in the error of a SEND that the send thread dropped because its fence check was too old. A network
+-- error: the caller tries again (the router did not get it).
+sendLateReason :: String
+sendLateReason = "lease send deadline: the fence check is older than the send deadline"
 
 data Response err msg = Response
   { entityId :: EntityId,
@@ -696,10 +717,21 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       where
         sendPending (r, s) = case r of
           Nothing -> void $ tPutLog h s
-          Just Request {corrId, pending, responseVar} ->
-            ifM (readTVarIO pending) (tPutLog h s >>= either responseErr pure) (atomically $ TM.delete corrId sentCommands)
+          Just Request {corrId, pending, responseVar, sendDeadline} ->
+            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (tPutLog h s >>= either responseErr pure)) (atomically $ TM.delete corrId sentCommands)
             where
               responseErr = atomically . putTMVar responseVar . Left . PCETransportError
+              -- E9vf3: a SEND whose fence check is older than δ is not written; the router does not get it, and the
+              -- caller gets a network error (it checks the fence again and retries)
+              dropLate = atomically $ do
+                TM.delete corrId sentCommands
+                whenM (swapTVar pending False) $ void $ tryPutTMVar responseVar $ Left $ PCENetworkError $ NEConnectError sendLateReason
+        sendLate = \case
+          Nothing -> pure False
+          Just SendDeadline {fenceCheckedAt, sendTestDelay} -> do
+            when (sendTestDelay > 0) $ threadDelay' sendTestDelay
+            now <- getFenceTime
+            pure $ maybe True (> fenceSendDeadline) $ fenceElapsed fenceCheckedAt now
 
     receive :: Transport c => ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
     receive ProtocolClient {client_ = PClient {rcvQ, lastReceived, timeoutErrorCount}} h = forever $ do
@@ -1096,8 +1128,23 @@ sendSMPMessage c nm spKey sId flags msg =
     OK -> pure ()
     r -> throwE $ unexpectedResponse r
 
+-- | As sendSMPMessage, with the send-by time of a SEND on a leased connection (E9vf3)
+sendSMPMessageBy :: SMPClient -> Maybe SendDeadline -> NetworkRequestMode -> Maybe SndPrivateAuthKey -> SenderId -> MsgFlags -> MsgBody -> ExceptT SMPClientError IO ()
+sendSMPMessageBy c deadline nm spKey sId flags msg =
+  sendProtocolCommandBy_ c deadline nm Nothing Nothing spKey sId (Cmd SSender (SEND flags msg)) >>= \case
+    OK -> pure ()
+    r -> throwE $ unexpectedResponse r
+
 proxySMPMessage :: SMPClient -> NetworkRequestMode -> ProxiedRelay -> Maybe SndPrivateAuthKey -> SenderId -> MsgFlags -> MsgBody -> ExceptT SMPClientError IO (Either ProxyClientError ())
 proxySMPMessage c nm proxiedRelay spKey sId flags msg = proxyOKSMPCommand c nm proxiedRelay spKey sId (SEND flags msg)
+
+-- | As proxySMPMessage, with the send-by time (E9vf3): the PFWD that carries the SEND is dropped when it is past
+proxySMPMessageBy :: SMPClient -> Maybe SendDeadline -> NetworkRequestMode -> ProxiedRelay -> Maybe SndPrivateAuthKey -> SenderId -> MsgFlags -> MsgBody -> ExceptT SMPClientError IO (Either ProxyClientError ())
+proxySMPMessageBy c deadline nm proxiedRelay spKey sId flags msg =
+  proxySMPCommandBy c deadline nm proxiedRelay spKey sId (SEND flags msg) >>= \case
+    Right OK -> pure $ Right ()
+    Right r -> throwE $ unexpectedResponse r
+    Left e -> pure $ Left e
 
 -- | Resolve a public-namespace name via PFWD. Preferred path - hides the
 -- client IP from the resolver. Mirrors `proxySMPMessage`'s shape; routes
@@ -1257,6 +1304,20 @@ proxySMPCommand ::
   (PartyI p, ForwardParty p) =>
   SMPClient ->
   NetworkRequestMode ->
+  ProxiedRelay ->
+  Maybe SndPrivateAuthKey ->
+  SenderId ->
+  Command p ->
+  ExceptT SMPClientError IO (Either ProxyClientError BrokerMsg)
+proxySMPCommand c = proxySMPCommandBy c Nothing
+
+-- | As proxySMPCommand, with the send-by time of the command (E9vf3): it applies to the PFWD that carries it
+proxySMPCommandBy ::
+  forall p.
+  (PartyI p, ForwardParty p) =>
+  SMPClient ->
+  Maybe SendDeadline ->
+  NetworkRequestMode ->
   -- proxy session from PKEY
   ProxiedRelay ->
   -- message to deliver
@@ -1264,7 +1325,7 @@ proxySMPCommand ::
   SenderId ->
   Command p ->
   ExceptT SMPClientError IO (Either ProxyClientError BrokerMsg)
-proxySMPCommand c@ProtocolClient {thParams = proxyThParams, client_ = PClient {clientCorrId = g, tcpTimeout}} nm (ProxiedRelay sessionId v _ serverKey) spKey sId command = do
+proxySMPCommandBy c@ProtocolClient {thParams = proxyThParams, client_ = PClient {clientCorrId = g, tcpTimeout}} deadline nm (ProxiedRelay sessionId v _ serverKey) spKey sId command = do
   -- prepare params
   let serverThAuth = (\ta -> ta {peerServerPubKey = serverKey}) <$> thAuth proxyThParams
       serverThParams = smpTHParamsSetVersion v proxyThParams {sessionId, thAuth = serverThAuth}
@@ -1283,7 +1344,7 @@ proxySMPCommand c@ProtocolClient {thParams = proxyThParams, client_ = PClient {c
   et <- liftEitherWith PCECryptoError $ EncTransmission <$> C.cbEncrypt cmdSecret (encTransmissionNonce v nonce) b paddedProxiedTLength
   -- proxy interaction errors are wrapped
   let tOut = Just $ 2 * netTimeoutInt tcpTimeout nm
-  tryE (sendProtocolCommand_ c nm (Just nonce) tOut Nothing (EntityId sessionId) (Cmd SProxiedClient (PFWD v cmdPubKey et))) >>= \case
+  tryE (sendProtocolCommandBy_ c deadline nm (Just nonce) tOut Nothing (EntityId sessionId) (Cmd SProxiedClient (PFWD v cmdPubKey et))) >>= \case
     Right r -> case r of
       PRES nonce_ (EncResponse er) -> do
         -- server interaction errors are thrown directly
@@ -1404,8 +1465,12 @@ sendProtocolCommand c nm = sendProtocolCommand_ c nm Nothing Nothing
 
 -- Please note: if nonce is passed it is also used as a correlation ID
 sendProtocolCommand_ :: forall v err msg. Protocol v err msg => ProtocolClient v err msg -> NetworkRequestMode -> Maybe C.CbNonce -> Maybe Int -> Maybe C.APrivateAuthKey -> EntityId -> ProtoCommand msg -> ExceptT (ProtocolClientError err) IO msg
-sendProtocolCommand_ c@ProtocolClient {thParams = THandleParams {blockSize, serviceAuth}} nm nonce_ tOut pKey entId cmd =
-  ExceptT $ uncurry sendRecv =<< mkTransmission_ c nonce_ (entId, pKey, cmd)
+sendProtocolCommand_ c = sendProtocolCommandBy_ c Nothing
+
+-- | As sendProtocolCommand_, with the send-by time of the command (E9vf3): the send thread drops it when it is past
+sendProtocolCommandBy_ :: forall v err msg. Protocol v err msg => ProtocolClient v err msg -> Maybe SendDeadline -> NetworkRequestMode -> Maybe C.CbNonce -> Maybe Int -> Maybe C.APrivateAuthKey -> EntityId -> ProtoCommand msg -> ExceptT (ProtocolClientError err) IO msg
+sendProtocolCommandBy_ c@ProtocolClient {thParams = THandleParams {blockSize, serviceAuth}} deadline nm nonce_ tOut pKey entId cmd =
+  ExceptT $ uncurry sendRecv . fmap (\r -> r {sendDeadline = deadline}) =<< mkTransmission_ c nonce_ (entId, pKey, cmd)
   where
     sendRecv :: Either TransportError SentRawTransmission -> Request err msg -> IO (Either (ProtocolClientError err) msg)
     sendRecv t_ r = case t_ of
@@ -1480,7 +1545,8 @@ mkTransmission_ ProtocolClient {thParams, client_ = PClient {clientCorrId}} nonc
                 command,
                 pending,
                 responseVar,
-                sentAt
+                sentAt,
+                sendDeadline = Nothing
               }
       pure r
 
