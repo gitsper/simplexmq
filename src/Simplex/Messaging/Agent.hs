@@ -3597,6 +3597,10 @@ resendLeaseRequests c deviceConnId connIds =
 -- Otherwise the grant is deleted and the connection stays with no holder on this device: the client takes it by force
 -- (the chat does when the device says that it left, getConnsGrantedTo; and for a lost device, forgetDevice), with the
 -- notices of the takeover and the keys agreed again with the peer.
+-- Precondition (E8, task 315): this runs only after the message of the device that says that it left was read, or for
+-- a device that never got a grant. The guard fs <= fe covers only the notices that were read: a notice of a forced
+-- takeover of that device that was not read is not covered once its connection is deleted. A path that deletes a
+-- device connection without reading it to the end would break this.
 reclaimGrants :: AgentClient -> ConnId -> AM ()
 reclaimGrants c deviceConnId = do
   grants <- withStore' c (`getLeaseGrants` deviceConnId)
@@ -3658,8 +3662,10 @@ reclaimGrants c deviceConnId = do
         modifyTVar' (leaseGrantsOwn c) $ M.delete connId
         -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
         replicateM_ deleted $ endAgentOperation c AOMsgDelivery
-      void $ tryAllErrors $ subscribeConnection' c connId
-      atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ LEASE True)
+      -- As after withdrawGrant and acceptGrant (E9vf7b; E8, task 315, R-SUB-HELD): in a thread of its own, as this runs
+      -- inside the deletion of the device connection, where the full fence check would wait for the thread that
+      -- processes the messages; and under the lock of the connection, only while this device has it.
+      void . lift . forkIO $ subscribeIfHeld c connId "reclaimGrants"
 
 takeConnectionForced' :: AgentClient -> UserId -> ConnId -> AM Bool
 takeConnectionForced' c userId connId = do
@@ -3762,22 +3768,36 @@ withdrawGrant c connId =
           -- the deliveries that were deleted are not taken by the worker (submitPendingMsg began one for each)
           replicateM_ deleted $ endAgentOperation c AOMsgDelivery
         -- As when a grant is accepted (acceptGrant; E8, F12, Q3): a holder subscribes only while its fence is open.
-        -- A device that has not read the notice of a takeover of another device would end the subscription of the
-        -- device that holds the connection. The fence is checked in full before the lock is taken, and under the
-        -- lock only its window is checked (subscribeQueues_); the queues are subscribed under the lock of the
-        -- connection and only while this device has it.
-        void . lift . forkIO $ do
-          void $ leaseFenceOpen c fenceSend connId
-          r <- tryAllErrors' $ withConnLock c connId "withdrawGrant subscribe" $
-            ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
-          -- with a temporary error (also a closed fence) the queues are subscribed later
-          let leaseEvt_ = case r of
-                Right True -> Just $ LEASE True
-                -- the connection was given or taken before this thread started
-                Right False -> Nothing
-                Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
-          forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
+        void . lift . forkIO $ subscribeIfHeld c connId "withdrawGrant"
       pure $ isJust withdrawn_
+
+-- | Subscribes the queues of a connection that came to this device (a grant was accepted, withdrawn or taken back),
+-- and tells the client (E8, F12, Q3 and task 315, R-SUB-HELD). Run in a thread of its own: the full check of the fence
+-- waits for the thread that processes the messages, which takes the locks of the connections.
+-- 1. R-FENCE is checked in full before the lock is taken, with its result ignored: it opens the window that the
+--    subscription checks under the lock (subscribeQueues_). A device that has not read the notice of a takeover of
+--    another device would end the subscription of the device that holds the connection.
+-- 2. Under the lock of the connection, and only while this device has it: a grant of this connection to another device
+--    takes the same lock (grantConnection), so it waits for the answer of the router to this subscription. Without it
+--    this subscription could reach the router after the subscription of the device that got the connection next, the
+--    router would end that one (END), and that device would get no messages.
+-- 3. LEASE True when the queues are subscribed or will be later (a temporary error, also a closed fence), nothing when
+--    the connection was given or taken before the lock was taken, and ERR otherwise.
+subscribeIfHeld :: AgentClient -> ConnId -> Text -> AM' ()
+subscribeIfHeld c connId tag = do
+  -- the test knob (E9vf7b, leaseTestHeldDelay), used once
+  testDelay <- atomically $ readTVar (leaseTestHeldDelay c) >>= \case
+    Just (cId, d) | cId == connId -> d <$ writeTVar (leaseTestHeldDelay c) Nothing
+    _ -> pure 0
+  when (testDelay > 0) $ threadDelay testDelay
+  void $ leaseFenceOpen c fenceSend connId
+  r <- tryAllErrors' $ withConnLock c connId (tag <> " subscribe") $
+    ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
+  let leaseEvt_ = case r of
+        Right True -> Just $ LEASE True
+        Right False -> Nothing
+        Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
+  forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
 
 -- | The send queue of a connection that has one.
 singleSndQueue :: SomeConn -> Maybe SndQueue
@@ -4446,22 +4466,8 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
       -- After the lock of the connection: a request is kept only under it, while the connection is not here.
       atomically (takeLeaseRequest c userId connId ts) >>= mapM_ (\reqDeviceConnId -> retryGrant c reqDeviceConnId connId)
     -- subscribing waits for the router: not in the thread that processes the messages from the routers
-    when accepted . void . lift . forkIO $ do
-      -- R-FENCE is checked in full before the lock is taken, and under the lock only its window is checked: the
-      -- thread that processes the messages takes the locks of the connections, and the full check waits for it
-      void $ leaseFenceOpen c fenceSend connId
-      -- Under the lock of the connection, and only while this device has it: a grant of this connection to another
-      -- device waits for the answer of the router. Without it this subscription could reach the router after the
-      -- subscription of the device that got the connection next, and that device would get no messages.
-      r <- tryAllErrors' $ withConnLock c connId "acceptGrant subscribe" $
-        ifM (withStore' c (`connHeld` connId)) (True <$ subscribeConnection' c connId) (pure False)
-      -- with a temporary error the queues are subscribed later (the fence can be closed until the grant is acknowledged)
-      let leaseEvt_ = case r of
-            Right True -> Just $ LEASE True
-            -- the connection was given to another device before this thread started
-            Right False -> Nothing
-            Left e -> Just $ if temporaryOrHostError e then LEASE True else ERR e
-      forM_ leaseEvt_ $ \leaseEvt -> atomically $ writeTQueue (leaseQ c) ("", connId, AEvt SAEConn leaseEvt)
+    -- (the fence can be closed until the grant is acknowledged: the queues are subscribed later then)
+    when accepted . void . lift . forkIO $ subscribeIfHeld c connId "acceptGrant"
 #endif
 
 -- | Diagnostic: why the fence keeps the connection from receiving or sending, in the lease log (a reason that is

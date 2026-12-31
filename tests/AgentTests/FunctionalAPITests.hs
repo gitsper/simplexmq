@@ -624,6 +624,9 @@ functionalAPITests ps = do
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
     it "should not take back a grant after the notice of a forced takeover of another device" $ withSmpServer ps testReclaimGrantForced
     it "should not take back a grant whose last part the router took when the connection to its device is deleted" $ withSmpServer ps testReclaimGrantTaken
+    it "should not end the subscription of the device that got a connection next when the subscription after taking back a grant is on its way" $ withSmpServer ps $ testReclaimSubscribe RRSubOnItsWay
+    it "should not subscribe or tell the client after taking back a grant when the connection was given again first" $ withSmpServer ps $ testReclaimSubscribe RRGivenFirst
+    it "should tell the client the error of the subscription after taking back a grant" $ withSmpServer ps $ testReclaimSubscribe RRConnDeleted
     it "should acknowledge the messages of a device when they are stored and give them again after a restart" $ withSmpServer ps testDeviceMsgAckedEarly
     it "should stop holding everything when the device reads its removal, before its client does anything" $ withSmpServer ps testRemovedStopsAtOnce
     it "should keep the notice of a removal for a device that cannot be reached, and stop the device when it comes back" $ testRemovalNoticeNotAged ps
@@ -5706,6 +5709,115 @@ testReclaimGrantTaken = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   -- check 5: the second device still holds the connection, and nothing else does
   ConnLease {holds = holds2'} <- liftIO $ withTransaction (store $ agentEnv a2) (`getConnLease` bId)
   liftIO $ unless holds2' $ expectationFailure "check 5: the second device does not hold the connection"
+
+-- | E9vf7b (E8, task 315, R-SUB-HELD): what reclaimGrants does after it took a grant back. As testReclaimGrant (the
+-- second device left, so its grant is refused with AUTH), with a third device. The subscription after a reclaim runs in
+-- a thread of its own (the deletion does not wait for it), under the lock of the connection and only while this device
+-- has it, and tells the client: LEASE True, nothing when the connection was given away first, ERR on an error.
+-- - RRSubOnItsWay: the SUB of the first device is held after its fence check (leaseTestSubDelay) while the third
+--   device asks for the connection. The grant waits for the lock, so the SUB of the third device comes after it: the
+--   router does not end the third device's subscription, and it gets the message of the peer.
+-- - RRGivenFirst: the thread waits before it takes the lock (leaseTestHeldDelay) and the third device gets the
+--   connection first: the first device does not subscribe and sends no LEASE True.
+-- - RRConnDeleted: the connection is deleted while the thread waits: the client gets ERR, not LEASE True.
+testReclaimSubscribe :: HasTestEnv => ReclaimRace -> IO ()
+testReclaimSubscribe race =
+  withAgentClients3 $ \a1 b a2 ->
+    withAgent 4 agentCfg initAgentServers (testPath db4) $ \a3 -> do
+      (aId, bId, d12) <- runRight $ do
+        (aId, bId) <- makeConnection a1 b
+        -- makeConnection gives the id that its second agent uses first
+        (d21, d12) <- makeConnection a1 a2
+        (d31, d13) <- makeConnection a1 a3
+        confirmDevices a1 d12 a2 d21
+        confirmDevices a1 d13 a3 d31
+        exchangeGreetings a1 bId b aId
+        -- the second device left: it deleted its queue at the router, so the grant to it is refused
+        deleteConnection a2 d21
+        pure (aId, bId, d12)
+      withEvents a1 $ \ev1 -> withEvents b $ \evb -> withEvents a2 $ \_ -> withEvents a3 $ \ev3 -> runRight_ $ do
+        [bId'] <- releaseConnections a1 d12 [bId]
+        liftIO $ bId' `shouldBe` bId
+        -- check 1: the connection is given and the router refused the grant (two events from different threads)
+        waitEvt "check 1: the first device did not give the connection" ev1 $ leaseEvt bId False
+        waitEvt "check 1: the router did not refuse the grant" ev1 $ \case ("", c, AEvt SAEConn (MERR _ (SMP _ AUTH))) -> c == d12; _ -> False
+        liftIO $ atomically $ case race of
+          -- after the deletion of the device connection: the fence check of the thread is of the devices that are left
+          RRSubOnItsWay -> writeTVar (leaseTestHeldDelay a1) (Just (bId, 2000000)) >> writeTVar (leaseTestSubDelay a1) (Just (bId, knobDelay))
+          _ -> writeTVar (leaseTestHeldDelay a1) (Just (bId, knobDelay))
+        t0 <- liftIO getCurrentTime
+        liftIO (timeout 20000000 $ runExceptT $ deleteConnection a1 d12) >>= \case
+          Just (Right ()) -> pure ()
+          r -> liftIO $ expectationFailure $ "check 2: the deletion of the device connection: " <> show r
+        t1 <- liftIO getCurrentTime
+        -- check 2: the deletion did not wait for the subscription (its fence check, its SUB)
+        liftIO $ when (diffUTCTime t1 t0 >= 3) $ expectationFailure $ "check 2: the deletion waited for the subscription: " <> show (diffUTCTime t1 t0)
+        -- check 3: the first device has the connection again
+        ConnLease {holds} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+        liftIO $ unless holds $ expectationFailure "check 3: the first device did not take the grant back"
+        case race of
+          RRConnDeleted -> do
+            deleteConnection a1 bId
+            liftIO $ threadDelay $ knobDelay + 4000000
+            evs <- readTVarIO ev1
+            -- check 4: the client got the error of the subscription
+            liftIO $ unless (any (\case ("", c, AEvt SAEConn (ERR _)) -> c == bId; _ -> False) evs) $
+              expectationFailure $ "check 4: no ERR for the connection; events: " <> show evs
+            -- check 5: and no LEASE True
+            checkEq "check 5: the lease events of the first device" (leasesOf bId evs) [False]
+          _ -> do
+            -- check 4: the SUB of the first device is on its way (the knob was used: after the held check)
+            when (race == RRSubOnItsWay) $
+              liftIO (timeout 10000000 $ atomically $ readTVar (leaseTestSubDelay a1) >>= checkSTM . isNothing)
+                >>= maybe (liftIO $ expectationFailure "check 4: the subscription of the first device did not start") pure
+            t2 <- liftIO getCurrentTime
+            requestConnection a3 1 bId
+            -- check 5: the third device gets the connection
+            waitEvt "check 5: the third device did not get the connection" ev3 $ leaseEvt bId True
+            -- after the SUB of the first device was sent, and after the thread of the first device ended
+            t3 <- liftIO getCurrentTime
+            let waitMore = fromIntegral knobDelay / 1000000 + 2 - diffUTCTime t3 t2
+            liftIO $ when (waitMore > 0) $ threadDelay $ round (waitMore * 1000000)
+            -- check 6: the third device gets the message of the peer, and the router did not end its subscription
+            (mId, _) <- A.sendMessage b aId PQEncOn SMP.noMsgFlags "to the third device"
+            waitEvt "check 6: the peer did not send" evb $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == aId && m == mId; _ -> False
+            waitEvt "check 6: the third device got neither the message nor END" ev3 $ \t -> isEnd bId t || isJust (msgOf bId t)
+            evs3 <- readTVarIO ev3
+            liftIO $ when (any (isEnd bId) evs3) $ expectationFailure "check 6: the router ended the subscription of the third device (END)"
+            forM_ [rId | Just rId <- map (msgOf bId) evs3] $ \rId -> ackMessage a3 bId rId Nothing
+            -- check 7: the first device said LEASE True after the reclaim only when it subscribed, before it gave the connection
+            evs1 <- readTVarIO ev1
+            checkEq "check 7: the lease events of the first device" (leasesOf bId evs1) $
+              if race == RRSubOnItsWay then [False, True, False] else [False, False]
+  where
+    knobDelay = 6000000
+    db4 = "smp-agent4-reclaim-subscribe-" <> show race <> ".test.protocol.db"
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitEvt :: String -> TVar [ATransmission] -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    waitEvt check ev p =
+      liftIO $ timeout 30_000000 (atomically $ readTVar ev >>= checkSTM . any p) >>= \case
+        Just () -> pure ()
+        Nothing -> readTVarIO ev >>= \ts -> expectationFailure $ check <> " in 30 seconds; events: " <> show ts
+    leasesOf :: ConnId -> [ATransmission] -> [Bool]
+    leasesOf connId evs = [h | Just h <- map (leaseOf connId) evs]
+    leaseOf :: ConnId -> ATransmission -> Maybe Bool
+    leaseOf connId = \case
+      ("", c, AEvt SAEConn (LEASE h)) | c == connId -> Just h
+      _ -> Nothing
+    isEnd :: ConnId -> ATransmission -> Bool
+    isEnd connId = \case
+      ("", c, AEvt SAEConn END) -> c == connId
+      _ -> False
+    msgOf :: ConnId -> ATransmission -> Maybe AgentMsgId
+    msgOf connId = \case
+      ("", c, AEvt SAEConn (Msg' rId _ "to the third device")) | c == connId -> Just rId
+      _ -> Nothing
+
+data ReclaimRace = RRSubOnItsWay | RRGivenFirst | RRConnDeleted
+  deriving (Eq, Show)
 
 testForcedTakeover :: HasTestEnv => IO ()
 testForcedTakeover =

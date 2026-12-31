@@ -216,7 +216,7 @@ module Simplex.Messaging.Agent.Client
 where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (ThreadId, killThread)
+import Control.Concurrent (ThreadId, killThread, threadDelay)
 import Control.Concurrent.Async (Async, uninterruptibleCancel)
 import Control.Concurrent.STM (lengthTBQueue, retry)
 import Control.Exception (AsyncException (..), BlockedIndefinitelyOnSTM (..))
@@ -427,6 +427,12 @@ data AgentClient = AgentClient
     -- For tests only, off by default (E9vf3): the next SEND of this connection after its fence check waits this long
     -- (microseconds) in the SMP client's send thread before the thread checks its send-by time, as a stalled thread.
     leaseTestSendDelay :: TVar (Maybe (ConnId, Int64)),
+    -- For tests only, off by default (E9vf7b): the next subscription of the queues of this connection waits this long
+    -- (microseconds) after its fence window was checked and before the SUB goes to the router, as a SUB on its way.
+    leaseTestSubDelay :: TVar (Maybe (ConnId, Int)),
+    -- For tests only, off by default (E9vf7b): the next subscription of this connection after it came to this device
+    -- (subscribeIfHeld) waits this long (microseconds) before its full fence check and the lock of the connection.
+    leaseTestHeldDelay :: TVar (Maybe (ConnId, Int)),
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
@@ -645,6 +651,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseGrantsUnclear <- newTVarIO S.empty
   leaseTestStopAfterGrant <- newTVarIO False
   leaseTestSendDelay <- newTVarIO Nothing
+  leaseTestSubDelay <- newTVarIO Nothing
+  leaseTestHeldDelay <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
   leaseSendsDirty <- newTVarIO S.empty
   leaseGrantsQueuing <- newTVarIO 0
@@ -715,6 +723,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseGrantsUnclear,
         leaseTestStopAfterGrant,
         leaseTestSendDelay,
+        leaseTestSubDelay,
+        leaseTestHeldDelay,
         leaseSendsLate,
         leaseSendsDirty,
         leaseGrantsQueuing,
@@ -1833,10 +1843,16 @@ subscribeQueues_ c withEvents (tSess@(userId, srv, _), qs) =
         Just lqs' ->
           ifM
             (maybe (pure False) (deviceFenceOpen c fenceSubscribe) deviceConnIds_)
-            (L.toList <$> subscribe lqs')
+            (testSubDelay lqs' >> L.toList <$> subscribe lqs')
             (resubscribe $> map (,Left $ leaseFenceError srv) lqs)
       pure $ L.fromList $ drs <> lrs
   where
+    -- the test knob (E9vf7b, leaseTestSubDelay), used once
+    testSubDelay qs' = do
+      d_ <- atomically $ readTVar (leaseTestSubDelay c) >>= \case
+        Just (cId, d) | any ((== cId) . qConnId) qs' -> Just d <$ writeTVar (leaseTestSubDelay c) Nothing
+        _ -> pure Nothing
+      forM_ d_ $ liftIO . threadDelay
     subscribe qs' = do
       (rs, active) <- subscribeSessQueues_ c withEvents (tSess, qs')
       if active
