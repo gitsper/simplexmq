@@ -236,7 +236,7 @@ import Simplex.Messaging.Agent.Stats
 import Simplex.Messaging.Agent.Store
 import Simplex.Messaging.Agent.Store.AgentStore
 import Simplex.Messaging.Agent.Store.Common (DBStore)
-import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, getFenceTime)
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, fenceSendDeadline, getFenceTime)
 import Simplex.Messaging.Agent.Lease.Protocol
 #if !defined(dbPostgres)
 import Simplex.Messaging.Agent.Store.SQLite.Lease
@@ -2872,29 +2872,42 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
+          -- this try carries a send deadline: the SEND is on a leased connection (E9vf3)
+          leasedTry <- newTVarIO False
           resp <- tryAllErrors $ do
             -- A message of a connection that this device does not hold any more is not sent: another device took it
             -- by force (its notice came after the message was encrypted here), or this device left. It was encrypted
             -- with the keys that the peer replaced: the peer would drop it (E8: a stopped holder's outbox is empty).
             unlessM (withStore' c (`connHeld` connId)) $ throwE $ CONN NOT_HELD "delivery: the connection is held by another device"
             -- R-FENCE: checked before every attempt to send, also a repeated one
-            unlessM (lift $ leaseFenceOpen c fenceSend connId) $ lift (logFenceClosed c connId "send") >> throwE (leaseFenceError server)
+            fenceAt <- lift (leaseFenceOpenAt c fenceSend connId) >>= maybe (lift (logFenceClosed c connId "send") >> throwE (leaseFenceError server)) pure
+            -- δ (E9vf3): on a leased connection the SMP client writes the SEND only within fenceSendDeadline of the
+            -- check, and drops it after (a network error: it is checked and tried again below)
+            deadline <- liftIO $ leaseSendDeadline c connId fenceAt
+            atomically $ writeTVar leasedTry $ isJust deadline
             case msgType of
-              AM_CONN_INFO -> sendConfirmation c NRMBackground sq msgBody
-              AM_CONN_INFO_REPLY -> sendConfirmation c NRMBackground sq msgBody
-              AM_RJCT -> sendConfirmation c NRMBackground sq msgBody
-              AM_SRV_RESP -> sendConfirmation c NRMBackground sq msgBody
+              AM_CONN_INFO -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_CONN_INFO_REPLY -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_RJCT -> sendConfirmationBy c deadline NRMBackground sq msgBody
+              AM_SRV_RESP -> sendConfirmationBy c deadline NRMBackground sq msgBody
               _ -> case pendingMsgPrepData_ of
-                Nothing -> sendAgentMessage c sq msgFlags msgBody
+                Nothing -> sendAgentMessageBy c deadline sq msgFlags msgBody
                 Just PendingMsgPrepData {encryptKey, paddedLen, sndMsgBody} -> do
                   let agentMsgStr = encodeAgentMsgStr sndMsgBody internalSndId prevMsgHash
                   AgentConfig {smpAgentVRange} <- asks config
                   encAgentMessage <- liftError cryptoError $ CR.rcEncryptMsg encryptKey paddedLen agentMsgStr
                   let agentVersion = maxVersion smpAgentVRange
                       msgBody' = smpEncode $ AgentMsgEnvelope {agentVersion, encAgentMessage}
-                  sendAgentMessage c sq msgFlags msgBody'
+                  sendAgentMessageBy c deadline sq msgFlags msgBody'
           case resp of
             Left e -> do
+              when (leaseSendLate e) $ do
+                atomically $ modifyTVar' (leaseSendsLate c) (+ 1)
+                logWarn "delivery: a SEND on a leased connection was not written within the send deadline, checking the fence again"
+              -- R-REPORT (E8): a leased SEND that the router did not confirm, also one dropped as late or one whose
+              -- session was aborted (R-SEND-ABORT), makes the connection dirty: the router may have it, or get it late
+              whenM (readTVarIO leasedTry) $ when (leaseSendLate e || not (sendNotTaken e)) $
+                atomically $ modifyTVar' (leaseSendsDirty c) $ S.insert connId
               -- E9vf7: the router may have this last part of a grant although it did not answer that it took it; the
               -- device may get the grant, and it is not taken back when the device connection is deleted (reclaimGrants)
               forM_ lastGrantPart $ \grant -> unless (sendNotTaken e) $ atomically $ modifyTVar' (leaseGrantsUnclear c) $ S.insert grant
@@ -3856,7 +3869,9 @@ finishForce c userId connId e = do
     waitAged = do
       FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . config
       -- Delta: a device that holds the connection and did not read its notice cannot confirm its fence after this
-      let delta = fenceInterval + fenceGrace + fenceClockTolerance
+      -- (E9vf3) with δ, the longest time from a holder's fence check to its write (fenceSendDeadline, enforced in the
+      -- SMP client's send thread): a SEND checked just before the notice aged is written before Delta ends
+      let delta = fenceInterval + fenceGrace + fenceClockTolerance + fenceSendDeadline
           waitDelta t0 = do
             liftIO $ threadDelay 500000
             now <- liftIO getFenceTime

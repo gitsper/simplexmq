@@ -617,6 +617,9 @@ functionalAPITests ps = do
     it "should get a connection back when the connection to a device that is offline is deleted while its grant waits behind the full queue, and not deliver the grant" $ withSmpServer ps $ testForcedGrantQueued 2000 False GBDelete
     it "should send while another device writes to this one all the time" $ withSmpServer ps testFenceDeviceStream
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
+    it "should drop a SEND on a leased connection held past the send deadline and send it after checking the fence again" $ withSmpServer ps testSendDeadlineLate
+    it "should not send a SEND held past the send deadline while the fence closed meanwhile" $ testSendDeadlineFenceClosed ps
+    it "should abort the session of a SEND on a leased connection that is not answered within the send deadline, mark it dirty and send it again" $ testSendDeadlineAbort ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
     it "should not take back a grant after the notice of a forced takeover of another device" $ withSmpServer ps testReclaimGrantForced
@@ -4550,6 +4553,149 @@ testFenceDeadSession ps@(t, ASType qsType _) =
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}}
     proxyPort = testServerPort 7
     proxySrv = SMPServer testHost proxyPort testKeyHash
+
+-- | E9vf3 (E9v finding 3; E8, R-FENCE: Δ ≥ Δ_s(1+ρ) + δ + γ): the SMP client writes a SEND on a leased connection only
+-- within δ (fenceSendDeadline) of the fence check that allowed it. A SEND that the send thread holds longer (here the
+-- test knob stalls it for 3 s, as a suspend or a stalled thread) is dropped, not written; the delivery checks the fence
+-- again and sends it once. An undelayed SEND is not affected. Before, nothing bounded the time from the check to the
+-- write: a holder suspended after its check could write after a forcer's Δ.
+testSendDeadlineLate :: HasTestEnv => IO ()
+testSendDeadlineLate =
+  withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+        (aId, bId) <- runRight $ do
+          (aId, bId) <- makeConnection a1 b
+          (d1, d2) <- makeConnection a1 a2
+          confirmDevices a1 d2 a2 d1
+          exchangeGreetings a1 bId b aId
+          pure (aId, bId)
+        let lateCount = readTVarIO (leaseSendsLate a1)
+            sendTo body = runRight $ fst <$> A.sendMessage a1 bId PQEncOn SMP.noMsgFlags body
+            untilSent mId = pGet a1 >>= \case
+              ("", c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> pure ()
+              _ -> untilSent mId
+            peerGets label body = timeout 15000000 (get b) >>= \case
+              Just ("", c, Msg' mId _ body') | c == aId && body' == body -> runRight_ $ ackMessage b aId mId Nothing
+              r -> expectationFailure $ label <> ": expected " <> show body <> " at the peer, got " <> show r
+        -- check 1: an undelayed SEND on the leased connection is sent at once and is not counted as late
+        m1 <- sendTo "on time"
+        timeout 10000000 (untilSent m1) >>= checkIs "check 1: sent" (Just ())
+        peerGets "check 1" "on time"
+        lateCount >>= checkIs "check 1: not late" 0
+        -- the send thread holds the next SEND of this connection for 3 s after its fence check, more than δ
+        atomically $ writeTVar (leaseTestSendDelay a1) (Just (bId, 3000000))
+        m2 <- sendTo "late"
+        -- check 2: the SEND is sent after the fence is checked again
+        timeout 20000000 (untilSent m2) >>= checkIs "check 2: sent after the retry" (Just ())
+        peerGets "check 2" "late"
+        -- check 3: the send thread dropped the late SEND once (it was not written: the peer got it once)
+        lateCount >>= checkIs "check 3: dropped once as late" 1
+        noMessages b "check 3: the late SEND reached the peer twice"
+        -- check 4: the knob was used by the fence check of that SEND
+        readTVarIO (leaseTestSendDelay a1) >>= checkIs "check 4: the knob was used" Nothing
+        -- check 5: the next SEND is not affected
+        m3 <- sendTo "after"
+        timeout 10000000 (untilSent m3) >>= checkIs "check 5: sent" (Just ())
+        peerGets "check 5" "after"
+        lateCount >>= checkIs "check 5: not late" 1
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+-- | E9vf3: as testSendDeadlineLate, but the fence closes while the send thread holds the SEND (the router of the device
+-- connection goes down, as for a holder that cannot know that the other device did not take the connection, see
+-- testLeaseFence). The late SEND is dropped, and it is not sent while the fence is closed; it is sent when the router
+-- is back and the holder confirmed the device connection. Before, the SEND that passed its check was written whenever
+-- the send thread got to it.
+testSendDeadlineFenceClosed :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testSendDeadlineFenceClosed ps@(t, ASType qsType _) =
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 2 agentCfg initAgentServers {smp = userServers [testSMPServer2]} testDB2 $ \b ->
+        withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+          (aId, bId, d2, mId) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            liftIO $ setProtocolServers a1 1 [noAuthSrvCfg testSMPServer2]
+            (aId, bId) <- makeConnection a1 b
+            exchangeGreetings a1 bId b aId
+            -- the send thread holds the next SEND of this connection for 3 s after its fence check
+            liftIO $ atomically $ writeTVar (leaseTestSendDelay a1) (Just (bId, 3000000))
+            (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "late"
+            -- check 1: the fence was checked for the SEND (the knob is used there); the router of the device
+            -- connection goes down while the send thread holds it
+            let untilUsed = readTVarIO (leaseTestSendDelay a1) >>= \case
+                  Nothing -> pure ()
+                  Just _ -> threadDelay 20000 >> untilUsed
+            liftIO $ timeout 5000000 untilUsed >>= checkIs "check 1: the fence was checked" (Just ())
+            pure (aId, bId, d2, mId)
+          nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
+          -- check 2: the late SEND is not written, and not sent again while the fence is closed
+          timeout 5000000 (get b) >>= mapM_ (\r -> expectationFailure $ "check 2: the late SEND reached the peer: " <> show r)
+          -- check 3: the send thread dropped it as late
+          readTVarIO (leaseSendsLate a1) >>= checkIs "check 3: dropped once as late" 1
+          -- check 4: the router is back: the holder confirms the device connection, then sends it once
+          withSmpServerStoreLogOn ps testPort $ \_ -> do
+            let untilSent = pGet a1 >>= \case
+                  ("", c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> pure ()
+                  _ -> untilSent
+            timeout 25000000 untilSent >>= checkIs "check 4: sent when the fence is open" (Just ())
+            timeout 10000000 (get b) >>= \case
+              Just ("", c, Msg' _ _ "late") | c == aId -> pure ()
+              r -> expectationFailure $ "check 4: expected the message at the peer, got " <> show r
+            noMessages b "check 4: the late SEND reached the peer twice"
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+-- | E9vf3, R-SEND-ABORT (E8 followups §15.3): a SEND on a leased connection that was written and not answered within δ
+-- of its fence check ends the session to that router, as a network failure does; the connection is marked dirty
+-- (R-REPORT: the router may have it), and the SEND goes again on a new session after the fence is checked again. Here
+-- the router of the peer's queue is reached via a proxy that stops passing the bytes of the sessions made until then
+-- (the bytes are dropped there, so the peer cannot get the first copy). Before, the SEND was tried again on the same
+-- session until the monitor dropped it (3 timeouts and 15 minutes), and its bytes could reach the router any time.
+testSendDeadlineAbort :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testSendDeadlineAbort ps@(t, ASType qsType _) =
+  withSmpServer ps . withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withFreezingProxy proxyPort testPort2 $ \freeze ->
+      withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+        withAgent 2 agentCfg initAgentServers {smp = userServers [proxySrv]} testDB2 $ \b ->
+          withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+            (aId, bId) <- runRight $ do
+              (d1, d2) <- makeConnection a1 a2
+              confirmDevices a1 d2 a2 d1
+              -- the queue of the peer is reached via the proxy; the connection to the other device is not
+              (aId, bId) <- makeConnection a1 b
+              exchangeGreetings a1 bId b aId
+              pure (aId, bId)
+            freeze
+            mId <- runRight $ fst <$> A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "unanswered"
+            -- check 1: the session to the peer's router ends (DISCONNECT) within seconds, and the SEND is sent on a new one
+            let untilSent down =
+                  atomically (readTBQueue $ subQ a1) >>= \case
+                    (_, _, AEvt SAENone (DISCONNECT _ _)) -> untilSent True
+                    (_, c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> pure down
+                    _ -> untilSent down
+            timeout 20000000 (untilSent False) >>= checkIs "check 1: the session was aborted and the SEND sent on a new one" (Just True)
+            -- check 2: the connection is dirty (R-REPORT), and the SEND was not dropped as late (it was written)
+            readTVarIO (leaseSendsDirty a1) >>= checkIs "check 2: dirty" (S.singleton bId)
+            readTVarIO (leaseSendsLate a1) >>= checkIs "check 2: not dropped as late" 0
+            -- check 3: the peer gets it once, when its own frozen session is made again
+            reconnectAllServers b
+            let peerMsgs :: Int -> [MsgBody] -> IO [MsgBody]
+                peerMsgs n acc =
+                  timeout (if null acc then 15000000 else 3000000) (pGet b) >>= \case
+                    Just (_, c, AEvt SAEConn (Msg' rId _ body)) | c == aId -> runRight_ (ackMessage b aId rId Nothing) >> peerMsgs n (body : acc)
+                    Just _ | n > 0 -> peerMsgs (n - 1) acc
+                    _ -> pure $ reverse acc
+            peerMsgs 20 [] >>= checkIs "check 3: the peer got the SEND once" ["unanswered"]
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    proxyPort = testServerPort 7
+    proxySrv = SMPServer testHost proxyPort testKeyHash
+
+-- | As checkEq, in IO and with the expected value first (for >>=)
+checkIs :: (HasCallStack, Eq a, Show a) => String -> a -> a -> Expectation
+checkIs check expected actual = (check, actual) `shouldBe` (check, expected)
 
 -- | A TCP proxy that, when told, stops passing the bytes of the connections made until then, in both directions and
 -- without closing them. The connections made after that work.

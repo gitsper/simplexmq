@@ -11,6 +11,7 @@ module Simplex.Messaging.Agent.Lease.Clock
     getFenceTime,
     fenceElapsed,
     fenceClockTolerance,
+    fenceSendDeadline,
     FenceConfig (..),
     defaultFenceConfig,
     confirmedLive,
@@ -44,6 +45,17 @@ steadyClock = Monotonic
 -- | The clocks may differ by this much over an interval (clock slew, the time between the two readings).
 fenceClockTolerance :: NominalDiffTime
 fenceClockTolerance = 2
+
+-- | δ (E9vf3; E8, R-FENCE: Δ ≥ Δ_s(1+ρ) + δ + γ): the longest time from the check of the fence before a SEND on a
+-- leased connection to the moment the SMP client writes it to the connection. The client's send thread drops a SEND
+-- whose check is older (or whose age the clocks do not agree on), and the delivery checks the fence again and retries
+-- (Simplex.Messaging.Client, SendDeadline). So a device that was suspended or stalled after its check does not write
+-- after a forcer's Δ. The forcer waits it as part of Δ (waitAged). 2 s: the check, the encryption and getting the
+-- session take milliseconds when the session is there; a SEND that needs a new session (connect, handshake, a proxy
+-- session) misses it once and is sent on the retry, when the session is there. It is not taken from the 2 s of the
+-- clock tolerance: that one covers ρ, this one adds to Δ.
+fenceSendDeadline :: NominalDiffTime
+fenceSendDeadline = 2
 
 -- | The time from the first reading to the second: the longer of the two clocks' answers.
 -- Nothing when a clock went back or the clocks disagree.
