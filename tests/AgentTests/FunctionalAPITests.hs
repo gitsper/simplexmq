@@ -643,6 +643,8 @@ functionalAPITests ps = do
     it "should delete the waiting notices of a forced takeover that is cancelled" $ testForcedNoticeCancelled ps
     it "should not rotate the queues of a connection to a device with agent version 7" $ withSmpServer ps testDeviceRotationV7
     it "should keep the old queue of a connection to a device after a rotation while its router cannot be reached" $ testDeviceSwitchDeadOldServer ps
+    it "should not end a forced takeover while its notice waits for the old queue of a device connection that rotates" $ testForcedOnDeviceRotation RNBeforeQAdd ps
+    it "should keep the holder fenced until it reads the notice of a forced takeover on the new queue of a device connection that rotates" $ testForcedOnDeviceRotation RNAfterQAdd ps
     it "should not send on a leased connection after a message of a device was lost until the device confirmed again" $ withSmpServer ps testDeviceRcvLost
     it "should not take a confirmation without the leases of a device as the end of a lost message of it" $ withSmpServer ps testDeviceRcvLostOldConfirm
     it "should ask for a resync when a message of a device cannot be decrypted, also when upstream lets it pass" $ withSmpServer ps testDeviceRcvLostResync
@@ -7274,6 +7276,163 @@ testDeviceSwitchDeadOldServer ps@(t, ASType qsType _) = do
               | length ss == 1 -> pure ()
               | n > 0 -> liftIO (threadDelay 100000) >> go (n - 1)
               | otherwise -> liftIO $ expectationFailure $ "old send queue was not deleted: " <> show ss
+
+-- | When the notice of a forced takeover is given, relative to the rotation of the queue of the device connection that
+-- it goes to (E9f).
+data RotNotice
+  = -- | before the device that takes processes QADD: the notice waits for the old queue, and is copied to the new one
+    RNBeforeQAdd
+  | -- | after it processed QADD and secured the new queue: the notice goes to the new queue only
+    RNAfterQAdd
+  deriving (Eq, Show)
+
+-- | E9f (task 222): a forced takeover while the device that holds the connection rotates the queue on which it gets the
+-- messages of the device that takes (the rotation of agent version 8: the sender secures the new queue). The holder's
+-- old queue is on the first router, which stops; the new queue and everything else are on the second router. The
+-- notice must not be lost in the rotation, and the holder must not write while it has not read it:
+-- - the device that takes counts the notice only when every copy was accepted (the copy in the old queue too: its
+--   delivery is removed only with the old queue, after QEND was sent to it, AM_QEND_);
+-- - the holder reads the new queue only after the old one is finished (QEND read on it: holdForOldQueue), and its
+--   fence is closed while a queue of the device connection is not subscribed or has a message that it holds.
+-- RNBeforeQAdd: the notice waits for the old queue's router, and the takeover does not end until it comes back.
+-- RNAfterQAdd: the notice is in the new queue only, the takeover ends while the old router is down, and the holder
+-- stays fenced until it has read the old queue to its end and then the notice.
+testForcedOnDeviceRotation :: HasTestEnv => RotNotice -> (ASrvTransport, AStoreType) -> IO ()
+testForcedOnDeviceRotation rn ps@(t, ASType qsType _) = do
+  let servers2 = initAgentServers {smp = userServers [testSMPServer2]}
+  withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withAgent 1 aCfgE servers2 testDB $ \a1 ->
+      withAgent 2 agentCfg servers2 testDB2 $ \b ->
+        withAgent 3 aCfgE initAgentServers testDB3 $ \a2 -> do
+          -- the receive queue of the second device on the device connection (d1) is on the first router
+          (aId, bId, d1, d2) <- withSmpServerStoreLogOn ps testPort $ \_ -> runRight $ do
+            (aId, bId) <- makeConnection a1 b
+            (d1, d2) <- makeConnection a1 a2
+            confirmDevices a1 d2 a2 d1
+            exchangeGreetings a1 bId b aId
+            -- the second device has the connection
+            requestConnection a2 1 bId
+            getUntil a1 $ leaseEvt bId False
+            getUntil a2 $ leaseEvt bId True
+            -- its new queue is made on the second router
+            liftIO $ setProtocolServers a2 1 [noAuthSrvCfg testSMPServer2]
+            liftIO $ deliveredToDevice a1 d2
+            pure (aId, bId, d1, d2)
+          rotEvents a1 $ \ev1 -> rotEvents b $ \evb -> rotEvents a2 $ \ev2 -> runRight_ $ do
+            -- check 1: the first router is down for the second device
+            waitIn 30 "check 1: the router of the old queue of the second device is not down" ev2 $ \case
+              ("", "", AEvt SAENone (DOWN _ cs)) -> d1 `elem` cs
+              _ -> False
+            -- the holder writes to the peer: its fence is closed (its old queue is not subscribed), the message waits
+            void $ A.sendMessage a2 bId PQEncOn SMP.noMsgFlags "from the fenced holder"
+            when (rn == RNAfterQAdd) $ startRotation a2 d1 ev1 d2
+            -- the user forgets the second device on the first one, which takes the connection by force
+            forgetDeviceConnection a1 d2
+            True <- takeConnectionForced a1 1 bId
+            case rn of
+              RNBeforeQAdd -> do
+                -- check 2: the notice waits for the old queue
+                untilDeliveries "check 2: the notice does not wait for the old queue" a1 d2 1
+                startRotation a2 d1 ev1 d2
+                -- check 4: the copy of the notice in the new queue was accepted, the one in the old queue waits: the
+                -- takeover does not end (more than its wait after the notices were accepted, 6.5 s here)
+                liftIO $ threadDelay 12000000
+                evs1 <- readTVarIO ev1
+                checkEq "check 4: the takeover ended while its notice waited for the old queue" (rotLeases bId evs1) []
+              RNAfterQAdd ->
+                -- check 4: the notice is in the new queue only, its router accepted it: the takeover ends
+                waitIn 30 "check 4: the takeover did not end" ev1 (leaseEvt bId True) >> liftIO (threadDelay 2000000)
+            -- check 5: the peer got nothing from the holder, whose fence is closed
+            evsb <- readTVarIO evb
+            checkEq "check 5: the peer got the message of the fenced holder" (any (peerMsg aId "from the fenced holder") evsb) False
+            -- check 6: the holder did not read the notice in the new queue before the old queue is finished: it holds
+            -- (fenced) and did not stop
+            evs2 <- readTVarIO ev2
+            checkEq "check 6: the holder read the new queue before the old one was finished" (rotLeases bId evs2) []
+            holdsOn "check 6, the holder holds" bId [(a2, True)]
+            -- the first router is back
+            liftIO $ withSmpServerStoreLogOn ps testPort $ \_ -> runRight_ $ do
+              -- check 7: the holder reads the old queue to its end, then the new one, and stops at the notice
+              waitIn 60 "check 7: the holder did not stop" ev2 $ leaseEvt bId False
+              -- check 8: the device that takes holds (RNBeforeQAdd: when the old queue's copy was accepted and aged)
+              waitIn 30 "check 8: the device that takes does not hold" ev1 $ leaseEvt bId True
+              -- check 9: the rotation completed on both devices
+              waitOneRcvQueue a2 d1
+              oneSndQueue "check 9: the old send queue of the device that takes was not removed" a1 d2
+              -- check 10: the device that takes agreed new keys with the peer and sends
+              waitIn 30 "check 10: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
+              waitIn 30 "check 10: the device that takes did not agree the keys" ev1 $ ratchetSyncP' bId RSOk
+              (mId, _) <- A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "after the takeover"
+              waitIn 30 "check 10: the device that takes did not send" ev1 $ \case
+                ("", c, AEvt SAEConn (A.SENT m _)) -> c == bId && m == mId
+                _ -> False
+              waitIn 30 "check 10: the peer did not get the message" evb $ peerMsg aId "after the takeover"
+              liftIO $ threadDelay 1000000
+              -- check 11: the peer never got the message of the holder
+              evsb' <- readTVarIO evb
+              checkEq "check 11: the peer got the message of the fenced holder" (any (peerMsg aId "from the fenced holder") evsb') False
+              -- check 12: one holder
+              holdsOn "check 12" bId [(a1, True), (a2, False)]
+              lg1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+              lg2 <- liftIO $ withTransaction (store $ agentEnv a2) (`getLeaseLog` bId)
+              checkEq "check 12, the lease log of the device that takes" (map logEvent lg1) [LLGranted, LLForcing, LLForced]
+              checkEq "check 12, the lease log of the holder" (map logEvent lg2) [LLAccepted, LLForcedAway]
+  where
+    -- the next event that matches, within 30 seconds; the others are skipped (the setup, before the events are collected)
+    getUntil :: HasCallStack => AgentClient -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    getUntil c p = liftIO $ timeout 30000000 loop >>= maybe (expectationFailure "setup: no matching event in 30 seconds") pure
+      where
+        loop = pGet c >>= \e -> unless (p e) loop
+    -- the events of the agent, collected in a thread (tbqSize = 4)
+    rotEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    rotEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \e -> atomically $ modifyTVar' ev (<> [e])) :: IO ()) $ \_ -> action ev
+    waitIn :: Int -> String -> TVar [ATransmission] -> (ATransmission -> Bool) -> ExceptT AgentErrorType IO ()
+    waitIn secs check ev p =
+      liftIO $ timeout (secs * 1000000) (atomically $ readTVar ev >>= checkSTM . any p) >>= \case
+        Just () -> pure ()
+        Nothing -> readTVarIO ev >>= \es -> expectationFailure $ check <> " in " <> show secs <> " seconds; events: " <> show es
+    rotLeases :: ConnId -> [ATransmission] -> [Bool]
+    rotLeases connId es = [h | Just h <- map leaseOf es]
+      where
+        leaseOf :: ATransmission -> Maybe Bool
+        leaseOf = \case
+          ("", c, AEvt SAEConn (LEASE held)) | c == connId -> Just held
+          _ -> Nothing
+    peerMsg :: ConnId -> MsgBody -> ATransmission -> Bool
+    peerMsg connId body = \case
+      ("", c, AEvt SAEConn (Msg' _ _ body')) -> c == connId && body' == body
+      _ -> False
+    -- check 3: the holder starts the rotation of its queue of the device connection (QADD), and the device that takes
+    -- processes QADD and secures the new queue; its old queue waits for QEND (the first router is down)
+    startRotation :: AgentClient -> ConnId -> TVar [ATransmission] -> ConnId -> ExceptT AgentErrorType IO ()
+    startRotation holder holderConnId takerEv takerConnId = do
+      _ <- switchConnectionAsync holder "" holderConnId
+      waitIn 30 "check 3: the device that takes did not secure the new queue" takerEv $ \case
+        ("", c, AEvt SAEConn (SWITCH QDSnd SPSecured _)) -> c == takerConnId
+        _ -> False
+    -- the number of the deliveries of the connection, within 10 seconds
+    untilDeliveries :: String -> AgentClient -> ConnId -> Int -> ExceptT AgentErrorType IO ()
+    untilDeliveries check c connId n = liftIO $ loop (100 :: Int)
+      where
+        loop k = do
+          ds <- connSndDeliveries c connId
+          case () of
+            _
+              | ds == n -> pure ()
+              | k > 0 -> threadDelay 100000 >> loop (k - 1)
+              | otherwise -> expectationFailure $ check <> ": " <> show ds <> " deliveries"
+    oneSndQueue :: String -> AgentClient -> ConnId -> ExceptT AgentErrorType IO ()
+    oneSndQueue check c connId = go (300 :: Int)
+      where
+        go k = do
+          ss <- sndSwchStatuses' <$> getConnectionServers c connId
+          case () of
+            _
+              | length ss == 1 -> pure ()
+              | k > 0 -> liftIO (threadDelay 100000) >> go (k - 1)
+              | otherwise -> liftIO $ expectationFailure $ check <> ": " <> show ss
 
 -- E8, F18, Q1 (E9f3): a message of the other device that could not be decrypted here can have been a notice of a
 -- forced takeover. The holder does not send on its leased connections until the other device sent what it knows of
