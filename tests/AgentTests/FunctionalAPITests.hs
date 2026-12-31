@@ -7056,7 +7056,7 @@ testRemovalNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \
         (aId, bId) <- makeConnection a2 b
         (d1, d2) <- makeConnection a1 a2
         confirmDevices a1 d2 a2 d1
-        exchangeGreetings a2 bId b aId
+        exchangeGreetingsSkipQCONT d1 a2 bId b aId
         pure (bId, d1, d2)
       deliveredToDevice a1 d2
       disposeAgentClient a2
@@ -7106,7 +7106,7 @@ testForcedNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_
         (aId, bId) <- makeConnection a1 b
         (d1, d2) <- makeConnection a1 a2
         confirmDevices a1 d2 a2 d1
-        exchangeGreetings a1 bId b aId
+        exchangeGreetingsSkipQCONT d2 a1 bId b aId
         pure (bId, d2)
       deliveredToDevice a1 d2
       disposeAgentClient a2
@@ -7201,6 +7201,28 @@ fillMsgSent c deviceConnId fillId =
         ("", connId, AEvt SAEConn QCONT) | connId == deviceConnId -> loop
         (_, connId, _) | connId /= deviceConnId -> loop
         evt -> expectationFailure $ "unexpected event before the SENT of the message that fills the queue: " <> show evt
+
+-- | As exchangeGreetings, and a QCONT of the device connection on the sender's side is skipped: a setup message to the
+-- device that met its full queue (msgQueueQuota = 1) can be continued after confirmDevices returned (b29, seed
+-- 810016542, in testForcedNoticeNotAged), the same as confirmDevices skips since a77ba892. A QCONT of another
+-- connection, and any other event, still fails.
+exchangeGreetingsSkipQCONT :: HasCallStack => ConnId -> AgentClient -> ConnId -> AgentClient -> ConnId -> ExceptT AgentErrorType IO ()
+exchangeGreetingsSkipQCONT deviceConnId alice bobId bob aliceId = do
+  msgId1 <- A.sendMessage alice bobId PQEncOn SMP.noMsgFlags "hello"
+  liftIO $ msgId1 `shouldBe` (2, PQEncOn)
+  getAlice =##> \case ("", c, A.SENT mId _) -> c == bobId && mId == 2; _ -> False
+  get bob =##> \case ("", c, Msg' mId pq "hello") -> c == aliceId && mId == 2 && pq == PQEncOn; _ -> False
+  ackMessage bob aliceId 2 Nothing
+  msgId2 <- A.sendMessage bob aliceId PQEncOn SMP.noMsgFlags "hello too"
+  liftIO $ msgId2 `shouldBe` (3, PQEncOn)
+  get bob =##> \case ("", c, A.SENT mId _) -> c == aliceId && mId == 3; _ -> False
+  getAlice =##> \case ("", c, Msg' mId pq "hello too") -> c == bobId && mId == 3 && pq == PQEncOn; _ -> False
+  ackMessage alice bobId 3 Nothing
+  where
+    getAlice =
+      get alice >>= \case
+        ("", connId, QCONT) | connId == deviceConnId -> getAlice
+        t -> pure t
 
 -- the number of the deliveries of the connection that are recorded (waiting or failed)
 connSndDeliveries :: AgentClient -> ConnId -> IO Int
