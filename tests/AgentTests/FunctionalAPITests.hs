@@ -5601,12 +5601,12 @@ testReclaimGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   deleteConnection a1 d2
   ConnLease {holds, epoch} <- liftIO $ withTransaction (store $ agentEnv a1) (`getConnLease` bId)
   liftIO $ (holds, epochN epoch) `shouldBe` (True, 2)
-  getL a1 d2 ##> ("", bId, LEASE True)
+  getL bId a1 d2 ##> ("", bId, LEASE True)
   log1 <- liftIO $ withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
   liftIO $ map logEvent log1 `shouldBe` [LLGranted, LLForced]
   -- with the ratchet of the grant: the peer reads what it sends, and it reads the peer
-  sendRecv a1 d2 bId b "" aId "after the grant came back"
-  sendRecv b "" aId a1 d2 bId "to the first device"
+  sendRecv bId a1 d2 bId b "" aId "after the grant came back"
+  sendRecv bId b "" aId a1 d2 bId "to the first device"
   where
     -- the connection is given and the router refused the grant: the two events come from different threads
     grantNotSent :: AgentClient -> ConnId -> ConnId -> ExceptT AgentErrorType IO ()
@@ -5618,15 +5618,22 @@ testReclaimGrant = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
             ("", cId, LEASE False) | cId == connId -> loop True refused
             ("", cId, MERR _ (SMP _ AUTH)) | cId == d -> loop given True
             r -> expectationFailure $ "unexpected event: " <> show r
-    -- a grant in more than one part is refused once for each part
-    getL c deviceConn =
-      get c >>= \case
-        ("", cId, MERR _ (SMP _ AUTH)) | cId == deviceConn -> getL c deviceConn
-        r -> pure r
-    sendRecv from fromDev fromConn to toDev toConn body = do
+    -- A grant in more than one part is refused once for each part.
+    -- E9vf7b: the subscription after the reclaim runs in a thread of its own, after a full fence check that can run
+    -- while the device connection is still being deleted. The window it opens is then not the window of the devices
+    -- that are left, the SUB is refused as fence-closed (LEASE True, a temporary error), and the subscription worker
+    -- subscribes the connection later: UP for this connection, before or after LEASE True. Any other event fails.
+    getL :: ConnId -> AgentClient -> ConnId -> ExceptT AgentErrorType IO (AEntityTransmission 'AEConn)
+    getL reclaimed c deviceConn =
+      pGet c >>= \case
+        ("", cId, AEvt SAEConn (MERR _ (SMP _ AUTH))) | cId == deviceConn -> getL reclaimed c deviceConn
+        ("", "", AEvt SAENone (UP _ cs)) | cs == [reclaimed] -> getL reclaimed c deviceConn
+        ("", cId, AEvt SAEConn e) -> pure ("", cId, e)
+        r -> liftIO (expectationFailure $ "unexpected event: " <> show r) >> getL reclaimed c deviceConn
+    sendRecv reclaimed from fromDev fromConn to toDev toConn body = do
       (mId, _) <- A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
-      getL from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
-      rId <- getL to toDev >>= \case
+      getL reclaimed from fromDev =##> \case ("", cId, A.SENT mId' _) -> cId == fromConn && mId' == mId; _ -> False
+      rId <- getL reclaimed to toDev >>= \case
         ("", cId, Msg' rId _ body') | cId == toConn && body' == body -> pure rId
         r -> liftIO $ expectationFailure ("unexpected event: " <> show r) >> pure 0
       ackMessage to toConn rId Nothing
