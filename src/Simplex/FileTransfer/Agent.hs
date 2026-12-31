@@ -31,6 +31,8 @@ module Simplex.FileTransfer.Agent
     deleteSndFilesInternal,
     deleteSndFileRemote,
     deleteSndFilesRemote,
+    xftpGetCompleteSndFiles',
+    xftpGetSndFileDone',
   )
 where
 
@@ -575,11 +577,11 @@ runXFTPSndWorker c srv Worker {doWork} = do
       incXFTPServerSizeStat c userId srv uploadsSize (fromIntegral $ toKB chSize)
       notify c sndFileEntityId $ SFPROG uploaded total
       when complete $ do
-        (sndDescr, rcvDescrs) <- sndFileToDescrs sf
+        done <- sndFileDoneEvent sf
         flip catchAllErrors (\e -> logError $ "XFTP snd worker error: " <> tshow e) $ do
           lift . forM_ prefixPath $ removePath <=< toFSFilePath
           withStore' c $ \db -> updateSndFileComplete db sndFileId
-        notify c sndFileEntityId $ SFDONE sndDescr rcvDescrs (sndFileExpiresAt chunks)
+        notify c sndFileEntityId done
       where
         addRecipients :: SndFileChunk -> SndFileChunkReplica -> AM SndFileChunkReplica
         addRecipients ch@SndFileChunk {numRecipients} cr@SndFileChunkReplica {sndChunkReplicaId, rcvIdsKeys}
@@ -590,6 +592,23 @@ runXFTPSndWorker c srv Worker {doWork} = do
               rcvIdsKeys' <- agentXFTPAddRecipients c userId chunkDigest cr numRecipients'
               cr' <- withStore' c (\db -> addSndChunkReplicaRecipients db cr $ L.toList rcvIdsKeys') `catchAllErrors` sndFileError c sndFileId
               addRecipients ch cr'
+        uploadedSize :: [SndFileChunk] -> Int64
+        uploadedSize = foldl' (\sz ch -> sz + uploadedChunkSize ch) 0
+        uploadedChunkSize ch
+          | chunkUploaded ch = fromIntegral (sndChunkSize ch)
+          | otherwise = 0
+        totalSize :: [SndFileChunk] -> Int64
+        totalSize = foldl' (\sz ch -> sz + fromIntegral (sndChunkSize ch)) 0
+        chunkUploaded :: SndFileChunk -> Bool
+        chunkUploaded SndFileChunk {replicas} =
+          any (\SndFileChunkReplica {replicaStatus} -> replicaStatus == SFRSUploaded) replicas
+
+-- | The descriptions of a complete upload, as SFDONE gives them (made from its chunks)
+sndFileDoneEvent :: SndFile -> AM (AEvent 'AESndFile)
+sndFileDoneEvent sf@SndFile {chunks = sfChunks} = do
+  (sndDescr, rcvDescrs) <- sndFileToDescrs sf
+  pure $ SFDONE sndDescr rcvDescrs (sndFileExpiresAt sfChunks)
+  where
         sndFileToDescrs :: SndFile -> AM (ValidFileDescription 'FSender, [ValidFileDescription 'FRecipient])
         sndFileToDescrs SndFile {digest = Nothing} = throwE $ INTERNAL "snd file has no digest"
         sndFileToDescrs SndFile {chunks = []} = throwE $ INTERNAL "snd file has no chunks"
@@ -649,16 +668,18 @@ runXFTPSndWorker c srv Worker {doWork} = do
                   Just ch@FileChunk {replicas} -> ch {replicas = replica' : replicas}
                   _ -> FileChunk {chunkNo, digest, chunkSize, replicas = [replica']}
                 replica' = FileChunkReplica {server, replicaId, replicaKey}
-        uploadedSize :: [SndFileChunk] -> Int64
-        uploadedSize = foldl' (\sz ch -> sz + uploadedChunkSize ch) 0
-        uploadedChunkSize ch
-          | chunkUploaded ch = fromIntegral (sndChunkSize ch)
-          | otherwise = 0
-        totalSize :: [SndFileChunk] -> Int64
-        totalSize = foldl' (\sz ch -> sz + fromIntegral (sndChunkSize ch)) 0
-        chunkUploaded :: SndFileChunk -> Bool
-        chunkUploaded SndFileChunk {replicas} =
-          any (\SndFileChunkReplica {replicaStatus} -> replicaStatus == SFRSUploaded) replicas
+
+-- | The complete uploads that the agent keeps (E9d5b). The chat deletes an upload when it has kept its descriptions
+-- (deleteSndFileInternal); one that is still here was complete when the chat stopped before that, or while SFDONE
+-- waited to be read. Kept until it is deleted, or until it expires (sndFilesTTL).
+xftpGetCompleteSndFiles' :: AgentClient -> AM [SndFileId]
+xftpGetCompleteSndFiles' c = withStore' c getCompleteSndFileIds
+
+-- | SFDONE of a complete upload again, with the same descriptions (E9d5b); Nothing when the upload is not complete or
+-- was deleted. Nothing changes in the agent: a chat that does not ask is not affected.
+xftpGetSndFileDone' :: AgentClient -> SndFileId -> AM (Maybe (AEvent 'AESndFile))
+xftpGetSndFileDone' c sndFileEntityId =
+  withStore' c (`getCompleteSndFileByEntityId` sndFileEntityId) >>= mapM sndFileDoneEvent
 
 deleteSndFileInternal :: AgentClient -> SndFileId -> AM' ()
 deleteSndFileInternal c sndFileEntityId = deleteSndFilesInternal c [sndFileEntityId]
