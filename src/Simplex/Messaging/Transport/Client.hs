@@ -13,6 +13,10 @@ module Simplex.Messaging.Transport.Client
     runTLSTransportClient,
     setSocketUserTimeout,
     abortSocket,
+    LeasedSends,
+    newLeasedSends,
+    leasedSendStart,
+    leasedSendEnd,
     smpClientHandshake,
     defaultSMPPort,
     defaultTcpConnectTimeout,
@@ -32,6 +36,7 @@ module Simplex.Messaging.Transport.Client
 where
 
 import Control.Applicative (optional, (<|>))
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
 import Control.Logger.Simple (logError)
 import Control.Monad
 import Data.Aeson (FromJSON (..), ToJSON (..))
@@ -219,6 +224,23 @@ setSocketUserTimeout sock ms
 -- closed (its errors are ignored), so no close_notify is sent. All platforms.
 abortSocket :: Socket -> IO ()
 abortSocket sock = (setSockOpt sock Linger (StructLinger 1 0) >> close sock) `catchAll_` pure ()
+
+-- | E9vf3c: the number of watched leased SENDs of a session that wait for their answer. TCP_USER_TIMEOUT is set while
+-- there is one, and put back to the system default (0) when the last one ends, so it bounds only the δ windows that
+-- R-SEND-ABORT guards. The lock is held while the option is set, so a start and an end cannot set it out of order.
+newtype LeasedSends = LeasedSends (MVar Int)
+
+newLeasedSends :: IO LeasedSends
+newLeasedSends = LeasedSends <$> newMVar 0
+
+-- | Before a watched leased SEND is written: the first one sets TCP_USER_TIMEOUT to the given milliseconds.
+leasedSendStart :: Socket -> LeasedSends -> Int -> IO ()
+leasedSendStart sock (LeasedSends v) ms = modifyMVar_ v $ \n -> when (n == 0) (void $ setSocketUserTimeout sock ms) $> n + 1
+
+-- | When a watched leased SEND no longer waits (answered, aborted, the session ended, or not written): the last one puts
+-- TCP_USER_TIMEOUT back to 0, the system default.
+leasedSendEnd :: Socket -> LeasedSends -> IO ()
+leasedSendEnd sock (LeasedSends v) = modifyMVar_ v $ \n -> when (n == 1) (void $ setSocketUserTimeout sock 0) $> max 0 (n - 1)
 
 connectTCPClient :: HostName -> ServiceName -> IO Socket
 connectTCPClient host port = withSocketsDo $ resolve >>= tryOpen err

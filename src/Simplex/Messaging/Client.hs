@@ -186,7 +186,7 @@ import Simplex.Messaging.SimplexName (SimplexDomain, fullDomainName)
 import Simplex.Messaging.TMap (TMap)
 import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Transport
-import Simplex.Messaging.Transport.Client (SocksAuth (..), SocksProxyWithAuth (..), TransportClientConfig (..), TransportHost (..), abortSocket, defaultSMPPort, runTransportClientSock, setSocketUserTimeout)
+import Simplex.Messaging.Transport.Client (SocksAuth (..), SocksProxyWithAuth (..), TransportClientConfig (..), TransportHost (..), LeasedSends, abortSocket, defaultSMPPort, leasedSendEnd, leasedSendStart, newLeasedSends, runTransportClientSock)
 import Simplex.Messaging.Transport.HTTP2 (httpALPN11)
 import Simplex.Messaging.Transport.KeepAlive
 import Simplex.Messaging.Transport.Shared (ChainCertificates (..), chainIdCaCerts, x509validate)
@@ -718,7 +718,8 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
           atomically $ do
             writeTVar (connected c) True
             putTMVar cVar $ Right c'
-          raceAny_ ([send sock c' th, process c', receive c' th, aborted sock c'] <> [monitor c' | smpPingInterval > 0])
+          leased <- newLeasedSends
+          raceAny_ ([send sock leased c' th, process c', receive c' th, aborted sock c'] <> [monitor c' | smpPingInterval > 0])
             `E.finally` (failPendingRequests c >> disconnected c')
 
     failPendingRequests :: PClient v err msg -> IO ()
@@ -726,13 +727,13 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       writeTVar connected False
       swapTVar sentCommands mempty >>= mapM_ failRequest
 
-    send :: Transport c => Socket -> ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
-    send sock ProtocolClient {client_ = PClient {sndQ, sentCommands, abortSession}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
+    send :: Transport c => Socket -> LeasedSends -> ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
+    send sock leased ProtocolClient {client_ = PClient {sndQ, sentCommands, abortSession}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
       where
         sendPending (r, s) = case r of
           Nothing -> void $ tPutLog h s
           Just Request {corrId, pending, responseVar, sendDeadline} ->
-            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (leasedSocket >> tPutLog h s >>= either responseErr (const watchLate))) (atomically $ TM.delete corrId sentCommands)
+            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (leasedStart >> tPutLog h s >>= either (\e -> leasedEnd >> responseErr e) (const watchLate))) (atomically $ TM.delete corrId sentCommands)
             where
               responseErr = atomically . putTMVar responseVar . Left . PCETransportError
               -- E9vf3: a SEND whose fence check is older than δ is not written; the router does not get it, and the
@@ -747,15 +748,20 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
               -- E9vf3c: before a leased SEND that R-SEND-ABORT watches is written, the kernel is told to give up on data
               -- the router does not acknowledge within δ (TCP_USER_TIMEOUT, Linux and Android only), so that the bytes
               -- are not sent on later also when this process does not run (a suspended phone) and the watcher cannot.
-              -- It stays set for the rest of the session. Sessions without such a SEND are not changed.
-              leasedSocket = forM_ sendDeadline $ \SendDeadline {abortLate} ->
-                when (abortLate && noSocks) $ void $ setSocketUserTimeout sock $ round $ fenceSendDeadline * 1000
-              watchLate = forM_ sendDeadline $ \SendDeadline {fenceCheckedAt, abortLate} ->
-                when (abortLate && noSocks) $ void $ forkIO $ do
+              -- It is put back to the system default when no watched SEND waits any more (answered, aborted, or the
+              -- session ended), so a lossy link or keep-alive cannot end the session outside that window. Sessions
+              -- without such a SEND are not changed.
+              watched = maybe False (\SendDeadline {abortLate} -> abortLate && noSocks) sendDeadline
+              leasedStart = when watched $ leasedSendStart sock leased $ round $ fenceSendDeadline * 1000
+              leasedEnd = when watched $ leasedSendEnd sock leased
+              watchLate = forM_ sendDeadline $ \SendDeadline {fenceCheckedAt} ->
+                when watched $ void $ forkIO $ do
                   now <- getFenceTime
-                  forM_ (fenceElapsed fenceCheckedAt now) $ \e -> when (e < fenceSendDeadline) $ threadDelay' $ diffToMicroseconds $ fenceSendDeadline - e
-                  -- the router's answer removes the command; a session that ended has none
+                  -- until the answer (it removes the command; a session that ended has none) or δ after the check
+                  let untilAnswered = atomically $ TM.member corrId sentCommands >>= \waiting -> when waiting retry
+                  forM_ (fenceElapsed fenceCheckedAt now) $ \e -> when (e < fenceSendDeadline) $ void $ timeout (fromIntegral $ diffToMicroseconds $ fenceSendDeadline - e) untilAnswered
                   whenM (TM.memberIO corrId sentCommands) $ atomically $ writeTVar abortSession True
+                  leasedEnd
         sendLate = \case
           Nothing -> pure False
           Just SendDeadline {fenceCheckedAt, sendTestDelay} -> do

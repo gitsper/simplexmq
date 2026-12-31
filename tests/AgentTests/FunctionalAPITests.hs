@@ -155,7 +155,7 @@ import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), Lease
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
-import Simplex.Messaging.Transport.Client (abortSocket, setSocketUserTimeout)
+import Simplex.Messaging.Transport.Client (abortSocket, leasedSendEnd, leasedSendStart, newLeasedSends, setSocketUserTimeout)
 import System.IO.Error (isResourceVanishedError)
 #endif
 #if defined(dbServerPostgres)
@@ -5077,6 +5077,23 @@ testAbortSocket = do
         utSet <- setSocketUserTimeout cl 2000
         checkIs "check 1: user timeout supported" (N.isSupportedSocketOption N.UserTimeout) utSet
         when utSet $ N.getSocketOption cl N.UserTimeout >>= checkIs "check 1: user timeout" 2000
+        -- check 3: the leased-SEND counter keeps the user timeout while a SEND waits and puts it back to 0 after the last
+        when utSet $ do
+          let userTimeout = N.getSocketOption cl N.UserTimeout
+          _ <- setSocketUserTimeout cl 0
+          leased <- newLeasedSends
+          leasedSendStart cl leased 2000
+          leasedSendStart cl leased 2000
+          userTimeout >>= checkIs "check 3: set while two SENDs wait" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: kept while one SEND waits" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: reset after the last SEND" 0
+          leasedSendEnd cl leased
+          leasedSendStart cl leased 2000
+          userTimeout >>= checkIs "check 3: set again by the next SEND" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: reset again" 0
         -- check 2: written bytes arrive; after abortSocket the other end's read fails with a reset, not an end of file
         NB.sendAll cl "before"
         NB.recv srv 16 >>= checkIs "check 2: bytes before the abort" "before"
