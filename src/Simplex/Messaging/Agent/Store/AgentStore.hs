@@ -258,6 +258,8 @@ module Simplex.Messaging.Agent.Store.AgentStore
     lockSndFileForUpdate,
     getSndFile,
     getSndFileByEntityId,
+    getCompleteSndFileByEntityId,
+    getCompleteSndFileIds,
     getNextSndFileToPrepare,
     updateSndFileError,
     updateSndFileStatus,
@@ -3740,9 +3742,28 @@ lockSndFileForUpdate db sndFileId = do
   pure ()
 
 getSndFile :: DB.Connection -> DBSndFileId -> IO (Either StoreError SndFile)
-getSndFile db sndFileId = runExceptT $ do
+getSndFile = getSndFile_ id
+
+-- | A complete upload with its chunks, which getSndFile does not read once the prefix path is removed
+-- (updateSndFileComplete): the descriptions are made from them again (E9d5b). The paths of the chunks are not used.
+getCompleteSndFileByEntityId :: DB.Connection -> SndFileId -> IO (Maybe SndFile)
+getCompleteSndFileByEntityId db sndFileEntityId =
+  getSndFileIdByEntityId_ db sndFileEntityId >>= \case
+    Left _ -> pure Nothing
+    Right sndFileId ->
+      getSndFile_ (Just . fromMaybe "") db sndFileId >>= \case
+        Right f@SndFile {status = SFSComplete, deleted = False} -> pure $ Just f
+        _ -> pure Nothing
+
+-- | The complete uploads that are kept: the chat deletes an upload when it has kept its descriptions (E9d5b)
+getCompleteSndFileIds :: DB.Connection -> IO [SndFileId]
+getCompleteSndFileIds db =
+  map fromOnly <$> DB.query db "SELECT snd_file_entity_id FROM snd_files WHERE status = ? AND deleted = 0" (Only SFSComplete)
+
+getSndFile_ :: (Maybe FilePath -> Maybe FilePath) -> DB.Connection -> DBSndFileId -> IO (Either StoreError SndFile)
+getSndFile_ chunksPath db sndFileId = runExceptT $ do
   f@SndFile {sndFileEntityId, userId, numRecipients, prefixPath} <- ExceptT getFile
-  chunks <- maybe (pure []) (liftIO . getChunks sndFileEntityId userId numRecipients) prefixPath
+  chunks <- maybe (pure []) (liftIO . getChunks sndFileEntityId userId numRecipients) (chunksPath prefixPath)
   pure (f {chunks} :: SndFile)
   where
     getFile :: IO (Either StoreError SndFile)

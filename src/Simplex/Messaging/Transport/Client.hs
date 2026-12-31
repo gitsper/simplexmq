@@ -9,7 +9,14 @@
 
 module Simplex.Messaging.Transport.Client
   ( runTransportClient,
+    runTransportClientSock,
     runTLSTransportClient,
+    setSocketUserTimeout,
+    abortSocket,
+    LeasedSends,
+    newLeasedSends,
+    leasedSendStart,
+    leasedSendEnd,
     smpClientHandshake,
     defaultSMPPort,
     defaultTcpConnectTimeout,
@@ -29,6 +36,7 @@ module Simplex.Messaging.Transport.Client
 where
 
 import Control.Applicative (optional, (<|>))
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
 import Control.Logger.Simple (logError)
 import Control.Monad
 import Data.Aeson (FromJSON (..), ToJSON (..))
@@ -164,7 +172,16 @@ data ConnectionHandle c
   | CHTransport (c 'TClient)
 
 runTLSTransportClient :: Transport c => T.Supported -> Maybe XS.CertificateStore -> TransportClientConfig -> Maybe SocksCredentials -> TransportHost -> ServiceName -> Maybe C.KeyHash -> (c 'TClient -> IO a) -> IO a
-runTLSTransportClient tlsParams caStore_ cfg@TransportClientConfig {socksProxy, tcpKeepAlive, clientCredentials, clientALPN, useSNI} socksCreds host port keyHash client = do
+runTLSTransportClient tlsParams caStore_ cfg socksCreds host port keyHash client =
+  runTLSTransportClient_ tlsParams caStore_ cfg socksCreds host port keyHash (const client)
+
+-- | As 'runTransportClient', and the client also gets the TCP socket under the transport (E9vf3c: to abort the session
+-- with an RST, 'abortSocket', and to set TCP_USER_TIMEOUT). With a SOCKS proxy it is the socket to the proxy.
+runTransportClientSock :: Transport c => TransportClientConfig -> Maybe SocksCredentials -> TransportHost -> ServiceName -> Maybe C.KeyHash -> (Socket -> c 'TClient -> IO a) -> IO a
+runTransportClientSock = runTLSTransportClient_ defaultSupportedParams Nothing
+
+runTLSTransportClient_ :: Transport c => T.Supported -> Maybe XS.CertificateStore -> TransportClientConfig -> Maybe SocksCredentials -> TransportHost -> ServiceName -> Maybe C.KeyHash -> (Socket -> c 'TClient -> IO a) -> IO a
+runTLSTransportClient_ tlsParams caStore_ cfg@TransportClientConfig {socksProxy, tcpKeepAlive, clientCredentials, clientALPN, useSNI} socksCreds host port keyHash client = do
   serverCert <- newEmptyTMVarIO
   clientCredsSent <- newIORef False
   let hostName = B.unpack $ strEncode host
@@ -181,7 +198,7 @@ runTLSTransportClient tlsParams caStore_ cfg@TransportClientConfig {socksProxy, 
     tls <- set CHContext $ connectTLS (Just hostName) tCfg clientParams sock
     chain <- takePeerCertChain serverCert
     sent <- readIORef clientCredsSent
-    client =<< set CHTransport (getTransportConnection tCfg sent chain tls)
+    client sock =<< set CHTransport (getTransportConnection tCfg sent chain tls)
   where
     closeConn = readIORef >=> mapM_ (\c -> E.uninterruptibleMask_ $ closeConn_ c `catchAll_` pure ())
     closeConn_ = \case
@@ -193,6 +210,37 @@ runTLSTransportClient tlsParams caStore_ cfg@TransportClientConfig {socksProxy, 
       THIPv6 addr -> SocksAddrIPV6 addr
       THOnionHost h -> SocksAddrDomainName h
       THDomainName h -> SocksAddrDomainName $ B.pack h
+
+-- | E9vf3c: the kernel gives up on the connection when data it sent is not acknowledged within this many milliseconds
+-- (TCP_USER_TIMEOUT), also while the process does not run. Linux and Android only: elsewhere (macOS, iOS, Windows) the
+-- option is not supported and nothing is set. Answers whether it was set.
+setSocketUserTimeout :: Socket -> Int -> IO Bool
+setSocketUserTimeout sock ms
+  | isSupportedSocketOption UserTimeout = (setSocketOption sock UserTimeout ms $> True) `catchAll_` pure False
+  | otherwise = pure False
+
+-- | E9vf3c: closes the socket at once with SO_LINGER {on, 0}: the kernel discards the bytes it has not sent yet (or
+-- that the peer did not acknowledge) and sends an RST instead of a FIN. The TLS close that follows finds the socket
+-- closed (its errors are ignored), so no close_notify is sent. All platforms.
+abortSocket :: Socket -> IO ()
+abortSocket sock = (setSockOpt sock Linger (StructLinger 1 0) >> close sock) `catchAll_` pure ()
+
+-- | E9vf3c: the number of watched leased SENDs of a session that wait for their answer. TCP_USER_TIMEOUT is set while
+-- there is one, and put back to the system default (0) when the last one ends, so it bounds only the δ windows that
+-- R-SEND-ABORT guards. The lock is held while the option is set, so a start and an end cannot set it out of order.
+newtype LeasedSends = LeasedSends (MVar Int)
+
+newLeasedSends :: IO LeasedSends
+newLeasedSends = LeasedSends <$> newMVar 0
+
+-- | Before a watched leased SEND is written: the first one sets TCP_USER_TIMEOUT to the given milliseconds.
+leasedSendStart :: Socket -> LeasedSends -> Int -> IO ()
+leasedSendStart sock (LeasedSends v) ms = modifyMVar_ v $ \n -> when (n == 0) (void $ setSocketUserTimeout sock ms) $> n + 1
+
+-- | When a watched leased SEND no longer waits (answered, aborted, the session ended, or not written): the last one puts
+-- TCP_USER_TIMEOUT back to 0, the system default.
+leasedSendEnd :: Socket -> LeasedSends -> IO ()
+leasedSendEnd sock (LeasedSends v) = modifyMVar_ v $ \n -> when (n == 1) (void $ setSocketUserTimeout sock 0) $> max 0 (n - 1)
 
 connectTCPClient :: HostName -> ServiceName -> IO Socket
 connectTCPClient host port = withSocketsDo $ resolve >>= tryOpen err

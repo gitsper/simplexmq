@@ -171,7 +171,7 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime (..), diffUTCTime, getCurrentTime)
 import qualified Data.X509 as X
 import qualified Data.X509.Validation as XV
-import Network.Socket (HostName, ServiceName)
+import Network.Socket (HostName, ServiceName, Socket)
 import Network.Socks5 (SocksCredentials (..))
 import Numeric.Natural
 import qualified Simplex.Messaging.Crypto as C
@@ -186,7 +186,7 @@ import Simplex.Messaging.SimplexName (SimplexDomain, fullDomainName)
 import Simplex.Messaging.TMap (TMap)
 import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Transport
-import Simplex.Messaging.Transport.Client (SocksAuth (..), SocksProxyWithAuth (..), TransportClientConfig (..), TransportHost (..), defaultSMPPort, runTransportClient)
+import Simplex.Messaging.Transport.Client (SocksAuth (..), SocksProxyWithAuth (..), TransportClientConfig (..), TransportHost (..), LeasedSends, abortSocket, defaultSMPPort, leasedSendEnd, leasedSendStart, newLeasedSends, runTransportClientSock)
 import Simplex.Messaging.Transport.HTTP2 (httpALPN11)
 import Simplex.Messaging.Transport.KeepAlive
 import Simplex.Messaging.Transport.Shared (ChainCertificates (..), chainIdCaCerts, x509validate)
@@ -683,7 +683,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       let tcConfig = (transportClientConfig networkConfig nm useHost useSNI useALPN) {clientCredentials = serviceCreds <$> serviceCredentials}
           socksCreds = clientSocksCredentials networkConfig proxySessTs transportSession
       tId <-
-        restore (runTransportClient tcConfig socksCreds useHost port' (Just $ keyHash srv) (client t c cVar))
+        restore (runTransportClientSock tcConfig socksCreds useHost port' (Just $ keyHash srv) (client t c cVar))
           `forkFinally` \r ->
             let err = either toNetworkError (const NEFailedError) r
              in void $ atomically $ tryPutTMVar cVar $ Left $ PCENetworkError err
@@ -705,8 +705,8 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
 
     web = useWebPort networkConfig presetDomains srv
 
-    client :: forall c. Transport c => TProxy c 'TClient -> PClient v err msg -> TMVar (Either (ProtocolClientError err) (ProtocolClient v err msg)) -> c 'TClient -> IO ()
-    client _ c cVar h = do
+    client :: forall c. Transport c => TProxy c 'TClient -> PClient v err msg -> TMVar (Either (ProtocolClientError err) (ProtocolClient v err msg)) -> Socket -> c 'TClient -> IO ()
+    client _ c cVar sock h = do
       ks <- if agreeSecret then Just <$> atomically (C.generateKeyPair g) else pure Nothing
       serviceKeys_ <- mapM (\creds -> (creds,) <$> atomically (C.generateKeyPair g)) serviceCredentials
       runExceptT (protocolClientHandshake @v @err @msg h ks (keyHash srv) serverVRange proxyServer serviceKeys_) >>= \case
@@ -718,7 +718,8 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
           atomically $ do
             writeTVar (connected c) True
             putTMVar cVar $ Right c'
-          raceAny_ ([send c' th, process c', receive c' th, aborted c'] <> [monitor c' | smpPingInterval > 0])
+          leased <- newLeasedSends
+          raceAny_ ([send sock leased c' th, process c', receive c' th, aborted sock c'] <> [monitor c' | smpPingInterval > 0])
             `E.finally` (failPendingRequests c >> disconnected c')
 
     failPendingRequests :: PClient v err msg -> IO ()
@@ -726,13 +727,13 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       writeTVar connected False
       swapTVar sentCommands mempty >>= mapM_ failRequest
 
-    send :: Transport c => ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
-    send ProtocolClient {client_ = PClient {sndQ, sentCommands, abortSession}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
+    send :: Transport c => Socket -> LeasedSends -> ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
+    send sock leased ProtocolClient {client_ = PClient {sndQ, sentCommands, abortSession}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
       where
         sendPending (r, s) = case r of
           Nothing -> void $ tPutLog h s
           Just Request {corrId, pending, responseVar, sendDeadline} ->
-            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (tPutLog h s >>= either responseErr (const watchLate))) (atomically $ TM.delete corrId sentCommands)
+            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (leasedStart >> tPutLog h s >>= either (\e -> leasedEnd >> responseErr e) (const watchLate))) (atomically $ TM.delete corrId sentCommands)
             where
               responseErr = atomically . putTMVar responseVar . Left . PCETransportError
               -- E9vf3: a SEND whose fence check is older than δ is not written; the router does not get it, and the
@@ -744,12 +745,23 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
               -- the same fence check ends the session, as a network failure does: the commands waiting on it fail and
               -- are tried again on a new session, and the agent subscribes the session's queues again. Not over a SOCKS
               -- proxy, and not for a PFWD (abortLate): the device cannot bound the hop after the proxy, R-REPORT covers it.
-              watchLate = forM_ sendDeadline $ \SendDeadline {fenceCheckedAt, abortLate} ->
-                when (abortLate && noSocks) $ void $ forkIO $ do
+              -- E9vf3c: before a leased SEND that R-SEND-ABORT watches is written, the kernel is told to give up on data
+              -- the router does not acknowledge within δ (TCP_USER_TIMEOUT, Linux and Android only), so that the bytes
+              -- are not sent on later also when this process does not run (a suspended phone) and the watcher cannot.
+              -- It is put back to the system default when no watched SEND waits any more (answered, aborted, or the
+              -- session ended), so a lossy link or keep-alive cannot end the session outside that window. Sessions
+              -- without such a SEND are not changed.
+              watched = maybe False (\SendDeadline {abortLate} -> abortLate && noSocks) sendDeadline
+              leasedStart = when watched $ leasedSendStart sock leased $ round $ fenceSendDeadline * 1000
+              leasedEnd = when watched $ leasedSendEnd sock leased
+              watchLate = forM_ sendDeadline $ \SendDeadline {fenceCheckedAt} ->
+                when watched $ void $ forkIO $ do
                   now <- getFenceTime
-                  forM_ (fenceElapsed fenceCheckedAt now) $ \e -> when (e < fenceSendDeadline) $ threadDelay' $ diffToMicroseconds $ fenceSendDeadline - e
-                  -- the router's answer removes the command; a session that ended has none
+                  -- until the answer (it removes the command; a session that ended has none) or δ after the check
+                  let untilAnswered = atomically $ TM.member corrId sentCommands >>= \waiting -> when waiting retry
+                  forM_ (fenceElapsed fenceCheckedAt now) $ \e -> when (e < fenceSendDeadline) $ void $ timeout (fromIntegral $ diffToMicroseconds $ fenceSendDeadline - e) untilAnswered
                   whenM (TM.memberIO corrId sentCommands) $ atomically $ writeTVar abortSession True
+                  leasedEnd
         sendLate = \case
           Nothing -> pure False
           Just SendDeadline {fenceCheckedAt, sendTestDelay} -> do
@@ -757,8 +769,12 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
             now <- getFenceTime
             pure $ maybe True (> fenceSendDeadline) $ fenceElapsed fenceCheckedAt now
 
-    aborted :: ProtocolClient v err msg -> IO ()
-    aborted ProtocolClient {client_ = PClient {abortSession}} = atomically $ unlessM (readTVar abortSession) retry
+    -- E9vf3c: an aborted session is closed with an RST (SO_LINGER 0): the kernel discards the bytes of the SEND it has
+    -- not sent yet, instead of sending them after the close. Only R-SEND-ABORT sets abortSession (not with a SOCKS proxy).
+    aborted :: Socket -> ProtocolClient v err msg -> IO ()
+    aborted sock ProtocolClient {client_ = PClient {abortSession}} = do
+      atomically $ unlessM (readTVar abortSession) retry
+      abortSocket sock
 
     receive :: Transport c => ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
     receive ProtocolClient {client_ = PClient {rcvQ, lastReceived, timeoutErrorCount}} h = forever $ do

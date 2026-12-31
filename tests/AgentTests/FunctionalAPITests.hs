@@ -155,6 +155,8 @@ import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), Lease
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
+import Simplex.Messaging.Transport.Client (abortSocket, leasedSendEnd, leasedSendStart, newLeasedSends, setSocketUserTimeout)
+import System.IO.Error (isResourceVanishedError)
 #endif
 #if defined(dbServerPostgres)
 import qualified Database.PostgreSQL.Simple as PSQL
@@ -620,6 +622,7 @@ functionalAPITests ps = do
     it "should drop a SEND on a leased connection held past the send deadline and send it after checking the fence again" $ withSmpServer ps testSendDeadlineLate
     it "should not send a SEND held past the send deadline while the fence closed meanwhile" $ testSendDeadlineFenceClosed ps
     it "should abort the session of a SEND on a leased connection that is not answered within the send deadline, mark it dirty and send it again" $ testSendDeadlineAbort ps
+    it "should set the user timeout on a socket and close it with an RST" testAbortSocket
     it "should report a dirty connection during the wait of a forced takeover, and the forcer should agree the keys once more after the takeover's keys" $ testLeaseReport RCDirty ps
     it "should not report a clean connection after a forced takeover" $ testLeaseReport RCClean ps
     it "should report a dirty connection to the forcer when another device relays the notice first" $ testLeaseReport RCRelayed ps
@@ -4682,7 +4685,7 @@ testSendDeadlineFenceClosed ps@(t, ASType qsType _) =
 testSendDeadlineAbort :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
 testSendDeadlineAbort ps@(t, ASType qsType _) =
   withSmpServer ps . withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
-    withFreezingProxy proxyPort testPort2 $ \freeze ->
+    withFreezingProxyEnds proxyPort testPort2 $ \freeze ends ->
       withAgent 1 aCfg initAgentServers testDB $ \a1 ->
         withAgent 2 agentCfg initAgentServers {smp = userServers [proxySrv]} testDB2 $ \b ->
           withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
@@ -4705,6 +4708,10 @@ testSendDeadlineAbort ps@(t, ASType qsType _) =
             -- check 2: the connection is dirty (R-REPORT), and the SEND was not dropped as late (it was written)
             readTVarIO (leaseSendsDirty a1) >>= checkIs "check 2: dirty" (S.singleton bId)
             readTVarIO (leaseSendsLate a1) >>= checkIs "check 2: not dropped as late" 0
+            -- check 4 (E9vf3c): the aborted session's TCP connection ended with an RST (SO_LINGER 0), not with a FIN after
+            -- the TLS close: the bytes the kernel had not sent are discarded
+            let untilEnds cond = timeout 5000000 $ atomically $ readTVar ends >>= \es -> unless (cond es) retrySTM
+            untilEnds (True `elem`) >>= checkIs "check 4: the aborted session was reset" (Just ())
             -- check 3: the peer gets it once, when its own frozen session is made again
             reconnectAllServers b
             let peerMsgs :: Int -> [MsgBody] -> IO [MsgBody]
@@ -4714,6 +4721,10 @@ testSendDeadlineAbort ps@(t, ASType qsType _) =
                     Just _ | n > 0 -> peerMsgs (n - 1) acc
                     _ -> pure $ reverse acc
             peerMsgs 20 [] >>= checkIs "check 3: the peer got the SEND once" ["unanswered"]
+            -- check 5 (E9vf3c): the peer's frozen session, which carried no leased SEND, ended with a FIN as before, and
+            -- only the aborted session was reset
+            untilEnds (False `elem`) >>= checkIs "check 5: the peer's session was closed normally" (Just ())
+            (length . filter id <$> readTVarIO ends) >>= checkIs "check 5: one session was reset" 1
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     proxyPort = testServerPort 7
@@ -5048,10 +5059,58 @@ testLeaseReportIgnored = withAgentClients3 $ \a1 b a2 -> do
 checkIs :: (HasCallStack, Eq a, Show a) => String -> a -> a -> Expectation
 checkIs check expected actual = (check, actual) `shouldBe` (check, expected)
 
+-- | E9vf3c: the socket options of R-SEND-ABORT, on a TCP connection on localhost. TCP_USER_TIMEOUT is set where the OS
+-- has it (Linux, Android; not macOS, iOS, Windows), and abortSocket closes with an RST, so the other end's read fails
+-- instead of returning no bytes. The leased session sets them (Client.hs); this test checks what they do.
+testAbortSocket :: HasCallStack => IO ()
+testAbortSocket = do
+  let hints = N.defaultHints {N.addrSocketType = N.Stream}
+  addr : _ <- N.getAddrInfo (Just hints) (Just "127.0.0.1") (Just "0")
+  bracket (N.openSocket addr) N.close $ \listener -> do
+    N.bind listener (N.addrAddress addr)
+    N.listen listener 1
+    srvAddr <- N.getSocketName listener
+    bracket (N.openSocket addr) N.close $ \cl -> do
+      N.connect cl srvAddr
+      bracket (fst <$> N.accept listener) N.close $ \srv -> do
+        -- check 1: the user timeout is set to the value given, where it is supported
+        utSet <- setSocketUserTimeout cl 2000
+        checkIs "check 1: user timeout supported" (N.isSupportedSocketOption N.UserTimeout) utSet
+        when utSet $ N.getSocketOption cl N.UserTimeout >>= checkIs "check 1: user timeout" 2000
+        -- check 3: the leased-SEND counter keeps the user timeout while a SEND waits and puts it back to 0 after the last
+        when utSet $ do
+          let userTimeout = N.getSocketOption cl N.UserTimeout
+          _ <- setSocketUserTimeout cl 0
+          leased <- newLeasedSends
+          leasedSendStart cl leased 2000
+          leasedSendStart cl leased 2000
+          userTimeout >>= checkIs "check 3: set while two SENDs wait" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: kept while one SEND waits" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: reset after the last SEND" 0
+          leasedSendEnd cl leased
+          leasedSendStart cl leased 2000
+          userTimeout >>= checkIs "check 3: set again by the next SEND" 2000
+          leasedSendEnd cl leased
+          userTimeout >>= checkIs "check 3: reset again" 0
+        -- check 2: written bytes arrive; after abortSocket the other end's read fails with a reset, not an end of file
+        NB.sendAll cl "before"
+        NB.recv srv 16 >>= checkIs "check 2: bytes before the abort" "before"
+        abortSocket cl
+        r <- timeout 5000000 $ tryIO $ NB.recv srv 16
+        checkIs "check 2: the abort sent an RST" (Just True) (either isResourceVanishedError (const False) <$> r)
+
 -- | A TCP proxy that, when told, stops passing the bytes of the connections made until then, in both directions and
 -- without closing them. The connections made after that work.
 withFreezingProxy :: N.ServiceName -> N.ServiceName -> (IO () -> IO a) -> IO a
-withFreezingProxy port target action = do
+withFreezingProxy port target action = withFreezingProxyEnds port target $ \freeze _ -> action freeze
+
+-- | As withFreezingProxy, and it records how each frozen connection of a client ended: True for an RST (the read
+-- failed with ECONNRESET), False for a FIN (the read returned no bytes).
+withFreezingProxyEnds :: N.ServiceName -> N.ServiceName -> (IO () -> TVar [Bool] -> IO a) -> IO a
+withFreezingProxyEnds port target action = do
+  ends <- newTVarIO []
   frozen <- newTVarIO (0 :: Int)
   seqNo <- newTVarIO (0 :: Int)
   let hints = N.defaultHints {N.addrSocketType = N.Stream}
@@ -5072,8 +5131,12 @@ withFreezingProxy port target action = do
           taddr : _ <- N.getAddrInfo (Just hints) (Just "localhost") (Just target)
           server <- N.openSocket taddr
           N.connect server (N.addrAddress taddr)
-          void $ forkIO $ void (tryAny $ pipe n client server `race_` pipe n server client) `finally` (N.close client >> N.close server)
-    withAsync serve $ \_ -> action (atomically $ readTVar seqNo >>= writeTVar frozen)
+          let fromClient = do
+                r <- tryIO $ pipe n client server
+                stopped <- (n <=) <$> readTVarIO frozen
+                when stopped $ atomically $ modifyTVar' ends (either isResourceVanishedError (const False) r :)
+          void $ forkIO $ void (tryAny $ fromClient `race_` pipe n server client) `finally` (N.close client >> N.close server)
+    withAsync serve $ \_ -> action (atomically $ readTVar seqNo >>= writeTVar frozen) ends
 
 -- | A device that left the profile (abandonConnections, on the notice of its removal) accepts no grant: its request was
 -- in the queue of the holder, which gives the connection after it left (E8, #199 comment 511: with no connections to the
@@ -6993,7 +7056,7 @@ testRemovalNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \
         (aId, bId) <- makeConnection a2 b
         (d1, d2) <- makeConnection a1 a2
         confirmDevices a1 d2 a2 d1
-        exchangeGreetings a2 bId b aId
+        exchangeGreetingsSkipQCONT d1 a2 bId b aId
         pure (bId, d1, d2)
       deliveredToDevice a1 d2
       disposeAgentClient a2
@@ -7043,7 +7106,7 @@ testForcedNoticeNotAged (t, msType) = withSmpServerConfigOn t cfg' testPort $ \_
         (aId, bId) <- makeConnection a1 b
         (d1, d2) <- makeConnection a1 a2
         confirmDevices a1 d2 a2 d1
-        exchangeGreetings a1 bId b aId
+        exchangeGreetingsSkipQCONT d2 a1 bId b aId
         pure (bId, d2)
       deliveredToDevice a1 d2
       disposeAgentClient a2
@@ -7138,6 +7201,28 @@ fillMsgSent c deviceConnId fillId =
         ("", connId, AEvt SAEConn QCONT) | connId == deviceConnId -> loop
         (_, connId, _) | connId /= deviceConnId -> loop
         evt -> expectationFailure $ "unexpected event before the SENT of the message that fills the queue: " <> show evt
+
+-- | As exchangeGreetings, and a QCONT of the device connection on the sender's side is skipped: a setup message to the
+-- device that met its full queue (msgQueueQuota = 1) can be continued after confirmDevices returned (b29, seed
+-- 810016542, in testForcedNoticeNotAged), the same as confirmDevices skips since a77ba892. A QCONT of another
+-- connection, and any other event, still fails.
+exchangeGreetingsSkipQCONT :: HasCallStack => ConnId -> AgentClient -> ConnId -> AgentClient -> ConnId -> ExceptT AgentErrorType IO ()
+exchangeGreetingsSkipQCONT deviceConnId alice bobId bob aliceId = do
+  msgId1 <- A.sendMessage alice bobId PQEncOn SMP.noMsgFlags "hello"
+  liftIO $ msgId1 `shouldBe` (2, PQEncOn)
+  getAlice =##> \case ("", c, A.SENT mId _) -> c == bobId && mId == 2; _ -> False
+  get bob =##> \case ("", c, Msg' mId pq "hello") -> c == aliceId && mId == 2 && pq == PQEncOn; _ -> False
+  ackMessage bob aliceId 2 Nothing
+  msgId2 <- A.sendMessage bob aliceId PQEncOn SMP.noMsgFlags "hello too"
+  liftIO $ msgId2 `shouldBe` (3, PQEncOn)
+  get bob =##> \case ("", c, A.SENT mId _) -> c == aliceId && mId == 3; _ -> False
+  getAlice =##> \case ("", c, Msg' mId pq "hello too") -> c == bobId && mId == 3 && pq == PQEncOn; _ -> False
+  ackMessage alice bobId 3 Nothing
+  where
+    getAlice =
+      get alice >>= \case
+        ("", connId, QCONT) | connId == deviceConnId -> getAlice
+        t -> pure t
 
 -- the number of the deliveries of the connection that are recorded (waiting or failed)
 connSndDeliveries :: AgentClient -> ConnId -> IO Int

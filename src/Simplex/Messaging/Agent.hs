@@ -166,6 +166,8 @@ module Simplex.Messaging.Agent
     xftpDeleteSndFilesInternal,
     xftpDeleteSndFileRemote,
     xftpDeleteSndFilesRemote,
+    xftpGetCompleteSndFiles,
+    xftpGetSndFileDone,
     rcNewHostPairing,
     rcConnectHost,
     rcConnectCtrl,
@@ -221,7 +223,7 @@ import Data.Time.Clock
 import Data.Time.Clock.System (systemToUTCTime)
 import Data.Traversable (mapAccumL)
 import Data.Word (Word16, Word32)
-import Simplex.FileTransfer.Agent (closeXFTPAgent, deleteSndFileInternal, deleteSndFileRemote, deleteSndFilesInternal, deleteSndFilesRemote, startXFTPSndWorkers, startXFTPWorkers, toFSFilePath, xftpDeleteRcvFile', xftpDeleteRcvFiles', xftpPrepareReceiveFile', xftpPrepareSendDescription', xftpPrepareSendFile', xftpReceiveFile', xftpSendDescription', xftpSendFile', xftpStartReceiveFile', xftpStartSendFile')
+import Simplex.FileTransfer.Agent (closeXFTPAgent, deleteSndFileInternal, deleteSndFileRemote, deleteSndFilesInternal, deleteSndFilesRemote, startXFTPSndWorkers, startXFTPWorkers, toFSFilePath, xftpDeleteRcvFile', xftpDeleteRcvFiles', xftpGetCompleteSndFiles', xftpGetSndFileDone', xftpPrepareReceiveFile', xftpPrepareSendDescription', xftpPrepareSendFile', xftpReceiveFile', xftpSendDescription', xftpSendFile', xftpStartReceiveFile', xftpStartSendFile')
 import Simplex.FileTransfer.Description (ValidFileDescription)
 import Simplex.FileTransfer.Protocol (FileParty (..))
 import Simplex.FileTransfer.Types (RcvFileId, SndFileId)
@@ -1024,6 +1026,16 @@ xftpDeleteSndFileRemote c = withAgentEnv' c .:. deleteSndFileRemote c
 xftpDeleteSndFilesRemote :: AgentClient -> UserId -> [(SndFileId, ValidFileDescription 'FSender)] -> IO ()
 xftpDeleteSndFilesRemote c = withAgentEnv' c .: deleteSndFilesRemote c
 {-# INLINE xftpDeleteSndFilesRemote #-}
+
+-- | The complete uploads that are kept: SFDONE was given, and the upload was not deleted (E9d5b)
+xftpGetCompleteSndFiles :: AgentClient -> AE [SndFileId]
+xftpGetCompleteSndFiles c = withAgentEnv c $ xftpGetCompleteSndFiles' c
+{-# INLINE xftpGetCompleteSndFiles #-}
+
+-- | SFDONE of a complete upload again, with the same descriptions, until the upload is deleted (E9d5b)
+xftpGetSndFileDone :: AgentClient -> SndFileId -> AE (Maybe (AEvent 'AESndFile))
+xftpGetSndFileDone c = withAgentEnv c . xftpGetSndFileDone' c
+{-# INLINE xftpGetSndFileDone #-}
 
 -- | Create new remote host pairing
 rcNewHostPairing :: AgentClient -> IO RCHostPairing

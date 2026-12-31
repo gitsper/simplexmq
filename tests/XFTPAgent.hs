@@ -23,7 +23,7 @@ import Data.Either (isLeft)
 import Data.Int (Int64)
 import Data.List (find, isSuffixOf)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, isNothing)
 import qualified Data.Set as S
 import Data.Time.Clock (addUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.System (getSystemTime, systemSeconds)
@@ -92,6 +92,7 @@ xftpAgentTests =
       it "should cleanup rcv tmp path after permanent error" $ \_ -> testXFTPAgentReceiveCleanup
       it "should report permanent error even when rcv tmp path cannot be removed" $ \_ -> testXFTPAgentReceiveCleanupError
       it "should resume sending file after restart" $ \_ -> testXFTPAgentSendRestore
+      it "should give the descriptions of a complete upload again until it is deleted" $ withXFTPServer testXFTPAgentSendDoneAgain
       it "should cleanup snd prefix path after permanent error" $ \_ -> testXFTPAgentSendCleanup
       it "should delete sent file on server" testXFTPAgentDelete
       it "should resume deleting file after restart" $ \_ -> testXFTPAgentDeleteRestore
@@ -674,6 +675,45 @@ testXFTPAgentSendRestore = withGlobalLogging logCfgNoLogs $ do
     -- receive file
     withAgent 4 agentCfg initAgentServers testDB2 $ \rcp ->
       runRight_ . void $ testReceive rcp rfd1 filePath
+
+-- E9d5b: the chat can lose SFDONE (it stops before it keeps the descriptions, or SFDONE waits in the queue); the
+-- agent gives the descriptions of a complete upload again until the chat deletes the upload
+testXFTPAgentSendDoneAgain :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendDoneAgain = do
+  filePath <- createRandomFile
+  (sfId, sndDescr, rfd1, rfd2) <- withAgent 1 agentCfg initAgentServers testDB $ \sndr -> do
+    r@(sfId, sndDescr, rfd1, rfd2) <- runRight $ testSend sndr filePath
+    -- check 1: the complete upload is listed, and SFDONE is given again with the same descriptions
+    runExceptT (XA.xftpGetCompleteSndFiles sndr) >>= checkIs' "check 1: the complete uploads" (Right [sfId])
+    runExceptT (XA.xftpGetSndFileDone sndr sfId) >>= checkIs' "check 1: the descriptions again" (Right (Just (sndDescr, [rfd1, rfd2]))) . fmap (>>= doneDescrs)
+    pure r
+  -- the agent starts again, as when the chat stopped before it kept the descriptions
+  rfd2' <- withAgent 2 agentCfg initAgentServers testDB $ \sndr -> do
+    runRight_ $ xftpStartWorkers sndr (Just senderFiles)
+    -- check 2: the same after the restart
+    runExceptT (XA.xftpGetCompleteSndFiles sndr) >>= checkIs' "check 2: the complete uploads after the restart" (Right [sfId])
+    done2 <- fmap (>>= doneDescrs) <$> runExceptT (XA.xftpGetSndFileDone sndr sfId)
+    checkIs' "check 2: the descriptions after the restart" (Right (Just (sndDescr, [rfd1, rfd2]))) done2
+    -- check 3: the agent does not send SFDONE again by itself (a chat that does not ask is not affected)
+    (isNothing <$> timeout 500000 (sfGet sndr)) >>= checkIs' "check 3: no event after the restart" True
+    -- check 4: when the upload is deleted (the chat kept the descriptions), it is not listed nor given again
+    xftpDeleteSndFileInternal sndr sfId
+    runExceptT (XA.xftpGetCompleteSndFiles sndr) >>= checkIs' "check 4: no complete upload after the delete" (Right [])
+    runExceptT (XA.xftpGetSndFileDone sndr sfId) >>= checkIs' "check 4: no descriptions after the delete" (Right Nothing) . fmap (>>= doneDescrs)
+    case done2 of
+      Right (Just (_, [_, rfd])) -> pure rfd
+      _ -> expectationFailure "check 2: no descriptions" >> pure rfd2
+  -- check 5: a recipient receives the file with a description given again
+  withAgent 3 agentCfg initAgentServers testDB2 $ \rcp -> do
+    rfId <- runRight $ testReceive rcp rfd2' filePath
+    xftpDeleteRcvFile rcp rfId
+  where
+    checkIs' :: (HasCallStack, Eq a, Show a) => String -> a -> a -> Expectation
+    checkIs' label expected actual = (label, actual) `shouldBe` (label, expected)
+    doneDescrs :: AEvent 'AESndFile -> Maybe (ValidFileDescription 'FSender, [ValidFileDescription 'FRecipient])
+    doneDescrs = \case
+      SFDONE s rs -> Just (s, rs)
+      _ -> Nothing
 
 testXFTPAgentSendCleanup :: (HasCallStack, HasTestEnv) => IO ()
 testXFTPAgentSendCleanup = withGlobalLogging logCfgNoLogs $ do
