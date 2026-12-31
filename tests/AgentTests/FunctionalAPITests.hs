@@ -4565,9 +4565,10 @@ testSendDeadlineLate =
       withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
         (aId, bId) <- runRight $ do
           (aId, bId) <- makeConnection a1 b
+          -- before the connection is leased: its first leased SEND is check 1
+          exchangeGreetings a1 bId b aId
           (d1, d2) <- makeConnection a1 a2
           confirmDevices a1 d2 a2 d1
-          exchangeGreetings a1 bId b aId
           pure (aId, bId)
         let lateCount = readTVarIO (leaseSendsLate a1)
             sendTo body = runRight $ fst <$> A.sendMessage a1 bId PQEncOn SMP.noMsgFlags body
@@ -4628,8 +4629,13 @@ testSendDeadlineFenceClosed ps@(t, ASType qsType _) =
                   Just _ -> threadDelay 20000 >> untilUsed
             liftIO $ timeout 5000000 untilUsed >>= checkIs "check 1: the fence was checked" (Just ())
             pure (aId, bId, d2, mId)
-          nGet a1 =##> \case ("", "", DOWN _ cs) -> cs == [d2]; _ -> False
-          -- check 2: the late SEND is not written, and not sent again while the fence is closed
+          -- check 2: the late SEND is not written (no SENT before the router of the device connection is down), and
+          -- not sent again while the fence is closed
+          let untilDown sent = pGet a1 >>= \case
+                ("", "", AEvt SAENone (DOWN _ cs)) | cs == [d2] -> pure sent
+                ("", c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> untilDown True
+                _ -> untilDown sent
+          timeout 10000000 (untilDown False) >>= checkIs "check 2: the late SEND was sent before the fence closed" (Just False)
           timeout 5000000 (get b) >>= mapM_ (\r -> expectationFailure $ "check 2: the late SEND reached the peer: " <> show r)
           -- check 3: the send thread dropped it as late
           readTVarIO (leaseSendsLate a1) >>= checkIs "check 3: dropped once as late" 1
