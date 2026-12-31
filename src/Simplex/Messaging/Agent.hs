@@ -5531,7 +5531,8 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                               -- any message in the new queue will mark it active and trigger deletion of the old queue
                               QTEST _ -> notifyIntegrity msgMeta >> logServer "<--" c srv rId ("MSG <QTEST>:" <> logSecret' (SMP.unMsgId srvMsgId)) >> ackDel msgId
                               QEND addrs -> qDuplexAckDel conn'' "QEND" $ qEndMsg srvMsgId addrs
-                              EREADY _ -> qDuplexAckDel conn'' "EREADY" $ ereadyMsg rcPrev
+                              -- R-REPORT (E9vf3b): a kept report is acted on after the EREADY of this device is queued
+                              EREADY _ -> qDuplexAckDel conn'' "EREADY" $ \cn -> ereadyMsg rcPrev cn >> leaseReportOnSync c connId
                             where
                               qDuplexAckDel :: Connection c -> String -> (Connection 'CDuplex -> AM ()) -> AM ACKd
                               qDuplexAckDel conn'' name a = qDuplex conn'' name a >> ackDel msgId
@@ -5555,8 +5556,15 @@ processSMPTransmissions c@AgentClient {subQ, smpServersStats} (tSess@(userId, sr
                                       _ -> pure ()
                                     notify $ RSYNC RSOk Nothing cStats
                                     withStore' c $ \db -> setConnRatchetSync db connId RSOk
-                                    -- R-REPORT (E9vf3b): a report kept while the keys were agreed is acted on now
-                                    leaseReportOnSync c connId
+                                    -- R-REPORT (E9vf3b): a report kept while the keys were agreed is acted on now, or,
+                                    -- at an EREADY, after this device queued its own EREADY (ereadyMsg): the device
+                                    -- whose ratchet was initialised as receiving reaches RSOk at the other side's EREADY
+                                    -- and answers it with one, which ends the agreement at the other side. A ratchet key
+                                    -- sent before that answer comes to the other side while it is RSAgreed: it agrees the
+                                    -- new keys without ever reaching RSOk with the old ones (b25, RCRelayed).
+                                    case aMessage of
+                                      EREADY _ -> pure ()
+                                      _ -> leaseReportOnSync c connId
                                     pure conn''
                                 | otherwise = pure conn'
                           Right Nothing -> prohibited "msg: bad agent msg" >> ack
