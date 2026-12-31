@@ -48,6 +48,7 @@ leaseStoreTests = around withDB $ do
     it "should keep apart the parts of two grants of a device with the same epoch in different chains" testGrantPartsChain
     it "should say where the parts of a grant are from the store" testLeaseGrantState
     it "should keep the requests and probes to a device until a message of it, and not after its connection was deleted" testLeaseRequestCounts
+    it "should keep the dirty mark of a connection with its lease and over a restart until it is cleared" testSendDirty
 
 -- a new file name for every test: reusing one name fails with SQLite IO errors in some environments (see SQLiteTests)
 withDB :: (DBOpts -> IO a) -> IO a
@@ -378,6 +379,45 @@ testLeaseRequestCounts opts = do
   where
     labelled :: (Eq a, Show a) => String -> a -> a -> IO ()
     labelled check actual expected = (check, actual) `shouldBe` (check, expected)
+
+-- | E9vf3b, R-REPORT (E8, task 322): the dirty mark of a connection is in its lease row. Marking a connection without a
+-- row makes a held row; writing the lease (a grant, a notice, a takeover) keeps the mark; it is kept when the store is
+-- opened again (a restart of the agent), and cleared when the report is sent.
+testSendDirty :: DBOpts -> IO ()
+testSendDirty opts = do
+  Right st <- createStore opts $ cfg MCError
+  withTransaction st $ \db -> do
+    -- check 1: a connection without a row is not dirty; marking it makes a held row
+    getConnSendDirty db "conn1" >>= expect "check 1: not dirty" False
+    setConnSendDirty db "conn1" True
+    getConnSendDirty db "conn1" >>= expect "check 1: dirty" True
+    getConnHolds db "conn1" >>= expect "check 1: held" True
+    -- check 2: the lease is written (the connection is given away): the mark stays
+    lease <- getConnLease db "conn1"
+    setConnLease db "conn1" (lease {holds = False, epoch = Epoch 3 "dev"} :: ConnLease)
+    getConnSendDirty db "conn1" >>= expect "check 2: dirty after setConnLease" True
+    setConnHolds db "conn1" True
+    getConnSendDirty db "conn1" >>= expect "check 2: dirty after setConnHolds" True
+    -- check 3: marking a connection with a row keeps its lease; another connection is not marked
+    setConnHolds db "conn2" False
+    setConnSendDirty db "conn2" True
+    getConnHolds db "conn2" >>= expect "check 3: not held" False
+    getConnSendDirty db "conn3" >>= expect "check 3: another connection" False
+  -- check 4: kept when the store is opened again
+  closeDBStore st
+  Right st' <- createStore opts $ cfg MCError
+  withTransaction st' $ \db -> do
+    getConnSendDirty db "conn1" >>= expect "check 4: dirty after a restart" True
+    -- check 5: cleared, and the lease is kept
+    setConnSendDirty db "conn1" False
+    getConnSendDirty db "conn1" >>= expect "check 5: cleared" False
+    getConnSendDirty db "conn2" >>= expect "check 5: the other mark stays" True
+    ConnLease {holds, epoch} <- getConnLease db "conn1"
+    expect "check 5: the lease is kept" (True, Epoch 3 "dev") (holds, epoch)
+  closeDBStore st'
+  where
+    expect :: (Eq a, Show a) => String -> a -> a -> IO ()
+    expect check expected actual = (check, actual) `shouldBe` (check, expected)
 
 testOrphans :: DBOpts -> IO ()
 testOrphans opts = do

@@ -430,10 +430,17 @@ data AgentClient = AgentClient
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
-    -- The leased connections with a SEND that the router did not confirm in a try: dropped as late, aborted with its
-    -- session (R-SEND-ABORT), timed out, or failed after it may have been written (E9vf3; E8, R-REPORT's "dirty": the
-    -- peer may have it or get it late). Not cleared, not stored, as leaseGrantsUnclear. Nothing sends the REPORT yet.
+    -- The leased connections that this run of the agent marked dirty in the delivery (E9vf3; E8, R-REPORT): a try
+    -- dropped as late, aborted with its session (R-SEND-ABORT), timed out, or failed after it may have been written, or
+    -- an answer later than δ after the fence check (E9vf3b). The mark that counts is stored (setConnSendDirty) and is
+    -- cleared when the report is sent; this set is for tests and diagnostics, and is not cleared.
     leaseSendsDirty :: TVar (Set ConnId),
+    -- For tests only, off by default (E9vf3b): the delivery waits this long (microseconds) after the router answered
+    -- the next SEND of this connection, before it reads the clock, as an answer that came late.
+    leaseTestAnswerDelay :: TVar (Maybe (ConnId, Int)),
+    -- The number of reports of other devices (LMReport, E9vf3b) after which this device agreed the keys of a
+    -- connection with the peer once more (R-REPORT, the forcer's step).
+    leaseReportsResynced :: TVar Int,
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -647,6 +654,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseTestSendDelay <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
   leaseSendsDirty <- newTVarIO S.empty
+  leaseTestAnswerDelay <- newTVarIO Nothing
+  leaseReportsResynced <- newTVarIO 0
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -717,6 +726,8 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseTestSendDelay,
         leaseSendsLate,
         leaseSendsDirty,
+        leaseTestAnswerDelay,
+        leaseReportsResynced,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,

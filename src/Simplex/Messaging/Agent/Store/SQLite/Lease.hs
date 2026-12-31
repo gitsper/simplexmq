@@ -93,6 +93,9 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getLeaseRequestProbes,
     setLeaseRequestProbes,
     deleteLeaseRequests,
+    setConnSendDirty,
+    getConnSendDirty,
+    markPendingSendsDirty,
   )
 where
 
@@ -139,7 +142,8 @@ schemaMigrations =
     ("l20261228_device_rcv_lost", l20261228_device_rcv_lost, Just down_l20261228_device_rcv_lost),
     ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth),
     ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe),
-    ("l20270116_e9q3_request_counts", l20270116_e9q3_request_counts, Just down_l20270116_e9q3_request_counts)
+    ("l20270116_e9q3_request_counts", l20270116_e9q3_request_counts, Just down_l20270116_e9q3_request_counts),
+    ("l20270117_e9vf3b_send_dirty", l20270117_e9vf3b_send_dirty, Just down_l20270117_e9vf3b_send_dirty)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -343,6 +347,25 @@ down_l20270116_e9q3_request_counts =
   [sql|
 DROP TABLE lease_request_probes;
 DROP TABLE lease_requests_sent;
+|]
+
+-- | E9vf3b, R-REPORT (E8, task 322): the connection is "dirty" on this device: a SEND of it to the peer that this device
+-- made while it held the connection may reach the router at a time that this device does not know. A try that failed
+-- after the router may have got it, an answer later than δ after the fence check, or a delivery that waited when the
+-- agent started (markPendingSendsDirty). Kept over a restart: the case it is for is a device that is suspended or
+-- killed with a SEND in its socket or in a proxy, and that reads the notice of a forced takeover after it starts again.
+-- It is cleared when the device sends its report (LMReport). Per connection, not per epoch, and it stays when the
+-- connection is given away.
+l20270117_e9vf3b_send_dirty :: Query
+l20270117_e9vf3b_send_dirty =
+  [sql|
+ALTER TABLE conn_leases ADD COLUMN send_dirty INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270117_e9vf3b_send_dirty :: Query
+down_l20270117_e9vf3b_send_dirty =
+  [sql|
+ALTER TABLE conn_leases DROP COLUMN send_dirty;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -556,6 +579,52 @@ deleteOrphanConnLeases db = do
   -- The notices for connections that this device does not have (lease_notices) have no connection by definition:
   -- they stay while their user does, also when another user is deleted (E8, F9).
   DB.execute_ db "DELETE FROM lease_notices WHERE user_id NOT IN (SELECT user_id FROM users WHERE deleted = 0)"
+
+-- | Marks the connection dirty (see l20270117_e9vf3b_send_dirty), or clears the mark. A connection without a row is
+-- held: its row is made, held. setConnLease and setConnHolds keep the mark.
+setConnSendDirty :: DB.Connection -> ConnId -> Bool -> IO ()
+setConnSendDirty db connId dirty
+  | dirty =
+      DB.execute
+        db
+        [sql|
+          INSERT INTO conn_leases (conn_id, holds, send_dirty) VALUES (?, 1, 1)
+          ON CONFLICT (conn_id) DO UPDATE SET send_dirty = 1
+        |]
+        (Only connId)
+  | otherwise = DB.execute db "UPDATE conn_leases SET send_dirty = 0 WHERE conn_id = ?" (Only connId)
+
+getConnSendDirty :: DB.Connection -> ConnId -> IO Bool
+getConnSendDirty db connId = dirty <$> DB.query db "SELECT send_dirty FROM conn_leases WHERE conn_id = ?" (Only connId)
+  where
+    dirty = \case
+      Only (BI d) : _ -> d
+      [] -> False
+
+-- | When the agent starts, before the deliveries resume (R-REPORT, case (c)): every connection that this device holds,
+-- that is fenced (its user has a confirmed device connection, which is not being deleted), and that has a delivery
+-- waiting, is marked dirty. A try may have been in flight when the process stopped, and the kernel or a proxy still
+-- sends the bytes of a closed socket. The waiting delivery row is what persists of it, so no write is needed before
+-- each send. Not the connections to the devices. Returns the connections marked.
+markPendingSendsDirty :: DB.Connection -> IO [ConnId]
+markPendingSendsDirty db = do
+  connIds <-
+    map fromOnly
+      <$> DB.query_
+        db
+        [sql|
+          SELECT DISTINCT d.conn_id FROM snd_message_deliveries d
+          JOIN connections c ON c.conn_id = d.conn_id
+          WHERE d.failed = 0 AND c.deleted = 0
+            AND d.conn_id NOT IN (SELECT conn_id FROM device_conns)
+            AND d.conn_id NOT IN (SELECT conn_id FROM conn_leases WHERE holds = 0)
+            AND EXISTS (
+              SELECT 1 FROM device_conns dc JOIN connections dcc ON dcc.conn_id = dc.conn_id
+              WHERE dcc.user_id = c.user_id AND dc.lease_version > 0 AND dcc.deleted = 0 AND dcc.deleted_at_wait_delivery IS NULL
+            )
+        |]
+  forM_ connIds $ \connId -> setConnSendDirty db connId True
+  pure connIds
 
 getNotHeldConnIds :: DB.Connection -> IO (Set ConnId)
 getNotHeldConnIds db = S.fromList . map fromOnly <$> DB.query_ db "SELECT conn_id FROM conn_leases WHERE holds = 0"
@@ -1146,6 +1215,9 @@ data LeaseLogEvent
     LLAbandoned
   | -- | this device holds again, with the epoch: it took back its grant, whose last part no router got (E9g3)
     LLWithdrawn
+  | -- | this device holds in the chain of its forced takeover with the epoch, and agreed the keys with the peer once
+    -- more: a device that read the notice of the takeover reported a SEND that may reach the router late (R-REPORT)
+    LLReported
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
@@ -1161,6 +1233,7 @@ leaseLogEventText = \case
   LLForcing -> "forcing"
   LLAbandoned -> "abandoned"
   LLWithdrawn -> "withdrawn"
+  LLReported -> "reported"
 
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
@@ -1174,6 +1247,7 @@ leaseLogEvent = \case
   "forcing" -> Just LLForcing
   "abandoned" -> Just LLAbandoned
   "withdrawn" -> Just LLWithdrawn
+  "reported" -> Just LLReported
   t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 

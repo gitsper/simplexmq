@@ -11,6 +11,7 @@ module Simplex.Messaging.Agent.Lease.Protocol
     LeaseMsg (..),
     Epoch (..),
     noEpoch,
+    reportMarker,
     grantPartSize,
     LeaseVersion,
     currentLeaseVersion,
@@ -73,7 +74,19 @@ data LeaseMsg
     -- the connection with an empty ID, which builds of the fork without it ignore (no connection has that ID): a
     -- plain LMConfirmed of such a build does not say that the leases were sent again.
     LMStateEnd
+  | -- | R-REPORT (E9vf3b; E8, task 322): the sender read the notice of the forced takeover of the connection with this
+    -- epoch, and a SEND of it to the peer that it made while it held the connection may reach the router at a time
+    -- that it does not know (it is "dirty", see setConnSendDirty). The device that holds the connection in the chain of
+    -- that takeover agrees the keys with the peer once more. Nothing else is carried: the holder can only agree the
+    -- keys again. Sent as a request for the connection with an ID that no connection has (reportMarker, then the
+    -- connection and the epoch), which builds of the fork without it ignore (as with LMStateEnd): their parse failure of an
+    -- unknown tag would leave the message of the device unacknowledged, and the lease fence closed, for good.
+    LMReport {connId :: ByteString, epoch :: Epoch}
   deriving (Eq, Show)
+
+-- | The start of the ID in a request that is an LMReport: connection IDs are base64url, and none starts with a zero byte.
+reportMarker :: ByteString
+reportMarker = B.cons '\0' "D"
 
 instance Encoding LeaseMsg where
   smpEncode = \case
@@ -83,9 +96,16 @@ instance Encoding LeaseMsg where
     LMRemoved -> smpEncode 'X'
     LMConfirmed -> smpEncode 'K'
     LMStateEnd -> smpEncode ('R', B.empty)
+    LMReport connId epoch -> smpEncode ('R', reportMarker <> smpEncode (connId, epoch))
   smpP =
     A.anyChar >>= \case
-      'R' -> (\cId -> if B.null cId then LMStateEnd else LMReq cId) <$> smpP
+      'R' ->
+        smpP >>= \cId ->
+          if B.null cId
+            then pure LMStateEnd
+            else case B.stripPrefix reportMarker cId of
+              Just report -> either fail (pure . uncurry LMReport) $ smpDecode report
+              Nothing -> pure $ LMReq cId
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
       'F' -> LMForced <$> smpP <*> smpP
       'X' -> pure LMRemoved
