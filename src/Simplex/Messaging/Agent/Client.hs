@@ -430,6 +430,10 @@ data AgentClient = AgentClient
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
+    -- The leased connections with a SEND that the router did not confirm in a try: dropped as late, aborted with its
+    -- session (R-SEND-ABORT), timed out, or failed after it may have been written (E9vf3; E8, R-REPORT's "dirty": the
+    -- peer may have it or get it late). Not cleared, not stored, as leaseGrantsUnclear. Nothing sends the REPORT yet.
+    leaseSendsDirty :: TVar (Set ConnId),
     -- The number of threads that put a grant into a delivery queue and did not record its message yet, and the
     -- messages that were sent in that time: the last part of a grant can be sent before its message is recorded.
     -- Nothing waits for this number: a thread that is killed leaves it, and then the set grows only.
@@ -642,6 +646,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseTestStopAfterGrant <- newTVarIO False
   leaseTestSendDelay <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
+  leaseSendsDirty <- newTVarIO S.empty
   leaseGrantsQueuing <- newTVarIO 0
   leaseSentMsgs <- newTVarIO S.empty
   leaseFenceWhy <- newTVarIO ""
@@ -711,6 +716,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseTestStopAfterGrant,
         leaseTestSendDelay,
         leaseSendsLate,
+        leaseSendsDirty,
         leaseGrantsQueuing,
         leaseSentMsgs,
         leaseFenceWhy,
@@ -1332,7 +1338,8 @@ sendOrProxySMPMessageBy c deadline nm userId destSrv connId cmdStr spKey_ sender
     sendViaProxy smp proxySess = do
       incSMPServerStat c userId destSrv sentViaProxyAttempts
       incSMPServerStat c userId (protocolClientServer' smp) sentProxiedAttempts
-      proxySMPMessageBy smp deadline nm proxySess spKey_ senderId msgFlags msg
+      -- the session to the proxy is not aborted: it does not bound the forward (E9vf3, R-SEND-ABORT)
+      proxySMPMessageBy smp ((\d -> d {abortLate = False}) <$> deadline) nm proxySess spKey_ senderId msgFlags msg
     sendDirectly smp = do
       incSMPServerStat c userId destSrv sentDirectAttempts
       sendSMPMessageBy smp deadline nm spKey_ senderId msgFlags msg
@@ -2204,7 +2211,7 @@ leaseSendDeadline c connId = mapM $ \checkedAt -> do
   testDelay <- atomically $ readTVar (leaseTestSendDelay c) >>= \case
     Just (cId, d) | cId == connId -> d <$ writeTVar (leaseTestSendDelay c) Nothing
     _ -> pure 0
-  pure SendDeadline {fenceCheckedAt = checkedAt, sendTestDelay = testDelay}
+  pure SendDeadline {fenceCheckedAt = checkedAt, sendTestDelay = testDelay, abortLate = True}
 
 -- | The SMP client dropped the SEND: its fence check was older than δ (E9vf3, sendLateReason)
 leaseSendLate :: AgentErrorType -> Bool

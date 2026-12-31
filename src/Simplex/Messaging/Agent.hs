@@ -2871,6 +2871,8 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
         withRetryLock2 ri' qLock $ \riState loop -> do
           liftIO $ waitWhileSuspended c
           liftIO $ waitForUserNetwork c
+          -- this try carries a send deadline: the SEND is on a leased connection (E9vf3)
+          leasedTry <- newTVarIO False
           resp <- tryAllErrors $ do
             -- A message of a connection that this device does not hold any more is not sent: another device took it
             -- by force (its notice came after the message was encrypted here), or this device left. It was encrypted
@@ -2881,6 +2883,7 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
             -- δ (E9vf3): on a leased connection the SMP client writes the SEND only within fenceSendDeadline of the
             -- check, and drops it after (a network error: it is checked and tried again below)
             deadline <- liftIO $ leaseSendDeadline c connId fenceAt
+            atomically $ writeTVar leasedTry $ isJust deadline
             case msgType of
               AM_CONN_INFO -> sendConfirmationBy c deadline NRMBackground sq msgBody
               AM_CONN_INFO_REPLY -> sendConfirmationBy c deadline NRMBackground sq msgBody
@@ -2900,6 +2903,10 @@ runSmpQueueMsgDelivery c@AgentClient {subQ} sq@SndQueue {userId, connId, server,
               when (leaseSendLate e) $ do
                 atomically $ modifyTVar' (leaseSendsLate c) (+ 1)
                 logWarn "delivery: a SEND on a leased connection was not written within the send deadline, checking the fence again"
+              -- R-REPORT (E8): a leased SEND that the router did not confirm, also one dropped as late or one whose
+              -- session was aborted (R-SEND-ABORT), makes the connection dirty: the router may have it, or get it late
+              whenM (readTVarIO leasedTry) $ when (leaseSendLate e || not (sendNotTaken e)) $
+                atomically $ modifyTVar' (leaseSendsDirty c) $ S.insert connId
               -- E9vf7: the router may have this last part of a grant although it did not answer that it took it; the
               -- device may get the grant, and it is not taken back when the device connection is deleted (reclaimGrants)
               forM_ lastGrantPart $ \grant -> unless (sendNotTaken e) $ atomically $ modifyTVar' (leaseGrantsUnclear c) $ S.insert grant

@@ -219,6 +219,9 @@ data PClient v err msg = PClient
     timeoutErrorCount :: TVar Int,
     clientCorrId :: TVar ChaChaDRG,
     sentCommands :: TMap CorrId (Request err msg),
+    -- | set when a leased SEND was not answered within δ of its fence check (E9vf3, R-SEND-ABORT): the session ends,
+    -- as when the monitor drops it
+    abortSession :: TVar Bool,
     sndQ :: TBQueue (Maybe (Request err msg), ByteString),
     rcvQ :: TBQueue (NonEmpty (Transmission (Either err msg))),
     msgQ :: Maybe (TBQueue (ServerTransmissionBatch v err msg))
@@ -234,6 +237,7 @@ smpClientStub g sessionId thVersion thAuth msgQ = do
   lastReceived <- newTVarIO ts
   lastConfirmed <- newTVarIO Nothing
   timeoutErrorCount <- newTVarIO 0
+  abortSession <- newTVarIO False
   sndQ <- newTBQueueIO 100
   rcvQ <- newTBQueueIO 100
   let NetworkConfig {tcpConnectTimeout, tcpTimeout} = defaultNetworkConfig
@@ -267,6 +271,7 @@ smpClientStub g sessionId thVersion thAuth msgQ = do
               timeoutErrorCount,
               clientCorrId,
               sentCommands,
+              abortSession,
               sndQ,
               rcvQ,
               msgQ
@@ -566,7 +571,10 @@ data SendDeadline = SendDeadline
     fenceCheckedAt :: FenceTime,
     -- | for tests only (0 otherwise): the send thread waits this long (microseconds) before it checks the time, as a
     -- send thread that was stalled or suspended
-    sendTestDelay :: Int64
+    sendTestDelay :: Int64,
+    -- | the session is aborted when the SEND is written and not answered within δ of the check (R-SEND-ABORT); not
+    -- for a SEND forwarded by a proxy
+    abortLate :: Bool
   }
 
 -- | The reason in the error of a SEND that the send thread dropped because its fence check was too old. A network
@@ -633,6 +641,10 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
     Left e -> pure $ Left e
   where
     NetworkConfig {tcpConnectTimeout, tcpTimeout, smpPingInterval} = networkConfig
+    -- R-SEND-ABORT is not used with a SOCKS proxy: the session ends at the proxy (E9vf3)
+    noSocks = case networkConfig of
+      NetworkConfig {socksProxy = Nothing} -> True
+      _ -> False
     mkProtocolClient :: TransportHost -> UTCTime -> IO (PClient v err msg)
     mkProtocolClient transportHost ts = do
       connected <- newTVarIO False
@@ -642,6 +654,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       timeoutErrorCount <- newTVarIO 0
       clientCorrId <- atomically $ C.newRandomDRG g
       sentCommands <- TM.emptyIO
+      abortSession <- newTVarIO False
       sndQ <- newTBQueueIO qSize
       rcvQ <- newTBQueueIO qSize
       return
@@ -658,6 +671,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
             timeoutErrorCount,
             clientCorrId,
             sentCommands,
+            abortSession,
             sndQ,
             rcvQ,
             msgQ
@@ -704,7 +718,7 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
           atomically $ do
             writeTVar (connected c) True
             putTMVar cVar $ Right c'
-          raceAny_ ([send c' th, process c', receive c' th] <> [monitor c' | smpPingInterval > 0])
+          raceAny_ ([send c' th, process c', receive c' th, aborted c'] <> [monitor c' | smpPingInterval > 0])
             `E.finally` (failPendingRequests c >> disconnected c')
 
     failPendingRequests :: PClient v err msg -> IO ()
@@ -713,12 +727,12 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
       swapTVar sentCommands mempty >>= mapM_ failRequest
 
     send :: Transport c => ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
-    send ProtocolClient {client_ = PClient {sndQ, sentCommands}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
+    send ProtocolClient {client_ = PClient {sndQ, sentCommands, abortSession}} h = forever $ atomically (readTBQueue sndQ) >>= sendPending
       where
         sendPending (r, s) = case r of
           Nothing -> void $ tPutLog h s
           Just Request {corrId, pending, responseVar, sendDeadline} ->
-            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (tPutLog h s >>= either responseErr pure)) (atomically $ TM.delete corrId sentCommands)
+            ifM (readTVarIO pending) (ifM (sendLate sendDeadline) dropLate (tPutLog h s >>= either responseErr (const watchLate))) (atomically $ TM.delete corrId sentCommands)
             where
               responseErr = atomically . putTMVar responseVar . Left . PCETransportError
               -- E9vf3: a SEND whose fence check is older than δ is not written; the router does not get it, and the
@@ -726,12 +740,25 @@ getProtocolClient g nm transportSession@(_, srv, _) cfg@ProtocolClientConfig {qS
               dropLate = atomically $ do
                 TM.delete corrId sentCommands
                 whenM (swapTVar pending False) $ void $ tryPutTMVar responseVar $ Left $ PCENetworkError $ NEConnectError sendLateReason
+              -- E9vf3, R-SEND-ABORT (E8 followups §15.3): a leased SEND that was written and is not answered within δ of
+              -- the same fence check ends the session, as a network failure does: the commands waiting on it fail and
+              -- are tried again on a new session, and the agent subscribes the session's queues again. Not over a SOCKS
+              -- proxy, and not for a PFWD (abortLate): the device cannot bound the hop after the proxy, R-REPORT covers it.
+              watchLate = forM_ sendDeadline $ \SendDeadline {fenceCheckedAt, abortLate} ->
+                when (abortLate && noSocks) $ void $ forkIO $ do
+                  now <- getFenceTime
+                  forM_ (fenceElapsed fenceCheckedAt now) $ \e -> when (e < fenceSendDeadline) $ threadDelay' $ diffToMicroseconds $ fenceSendDeadline - e
+                  -- the router's answer removes the command; a session that ended has none
+                  whenM (TM.memberIO corrId sentCommands) $ atomically $ writeTVar abortSession True
         sendLate = \case
           Nothing -> pure False
           Just SendDeadline {fenceCheckedAt, sendTestDelay} -> do
             when (sendTestDelay > 0) $ threadDelay' sendTestDelay
             now <- getFenceTime
             pure $ maybe True (> fenceSendDeadline) $ fenceElapsed fenceCheckedAt now
+
+    aborted :: ProtocolClient v err msg -> IO ()
+    aborted ProtocolClient {client_ = PClient {abortSession}} = atomically $ unlessM (readTVar abortSession) retry
 
     receive :: Transport c => ProtocolClient v err msg -> THandle v c 'TClient -> IO ()
     receive ProtocolClient {client_ = PClient {rcvQ, lastReceived, timeoutErrorCount}} h = forever $ do

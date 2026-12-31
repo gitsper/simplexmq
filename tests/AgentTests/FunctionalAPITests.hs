@@ -618,6 +618,7 @@ functionalAPITests ps = do
     it "should connect again and send when the connection to the router of a device stops answering" $ testFenceDeadSession ps
     it "should drop a SEND on a leased connection held past the send deadline and send it after checking the fence again" $ withSmpServer ps testSendDeadlineLate
     it "should not send a SEND held past the send deadline while the fence closed meanwhile" $ testSendDeadlineFenceClosed ps
+    it "should abort the session of a SEND on a leased connection that is not answered within the send deadline, mark it dirty and send it again" $ testSendDeadlineAbort ps
     it "should refuse a grant on a device that left the profile" $ withSmpServer ps testLeftRefusesGrant
     it "should take back a grant that was not delivered when the connection to its device is deleted" $ withSmpServer ps testReclaimGrant
     it "should not take back a grant after the notice of a forced takeover of another device" $ withSmpServer ps testReclaimGrantForced
@@ -4644,6 +4645,52 @@ testSendDeadlineFenceClosed ps@(t, ASType qsType _) =
             noMessages b "check 4: the late SEND reached the peer twice"
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+
+-- | E9vf3, R-SEND-ABORT (E8 followups §15.3): a SEND on a leased connection that was written and not answered within δ
+-- of its fence check ends the session to that router, as a network failure does; the connection is marked dirty
+-- (R-REPORT: the router may have it), and the SEND goes again on a new session after the fence is checked again. Here
+-- the router of the peer's queue is reached via a proxy that stops passing the bytes of the sessions made until then
+-- (the bytes are dropped there, so the peer cannot get the first copy). Before, the SEND was tried again on the same
+-- session until the monitor dropped it (3 timeouts and 15 minutes), and its bytes could reach the router any time.
+testSendDeadlineAbort :: (HasCallStack, HasTestEnv) => (ASrvTransport, AStoreType) -> IO ()
+testSendDeadlineAbort ps@(t, ASType qsType _) =
+  withSmpServer ps . withSmpServerConfigOn t (cfgS2QS qsType) testPort2 $ \_ ->
+    withFreezingProxy proxyPort testPort2 $ \freeze ->
+      withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+        withAgent 2 agentCfg initAgentServers {smp = userServers [proxySrv]} testDB2 $ \b ->
+          withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+            (aId, bId) <- runRight $ do
+              (d1, d2) <- makeConnection a1 a2
+              confirmDevices a1 d2 a2 d1
+              -- the queue of the peer is reached via the proxy; the connection to the other device is not
+              (aId, bId) <- makeConnection a1 b
+              exchangeGreetings a1 bId b aId
+              pure (aId, bId)
+            freeze
+            mId <- runRight $ fst <$> A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "unanswered"
+            -- check 1: the session to the peer's router ends (DISCONNECT) within seconds, and the SEND is sent on a new one
+            let untilSent down =
+                  atomically (readTBQueue $ subQ a1) >>= \case
+                    (_, _, AEvt SAENone (DISCONNECT _ _)) -> untilSent True
+                    (_, c, AEvt SAEConn (A.SENT m _)) | c == bId && m == mId -> pure down
+                    _ -> untilSent down
+            timeout 20000000 (untilSent False) >>= checkIs "check 1: the session was aborted and the SEND sent on a new one" (Just True)
+            -- check 2: the connection is dirty (R-REPORT), and the SEND was not dropped as late (it was written)
+            readTVarIO (leaseSendsDirty a1) >>= checkIs "check 2: dirty" (S.singleton bId)
+            readTVarIO (leaseSendsLate a1) >>= checkIs "check 2: not dropped as late" 0
+            -- check 3: the peer gets it once, when its own frozen session is made again
+            reconnectAllServers b
+            let peerMsgs :: Int -> [MsgBody] -> IO [MsgBody]
+                peerMsgs n acc =
+                  timeout (if null acc then 15000000 else 3000000) (pGet b) >>= \case
+                    Just (_, c, AEvt SAEConn (Msg' rId _ body)) | c == aId -> runRight_ (ackMessage b aId rId Nothing) >> peerMsgs n (body : acc)
+                    Just _ | n > 0 -> peerMsgs (n - 1) acc
+                    _ -> pure $ reverse acc
+            peerMsgs 20 [] >>= checkIs "check 3: the peer got the SEND once" ["unanswered"]
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    proxyPort = testServerPort 7
+    proxySrv = SMPServer testHost proxyPort testKeyHash
 
 -- | As checkEq, in IO and with the expected value first (for >>=)
 checkIs :: (HasCallStack, Eq a, Show a) => String -> a -> a -> Expectation
