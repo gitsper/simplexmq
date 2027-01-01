@@ -3670,12 +3670,13 @@ dropRestoredLeases db = do
   pure (map fst dropped, concatMap snd dropped)
   where
     clearOutbox connId conn_ = do
-      let sqs = case conn_ of
+      let sqs :: [SndQueue]
+          sqs = case conn_ of
             Right (SomeConn _ (DuplexConnection _ _ sqs')) -> L.toList sqs'
             Right (SomeConn _ (SndConnection _ sq)) -> [sq]
             _ -> []
       -- a message has a delivery for each send queue
-      mIds <- S.toList . S.fromList . map fst <$> getPendingSndMsgs db connId
+      mIds :: [Int64] <- S.toList . S.fromList . map fst <$> getPendingSndMsgs db connId
       forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db connId sq (InternalId mId) False
       pure mIds
 
