@@ -7578,11 +7578,13 @@ testRestoredDropsLeases rc =
               case r4 of
                 Left (CONN NOT_HELD _) -> pure ()
                 r -> expectationFailure $ "check 4: the restored device sent: " <> show r
-              -- check 5: the quarantine: no request and no forced takeover
+              -- check 5: the quarantine: no request and no forced takeover, refused as such (the device connection
+              -- is also in the agreement of new keys now, which refuses a send to it for another reason)
               r5a <- runExceptT $ requestConnection a1 1 bId
               r5b <- runExceptT $ takeConnectionForced a1 1 bId
               case (r5a, r5b) of
-                (Left (A.CMD PROHIBITED _), Left (A.CMD PROHIBITED _)) -> pure ()
+                (Left (A.CMD PROHIBITED ea), Left (A.CMD PROHIBITED eb))
+                  | restoredErr ea && restoredErr eb -> pure ()
                 _ -> expectationFailure $ "check 5: a request or a forced takeover in the quarantine: " <> show (r5a, r5b)
               runRight_ $ subscribeAllConnections a1 False Nothing
               -- check 6: the second device still holds the connection and sends to the peer
@@ -7602,6 +7604,7 @@ testRestoredDropsLeases rc =
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     idFile = testDB <> ".lease-id"
     lastMay xs = if null xs then Nothing else Just (last xs)
+    restoredErr = ("the database was restored" `isInfixOf`)
     isLease :: ConnId -> Bool -> ATransmission -> Bool
     isLease conn h = \case
       ("", c, AEvt SAEConn (LEASE h')) -> c == conn && h' == h
