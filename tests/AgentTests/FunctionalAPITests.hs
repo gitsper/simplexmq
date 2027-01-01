@@ -7505,7 +7505,7 @@ data RestoreCase = RestoredEarlierRun | RestoredImported | RestoredUndetected
 
 -- | R-RESTORE (E9vf10; E8, followups §11.1, LeaseXR mode "quar" vs "drop"). The first device holds the connection, and a
 -- message to the peer waits in its outbox; the agent stops and its database is copied (the backup). It starts again,
--- sends the message, and gives the connection to the second device by a cooperative grant (epoch 2): that changes
+-- sends the message, and gives the connection to the second device by a cooperative grant (epoch 1: the first grant of the connection): that changes
 -- epochs, not forced chains, so what the second device sends back after a restore does not show it. Then the backup is
 -- put back and the first device starts on it:
 -- - RestoredEarlierRun: the database file only. Its ID is the ID of the first run, and the identity file has the ID
@@ -7547,8 +7547,8 @@ testRestoredDropsLeases rc =
           ackLast b evb aId "held back"
           askUntilLease a2 ev2 bId "setup: the second device did not get the connection" (6 :: Int)
           sendTo a2 ev2 bId b evb aId "from the second device" "setup"
-          ConnLease {epoch = epoch2} <- withTransaction (store $ agentEnv a2) (`getConnLease` bId)
-          unless (epochN epoch2 == 2) $ expectationFailure $ "setup: not a cooperative grant at epoch 2: " <> show epoch2
+          ConnLease {epoch = epochA2} <- withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+          unless (epochN epochA2 == 1) $ expectationFailure $ "setup: not a cooperative grant at epoch 1: " <> show epochA2
       -- the restore
       renameFile (testDB <> ".bak") testDB
       if rc == RestoredEarlierRun then removeFile (idFile <> ".bak") else renameFile (idFile <> ".bak") idFile
@@ -7597,7 +7597,7 @@ testRestoredDropsLeases rc =
               sendTo a1 ev1 bId b evb aId "back on the first device" "check 8"
               -- check 9: the epoch of the grant back is above the cooperative grant that the backup did not have
               ConnLease {holds = holds9, epoch = epoch9} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
-              unless (holds9 && epochN epoch9 == 3) $ expectationFailure $ "check 9: the lease after the grant back: " <> show (holds9, epoch9)
+              unless (holds9 && epochN epoch9 == 2) $ expectationFailure $ "check 9: the lease after the grant back: " <> show (holds9, epoch9)
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     idFile = testDB <> ".lease-id"
