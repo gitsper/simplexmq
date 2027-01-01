@@ -73,7 +73,7 @@ applied st table = withTransaction st $ \db ->
   map fromOnly <$> DB.query_ db ("SELECT name FROM " <> table <> " ORDER BY name")
 
 leaseTables :: [Text]
-leaseTables = ["conn_leases", "device_conns", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_notices", "lease_request_probes", "lease_requests_sent", "lease_snd_taken", "lease_user_devices", "lease_users_left"]
+leaseTables = ["conn_leases", "device_conns", "lease_db_identity", "lease_device", "lease_grant_parts", "lease_grants", "lease_log", "lease_migrations", "lease_notices", "lease_request_probes", "lease_requests_sent", "lease_snd_taken", "lease_user_devices", "lease_users_left"]
 
 testNewDatabase :: DBOpts -> IO ()
 testNewDatabase opts = do

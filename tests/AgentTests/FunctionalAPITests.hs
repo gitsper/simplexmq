@@ -152,7 +152,7 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch, reportMarker)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getUserForcedEpochs, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getPendingSndMsgs, getDevicesRcvLost, getUserDevicesRcvRestored, getUserForcedEpochs, markLeaseStoreRestored, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
 #endif
@@ -654,6 +654,9 @@ functionalAPITests ps = do
     it "should not give up the notice of a removal that the router of a device refuses with AUTH until the user forgets the device" $ withSmpServer ps testRemovalNoticeAuth
     it "should keep the epoch of a forced takeover of a connection that is deleted here and send it with the leases" $ withSmpServer ps testDeletedConnTombstone
     it "should not take a grant from a device that this device forgot" $ withSmpServer ps testForgottenGrantDropped
+    it "should drop every lease of a database that was restored from an earlier run, and take the connection back after the devices sent their leases" $ withSmpServer ps $ testRestoredDropsLeases RestoredEarlierRun
+    it "should drop every lease of a database that the chat marked as imported, also with its identity file" $ withSmpServer ps $ testRestoredDropsLeases RestoredImported
+    it "should not detect a database restored with its identity file and without the mark (a named limit)" $ withSmpServer ps $ testRestoredDropsLeases RestoredUndetected
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -7497,6 +7500,160 @@ testDeviceRcvLostOldConfirm = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
 -- E8, F22, Q2 (a) (E9f3): after this device forgot a device (it was removed or lost), it does not take a grant from it:
 -- the chat takes such conversations by force instead (takeForgotten). Here the second device has the connection and
 -- gives it back after the first one forgot it, which it does not know: the first device does not hold it.
+data RestoreCase = RestoredEarlierRun | RestoredImported | RestoredUndetected
+  deriving (Eq, Show)
+
+-- | R-RESTORE (E9vf10; E8, followups §11.1, LeaseXR mode "quar" vs "drop"). The first device holds the connection, and a
+-- message to the peer waits in its outbox; the agent stops and its database is copied (the backup). It starts again,
+-- sends the message, and gives the connection to the second device by a cooperative grant (epoch 2): that changes
+-- epochs, not forced chains, so what the second device sends back after a restore does not show it. Then the backup is
+-- put back and the first device starts on it:
+-- - RestoredEarlierRun: the database file only. Its ID is the ID of the first run, and the identity file has the ID
+--   of the second run: detected;
+-- - RestoredImported: the database and the identity file of the backup (a copy of the whole directory), and the chat's
+--   mark of an import (markLeaseStoreRestored): detected by the mark;
+-- - RestoredUndetected: as RestoredImported without the mark: not detected (R-CONFIRM, a draft, is for this case).
+-- On a detected restore the first device must not act as holder: it holds nothing, its outbox is empty, it asks for no
+-- connection and takes none by force until the second device sent its leases again after new keys were agreed, and then
+-- it gets the connection back by a request.
+testRestoredDropsLeases :: HasTestEnv => RestoreCase -> IO ()
+testRestoredDropsLeases rc =
+  withAgent 2 aCfg initAgentServers testDB2 $ \b ->
+    withAgent 3 aCfg initAgentServers testDB3 $ \a2 -> do
+      -- the first run of the first device: the setup, and a message that waits (the fence is closed)
+      (aId, bId, d2, heldId) <- withAgent 1 aCfg initAgentServers testDB $ \a1 -> do
+        (aId, bId, d2) <- runRight $ do
+          (aId, bId) <- makeConnection a1 b
+          (d1, d2) <- makeConnection a1 a2
+          confirmDevices a1 d2 a2 d1
+          exchangeGreetings a1 bId b aId
+          pure (aId, bId, d2)
+        withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents b $ \_ -> do
+          withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 True
+          (heldId, _) <- runRight $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "held back"
+          threadDelay 500000
+          pending <- withTransaction (store $ agentEnv a1) (`getPendingSndMsgs` bId)
+          unless (map fst pending == [heldId]) $ expectationFailure $ "setup: the message does not wait: " <> show pending
+          pure (aId, bId, d2, heldId)
+      -- the backup
+      copyFile testDB (testDB <> ".bak")
+      copyFile idFile (idFile <> ".bak")
+      -- the second run: the message is sent, and the connection is given to the second device
+      withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+        withEvents a1 $ \_ -> withEvents a2 $ \ev2 -> withEvents b $ \evb -> do
+          withTransaction (store $ agentEnv a1) $ \db -> setDeviceRcvLost db d2 False
+          runRight_ $ subscribeAllConnections a1 False Nothing
+          waitEvt "setup: the peer did not get the message that waited" evb $ isMsg aId "held back"
+          ackLast b evb aId "held back"
+          askUntilLease a2 ev2 bId "setup: the second device did not get the connection" (6 :: Int)
+          sendTo a2 ev2 bId b evb aId "from the second device" "setup"
+          ConnLease {epoch = epoch2} <- withTransaction (store $ agentEnv a2) (`getConnLease` bId)
+          unless (epochN epoch2 == 2) $ expectationFailure $ "setup: not a cooperative grant at epoch 2: " <> show epoch2
+      -- the restore
+      renameFile (testDB <> ".bak") testDB
+      if rc == RestoredEarlierRun then removeFile (idFile <> ".bak") else renameFile (idFile <> ".bak") idFile
+      when (rc == RestoredImported) $ markLeaseStoreRestored testDB
+      withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+        withEvents a1 $ \ev1 -> withEvents a2 $ \ev2 -> withEvents b $ \evb -> do
+          ConnLease {holds} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+          log1 <- map logEvent <$> withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+          if rc == RestoredUndetected
+            then do
+              -- check 1 (the named limit): not detected, the restored database holds the connection as in the backup
+              unless (holds && LLRestored `notElem` log1) $ expectationFailure $ "check 1: the restore was detected without the mark: holds " <> show holds <> ", log " <> show log1
+            else do
+              -- check 1: the restored database holds nothing: the lease was dropped at the start (the key check: a
+              -- cooperative grant was made after the backup, and the restored device must not act as holder)
+              unless (not holds && lastMay log1 == Just LLRestored) $ expectationFailure $ "check 1: the restored database still holds the connection: holds " <> show holds <> ", log " <> show log1
+              -- check 2: its outbox was cleared before any delivery worker started
+              pending <- withTransaction (store $ agentEnv a1) (`getPendingSndMsgs` bId)
+              unless (null pending) $ expectationFailure $ "check 2: the outbox of the restored database was not cleared: " <> show pending
+              -- check 3: the client is told: LEASE False, and MERR for the message that was dropped
+              waitEvt "check 3: no LEASE False after the restore" ev1 $ isLease bId False
+              waitEvt "check 3: no MERR for the message dropped from the outbox" ev1 $ \case
+                ("", c, AEvt SAEConn (MERR m _)) -> c == bId && m == heldId
+                _ -> False
+              -- check 4: it does not send
+              r4 <- runExceptT $ A.sendMessage a1 bId PQEncOn SMP.noMsgFlags "not sent"
+              case r4 of
+                Left (CONN NOT_HELD _) -> pure ()
+                r -> expectationFailure $ "check 4: the restored device sent: " <> show r
+              -- check 5: the quarantine: no request and no forced takeover
+              r5a <- runExceptT $ requestConnection a1 1 bId
+              r5b <- runExceptT $ takeConnectionForced a1 1 bId
+              case (r5a, r5b) of
+                (Left (A.CMD PROHIBITED _), Left (A.CMD PROHIBITED _)) -> pure ()
+                _ -> expectationFailure $ "check 5: a request or a forced takeover in the quarantine: " <> show (r5a, r5b)
+              runRight_ $ subscribeAllConnections a1 False Nothing
+              -- check 6: the second device still holds the connection and sends to the peer
+              sendTo a2 ev2 bId b evb aId "after the restore" "check 6"
+              -- check 7: the quarantine ends when the second device sent its leases again after new keys were agreed
+              waitQuarantineEnd a1
+              lost <- withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d2])
+              when lost $ expectationFailure "check 7: the fence is closed after the quarantine ended"
+              -- check 8: the connection comes back by a request, and the first device sends to the peer
+              askUntilLease a1 ev1 bId "check 8: the restored device did not get the connection back" (6 :: Int)
+              waitEvt "check 8: the second device did not give the connection" ev2 $ isLease bId False
+              sendTo a1 ev1 bId b evb aId "back on the first device" "check 8"
+              -- check 9: the epoch of the grant back is above the cooperative grant that the backup did not have
+              ConnLease {holds = holds9, epoch = epoch9} <- withTransaction (store $ agentEnv a1) (`getConnLease` bId)
+              unless (holds9 && epochN epoch9 == 3) $ expectationFailure $ "check 9: the lease after the grant back: " <> show (holds9, epoch9)
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    idFile = testDB <> ".lease-id"
+    lastMay xs = if null xs then Nothing else Just (last xs)
+    isLease :: ConnId -> Bool -> ATransmission -> Bool
+    isLease conn h = \case
+      ("", c, AEvt SAEConn (LEASE h')) -> c == conn && h' == h
+      _ -> False
+    isMsg :: ConnId -> MsgBody -> ATransmission -> Bool
+    isMsg conn body = \case
+      ("", c, AEvt SAEConn (Msg' _ _ body')) -> c == conn && body' == body
+      _ -> False
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitEvt :: String -> TVar [ATransmission] -> (ATransmission -> Bool) -> IO ()
+    waitEvt check ev p =
+      timeout 60_000000 (atomically $ readTVar ev >>= checkSTM . any p) >>= \case
+        Just () -> pure ()
+        Nothing -> readTVarIO ev >>= \ts -> expectationFailure $ check <> " in 60 seconds; events: " <> show ts
+    -- the peer acknowledges the last message with this body, so that the next one is delivered
+    ackLast :: AgentClient -> TVar [ATransmission] -> ConnId -> MsgBody -> IO ()
+    ackLast c ev conn body = do
+      ts <- readTVarIO ev
+      case [rId | ("", c', AEvt SAEConn (Msg' rId _ body')) <- ts, c' == conn, body' == body] of
+        [] -> expectationFailure "the message to acknowledge was not received"
+        rIds -> runRight_ $ ackMessage c conn (last rIds) Nothing
+    -- the client asks again while it waits (every 11 seconds)
+    askUntilLease :: AgentClient -> TVar [ATransmission] -> ConnId -> String -> Int -> IO ()
+    askUntilLease c ev conn check n = do
+      r <- runExceptT $ requestConnection c 1 conn
+      either (\e -> expectationFailure $ check <> ": the request failed: " <> show e) pure r
+      timeout 11_000000 (atomically $ readTVar ev >>= checkSTM . any (isLease conn True)) >>= \case
+        Just () -> pure ()
+        Nothing
+          | n > 0 -> askUntilLease c ev conn check (n - 1)
+          | otherwise -> expectationFailure check
+    sendTo :: AgentClient -> TVar [ATransmission] -> ConnId -> AgentClient -> TVar [ATransmission] -> ConnId -> MsgBody -> String -> IO ()
+    sendTo from evFrom fromConn to evTo toConn body check = do
+      (mId, _) <- runRight $ A.sendMessage from fromConn PQEncOn SMP.noMsgFlags body
+      waitEvt (check <> ": the message was not sent") evFrom $ \case
+        ("", c, AEvt SAEConn (A.SENT m _)) -> c == fromConn && m == mId
+        _ -> False
+      waitEvt (check <> ": the peer did not get the message") evTo $ isMsg toConn body
+      ackLast to evTo toConn body
+    waitQuarantineEnd :: AgentClient -> IO ()
+    waitQuarantineEnd c =
+      timeout 60_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> expectationFailure "check 7: the quarantine after the restore did not end in 60 seconds"
+      where
+        loop = do
+          q <- withTransaction (store $ agentEnv c) (`getUserDevicesRcvRestored` 1)
+          when q $ threadDelay 200000 >> loop
+
 testForgottenGrantDropped :: HasTestEnv => IO ()
 testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
   (aId, bId) <- makeConnection a1 b

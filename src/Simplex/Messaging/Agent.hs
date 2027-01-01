@@ -322,6 +322,10 @@ getSMPAgentClient_ clientId cfg initServers@InitialAgentServers {smp, xftp, netC
       currentTs <- liftIO getCurrentTime
       notices <- liftIO $ withTransaction store (`getClientNotices` presetServers) `catchOwn'` \_ -> pure []
       c@AgentClient {acThread} <- liftIO . newAgentClient clientId initServers currentTs notices =<< ask
+      -- R-RESTORE (E9vf10): before anything else of the leases, and before any delivery worker starts. Not in the
+      -- background mode (iOS NSE): it shares the database with the app, and two processes changing the identity at
+      -- once would find each other's change a restore.
+      unless backgroundMode $ restoreLeasesOnStart c
       liftIO $ loadLeaseRequests store c
       -- before any delivery worker starts (R-REPORT, E9vf3b)
       liftIO $ markStartSendsDirty store
@@ -3425,6 +3429,9 @@ leaseReportOnSync _ _ = pure ()
 
 markStartSendsDirty :: DBStore -> IO ()
 markStartSendsDirty _ = pure ()
+
+restoreLeasesOnStart :: AgentClient -> AM' ()
+restoreLeasesOnStart _ = pure ()
 #else
 -- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
 -- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
@@ -3450,6 +3457,8 @@ requestConnection' c userId connId = do
   -- the model's quarantine (E9f3b; E8, F11, Q1 (b)): a device whose router answered AUTH for a queue of a device does
   -- not ask for connections (Want, Request) while that device connection is there
   whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "requestConnection: a queue of a device connection is not at its router"
+  -- R-RESTORE (E9vf10): not while the database restored here waits for what the devices know of the leases
+  whenM (withStore' c (`getUserDevicesRcvRestored` userId)) $ throwE $ CMD PROHIBITED "requestConnection: the database was restored"
   -- the devices of this user only: the devices of another user of the agent must not learn of the connection
   (held, deviceConnIds) <- withStore' c $ \db -> do
     exists <- isRight <$> getConn db connId
@@ -3540,6 +3549,135 @@ markStartSendsDirty st = do
       | null connIds -> pure ()
       | otherwise -> logInfo $ "lease: " <> tshow (length connIds) <> " connections with deliveries waiting at the start are dirty"
     Left e -> logError $ "lease: the connections with deliveries waiting at the start were not marked dirty: " <> tshow e
+
+-- | R-RESTORE (E9vf10; E8, followups §11.1; Kacper, 2026-12-31, task 105 comment 974): a database that the agent finds
+-- restored or imported starts in quarantine and drops every lease that it holds, before anything else, as LeaseX's
+-- QuarExit does. Quarantine alone is not enough: a cooperative grant that this device made after the backup changes
+-- epochs, not forced chains, so nothing that the other devices send back reveals it (LeaseXR, mode "quar": two writers;
+-- mode "drop": none).
+--
+-- What is detected (leaseStoreRestored below): the chat marked the database when it imported it (an archive, or a
+-- migration from another device: markLeaseStoreRestored), or the database does not have the ID that the agent wrote
+-- beside it when it started last. The ID is new at every start, so a copy of the database from an earlier run of the
+-- agent, put in place of the file, is found. Not detected: a copy taken during the last run before it is put back, and
+-- a copy of the whole directory with the identity file (that is R-CONFIRM, a draft).
+--
+-- On a restore, in one transaction, for each user with a confirmed device connection (a user without one keeps its
+-- connections: no other device of it can hold them, as an upstream import):
+-- - every connection that the database holds (not the device connections) is not held, its ratchet is deleted and its
+--   deliveries that wait are deleted (the outbox: they were encrypted with the ratchet of the backup, and message
+--   numbers that the device used after the backup can be in them); the client gets MERR for each and LEASE False;
+-- - a forced takeover of this device that did not end is stopped, and its notices that wait are deleted, as when the
+--   device leaves (abandonConnections): it may have ended after the backup, and the connection been given on in its
+--   chain, so ending it again would make a second holder in that chain;
+-- - every confirmed device connection is in quarantine (rcv_restored, rcv_lost): the fence stays closed, and this device
+--   asks for no connection and takes none by force, until that device sent what it knows of the leases again after new
+--   keys were agreed (LMStateEnd; the E9f3 catch-up, from each device, not from one), or the user forgot the device.
+-- Then, for each device connection in quarantine, the agreement of new keys is started (the pairwise ratchets were
+-- restored too, and it makes the device send its leases again). The connections come back by a request or a forced
+-- takeover, by the usual steps. The routers and the peers see only what a forced takeover away from this device shows.
+restoreLeasesOnStart :: AgentClient -> AM' ()
+restoreLeasesOnStart c = do
+  let st = agentClientStore c
+      path = leaseStoreFilePath st
+  g <- asks random
+  newId <- atomically $ C.randomBytes 16 g
+  r <- liftIO $ (Right <$> leaseStoreRestored st path newId) `catchOwn'` (pure . Left)
+  case r of
+    Left e -> logError $ "lease: the restore check failed: " <> tshow e
+    Right Nothing -> pure ()
+    Right (Just (why, stops, merrs)) -> do
+      logWarn $ "lease: the database was restored (" <> why <> "): " <> tshow (length stops) <> " connections are not held"
+      atomically $ do
+        forM_ stops $ uncurry (stopHoldingQueues c)
+        forM_ merrs $ \(connId, mId) -> writeTQueue (leaseQ c) ("", connId, AEvt SAEConn $ MERR mId $ CONN NOT_HELD "restored")
+  -- also after a crash between the restore and this step
+  resyncIds <- either (const []) id <$> tryAllErrors' (withStore' c getDeviceConnsRestoredResync)
+  forM_ resyncIds $ \deviceConnId -> do
+    r' <- tryAllErrors' $ do
+      SomeConn _ conn <- withStore c (`getConn` deviceConnId)
+      let ConnData {pqSupport} = toConnData conn
+      void $ synchronizeRatchet' c deviceConnId pqSupport True
+      withStore' c $ \db -> setDeviceRcvRestored db deviceConnId 2
+    either (\e -> logError $ "lease: the agreement of new keys with a device after the restore did not start: " <> tshow e) pure r'
+
+-- | The restore check and, on a restore, the drop (see restoreLeasesOnStart). The identity file gets the new ID before
+-- the transaction and keeps only it after: a crash in between leaves both, so neither the old database nor the new one
+-- is taken for a restore. A file that cannot be read is logged by the caller, and nothing is dropped.
+leaseStoreRestored :: DBStore -> FilePath -> ByteString -> IO (Maybe (Text, [(ConnId, [RcvQueue])], [(ConnId, AgentMsgId)]))
+leaseStoreRestored st path newId = do
+  fileIds <- either (E.throwIO . userError) pure =<< readLeaseIdFile path
+  marked <- leaseStoreMarked path
+  writeLeaseIdFile path $ fileIds <> [newId]
+  r <- withTransaction st $ \db -> do
+    dbId_ <- getLeaseDbId db
+    let why_
+          | marked = Just "imported"
+          | otherwise = case dbId_ of
+              Nothing
+                | null fileIds -> Nothing
+                | otherwise -> Just "no identity in the database"
+              Just dbId
+                | dbId `elem` fileIds -> Nothing
+                | null fileIds -> Just "no identity file"
+                | otherwise -> Just "another identity"
+    setLeaseDbId db newId
+    forM why_ $ \why -> do
+      (stops, merrs) <- dropRestoredLeases db
+      pure (why, stops, merrs)
+  writeLeaseIdFile path [newId]
+  when marked $ clearLeaseStoreMarked path
+  pure r
+
+-- | R-RESTORE, the drop (see restoreLeasesOnStart), in the transaction of the check.
+dropRestoredLeases :: DB.Connection -> IO ([(ConnId, [RcvQueue])], [(ConnId, AgentMsgId)])
+dropRestoredLeases db = do
+  -- only the users with other devices: a user without them has no lease to give up and no device to get it back from
+  -- (an import of a single-device profile, as upstream, keeps its connections)
+  userIds <- filterM (fmap (not . null) . getUserDeviceConnIds db) =<< getLeaseUserIds db
+  dropped <- fmap concat . forM userIds $ \userId -> do
+    connIds <- getUserConnIdsAll db userId
+    fmap catMaybes . forM connIds $ \connId -> do
+      lease@ConnLease {holds, epoch} <- getConnLease db connId
+      isDevice <- isJust <$> getDeviceConn db connId
+      if holds && not isDevice
+        then do
+          setConnLease db connId (lease {holds = False} :: ConnLease)
+          dropConnRatchet db connId
+          conn_ <- getConn db connId
+          mIds <- clearOutbox connId conn_
+          createLeaseLog db connId LLRestored epoch
+          pure $ Just ((connId, heldRcvQueues conn_), map (connId,) mIds)
+        else pure Nothing
+  forcing <- filter ((`elem` userIds) . snd) <$> getUnfinishedForces db
+  cancelled <- fmap catMaybes . forM forcing $ \(connId, userId) -> do
+    lease@ConnLease {holds, epoch, fe} <- getConnLease db connId
+    if not holds && epoch == fe
+      then do
+        setConnLease db connId (lease {fe = noEpoch} :: ConnLease)
+        createLeaseLog db connId LLRestored epoch
+        pure $ Just (userId, connId, epoch)
+      else pure Nothing
+  forM_ cancelled $ \(userId, connId, epoch) -> do
+    deviceConnIds <- getUserDeviceConns db userId
+    forM_ deviceConnIds $ \deviceConnId ->
+      getConn db deviceConnId >>= \case
+        Right (SomeConn _ (DuplexConnection _ _ sqs)) -> do
+          mIds <- getUndeliveredMsgIdsWith db deviceConnId $ A_MSG $ smpEncode $ DMLease $ LMForced connId epoch
+          forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db deviceConnId sq (InternalId mId) False
+        _ -> pure ()
+  void $ setRestoredDeviceConns db
+  pure (map fst dropped, concatMap snd dropped)
+  where
+    clearOutbox connId conn_ = do
+      let sqs = case conn_ of
+            Right (SomeConn _ (DuplexConnection _ _ sqs')) -> L.toList sqs'
+            Right (SomeConn _ (SndConnection _ sq)) -> [sq]
+            _ -> []
+      -- a message has a delivery for each send queue
+      mIds <- S.toList . S.fromList . map fst <$> getPendingSndMsgs db connId
+      forM_ mIds $ \mId -> forM_ sqs $ \sq -> deleteSndMsgDelivery db connId sq (InternalId mId) False
+      pure mIds
 
 -- | Whether the request for the connection goes to the device now, recorded when it goes; or deferred, when the
 -- device got as many requests as it may get without a message of it and no probe is due (see sendLeaseRequest).
@@ -3724,6 +3862,8 @@ takeConnectionForced' c userId connId = do
   -- the model's quarantine (E9f3b; E8, F11, Q1 (b), ForceTake needs ~quar): its epochs can be stale, a notice of
   -- another device may be lost
   whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: a queue of a device connection is not at its router"
+  -- R-RESTORE (E9vf10): its epochs and chains can be those of the backup
+  whenM (withStore' c (`getUserDevicesRcvRestored` userId)) $ throwE $ CMD PROHIBITED "takeConnectionForced: the database was restored"
   -- A connection that this device gave with a grant that no device can get comes back without a takeover: this
   -- device holds it then, and nothing is started below (E9g3).
   withdrawn <- fromRight False <$> tryAllErrors (withdrawGrant c connId)
@@ -4303,7 +4443,8 @@ processLeaseMsg c deviceConn leaseMsg =
     -- after the one that was lost here were read in their order before this, so every notice that was lost was sent
     -- again before it (deviceLeaseState; E9f3; E8, F18 and F19, (i)). Only from a device that the user confirmed: the
     -- lease messages of another one are ignored, so its state was not read.
-    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False
+    -- It also ends the quarantine after a restore for this device (R-RESTORE, E9vf10).
+    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False >> setDeviceRcvRestored db deviceConnId 0
   where
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId

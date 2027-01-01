@@ -98,12 +98,26 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     markPendingSendsDirty,
     setConnReportPending,
     getConnReportPending,
+    leaseStoreFilePath,
+    markLeaseStoreRestored,
+    leaseStoreMarked,
+    clearLeaseStoreMarked,
+    readLeaseIdFile,
+    writeLeaseIdFile,
+    getLeaseDbId,
+    setLeaseDbId,
+    getLeaseUserIds,
+    setRestoredDeviceConns,
+    getDeviceConnsRestoredResync,
+    setDeviceRcvRestored,
+    getUserDevicesRcvRestored,
   )
 where
 
-import Control.Exception (onException)
+import Control.Exception (IOException, onException, try)
 import Control.Monad (forM_, unless, when)
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.List (sortOn)
@@ -119,10 +133,12 @@ import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Lease.Protocol (Epoch (..), noEpoch)
 import Simplex.Messaging.Agent.Protocol (AMessage, ConnId, UserId)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
-import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
+import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore (..))
 import Simplex.Messaging.Agent.Store.SQLite.DB (BoolInt (..))
 import qualified Simplex.Messaging.Agent.Store.SQLite.DB as DB
 import Simplex.Messaging.Agent.Store.Shared (Migration (..), MigrationConfig (..), MigrationError)
+import Simplex.Messaging.Encoding.String (strDecode, strEncode)
+import System.Directory (doesFileExist, removeFile, renameFile)
 
 leaseMigrationsTable :: Query
 leaseMigrationsTable = "lease_migrations"
@@ -145,7 +161,8 @@ schemaMigrations =
     ("l20261229_device_rcv_auth", l20261229_device_rcv_auth, Just down_l20261229_device_rcv_auth),
     ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe),
     ("l20270116_e9q3_request_counts", l20270116_e9q3_request_counts, Just down_l20270116_e9q3_request_counts),
-    ("l20270117_e9vf3b_send_dirty", l20270117_e9vf3b_send_dirty, Just down_l20270117_e9vf3b_send_dirty)
+    ("l20270117_e9vf3b_send_dirty", l20270117_e9vf3b_send_dirty, Just down_l20270117_e9vf3b_send_dirty),
+    ("l20270118_e9vf10_restore", l20270118_e9vf10_restore, Just down_l20270118_e9vf10_restore)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -374,6 +391,31 @@ down_l20270117_e9vf3b_send_dirty =
   [sql|
 ALTER TABLE conn_leases DROP COLUMN report_pending;
 ALTER TABLE conn_leases DROP COLUMN send_dirty;
+|]
+
+-- | R-RESTORE (E9vf10; E8, followups §11.1; Kacper, 2026-12-31). lease_db_identity: a random ID of this database, new
+-- at every start of the agent, that the agent also writes into a file next to the database (leaseIdFile). A database
+-- that was imported (the chat marks it, markLeaseStoreRestored), or put in place of the database that wrote the file
+-- (a copy from another time or another device), has an ID that the file does not have: the agent then drops every
+-- lease that the database holds before it does anything else (restoreLeasesOnStart). rcv_restored: the quarantine
+-- after a restore, for each confirmed device connection: 1 until the agent started the agreement of new keys with the
+-- device, 2 after it, 0 after the device sent what it knows of the leases again (LMStateEnd). While it is not 0 the
+-- fence is closed (rcv_lost is set with it) and this device asks for no connection and takes none by force.
+l20270118_e9vf10_restore :: Query
+l20270118_e9vf10_restore =
+  [sql|
+CREATE TABLE lease_db_identity(
+  db_identity_id INTEGER PRIMARY KEY CHECK (db_identity_id = 1),
+  db_id BLOB NOT NULL
+) STRICT;
+ALTER TABLE device_conns ADD COLUMN rcv_restored INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270118_e9vf10_restore :: Query
+down_l20270118_e9vf10_restore =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN rcv_restored;
+DROP TABLE lease_db_identity;
 |]
 
 down_l20261222_device_peer_confirmed :: Query
@@ -1238,6 +1280,9 @@ data LeaseLogEvent
   | -- | this device holds in the chain of its forced takeover with the epoch, and agreed the keys with the peer once
     -- more: a device that read the notice of the takeover reported a SEND that may reach the router late (R-REPORT)
     LLReported
+  | -- | this device stopped holding, or its forced takeover with the epoch stopped: its database was restored or
+    -- imported (R-RESTORE, E9vf10)
+    LLRestored
   deriving (Eq, Show)
 
 leaseLogEventText :: LeaseLogEvent -> Text
@@ -1254,6 +1299,7 @@ leaseLogEventText = \case
   LLAbandoned -> "abandoned"
   LLWithdrawn -> "withdrawn"
   LLReported -> "reported"
+  LLRestored -> "restored"
 
 leaseLogEvent :: Text -> Maybe LeaseLogEvent
 leaseLogEvent = \case
@@ -1268,6 +1314,7 @@ leaseLogEvent = \case
   "abandoned" -> Just LLAbandoned
   "withdrawn" -> Just LLWithdrawn
   "reported" -> Just LLReported
+  "restored" -> Just LLRestored
   t | "refused:" `T.isPrefixOf` t -> Just $ LLRefused $ T.drop 8 t
   _ -> Nothing
 
@@ -1327,3 +1374,103 @@ deleteLeaseRequests :: DB.Connection -> ConnId -> IO ()
 deleteLeaseRequests db deviceConnId = do
   DB.execute db "DELETE FROM lease_requests_sent WHERE device_conn_id = ?" (Only deviceConnId)
   DB.execute db "DELETE FROM lease_request_probes WHERE device_conn_id = ?" (Only deviceConnId)
+
+-- | R-RESTORE (E9vf10): the file of the agent database, whose identity file and import mark are next to it.
+leaseStoreFilePath :: DBStore -> FilePath
+leaseStoreFilePath DBStore {dbFilePath} = dbFilePath
+
+leaseIdFile :: FilePath -> FilePath
+leaseIdFile = (<> ".lease-id")
+
+leaseRestoredMark :: FilePath -> FilePath
+leaseRestoredMark = (<> ".lease-restored")
+
+-- | The chat marks the agent database that it imports (an archive, a migration from another device), before it
+-- copies the file, so that a crash in between leaves the mark: the agent then drops every lease that the database
+-- holds when it starts (restoreLeasesOnStart). The path is the path of the agent database.
+markLeaseStoreRestored :: FilePath -> IO ()
+markLeaseStoreRestored f = B.writeFile (leaseRestoredMark f) "imported\n"
+
+leaseStoreMarked :: FilePath -> IO Bool
+leaseStoreMarked = doesFileExist . leaseRestoredMark
+
+clearLeaseStoreMarked :: FilePath -> IO ()
+clearLeaseStoreMarked f = whenExists (leaseRestoredMark f) removeFile
+
+-- | The IDs in the identity file: none when there is no file. Left when it cannot be read or parsed.
+readLeaseIdFile :: FilePath -> IO (Either String [ByteString])
+readLeaseIdFile f = do
+  let idFile = leaseIdFile f
+  exists <- doesFileExist idFile
+  if not exists
+    then pure $ Right []
+    else
+      try (B.readFile idFile) >>= \case
+        Left (e :: IOException) -> pure $ Left $ show e
+        Right s -> pure $ mapM strDecode $ filter (not . B.null) $ B.lines s
+
+-- | Written to a file beside it and renamed: the file has the old IDs or the new ones, never a part.
+writeLeaseIdFile :: FilePath -> [ByteString] -> IO ()
+writeLeaseIdFile f ids = do
+  let idFile = leaseIdFile f
+      tmp = idFile <> ".tmp"
+  B.writeFile tmp $ B.unlines $ map strEncode ids
+  renameFile tmp idFile
+
+whenExists :: FilePath -> (FilePath -> IO ()) -> IO ()
+whenExists f action = doesFileExist f >>= \exists -> when exists $ action f
+
+getLeaseDbId :: DB.Connection -> IO (Maybe ByteString)
+getLeaseDbId db = fmap fromOnly . listToMaybe' <$> DB.query_ db "SELECT db_id FROM lease_db_identity WHERE db_identity_id = 1"
+  where
+    listToMaybe' = \case
+      r : _ -> Just r
+      [] -> Nothing
+
+setLeaseDbId :: DB.Connection -> ByteString -> IO ()
+setLeaseDbId db dbId =
+  DB.execute
+    db
+    "INSERT INTO lease_db_identity (db_identity_id, db_id) VALUES (1, ?) ON CONFLICT (db_identity_id) DO UPDATE SET db_id = EXCLUDED.db_id"
+    (Only dbId)
+
+-- | The users of the agent that are not deleted.
+getLeaseUserIds :: DB.Connection -> IO [UserId]
+getLeaseUserIds db = map fromOnly <$> DB.query_ db "SELECT user_id FROM users WHERE deleted = 0"
+
+-- | R-RESTORE: every confirmed device connection is in the quarantine after a restore (rcv_restored = 1), and a
+-- message of the device counts as lost (rcv_lost): the fence stays closed until the device sent what it knows of the
+-- leases again (LMStateEnd). Returns the device connections.
+setRestoredDeviceConns :: DB.Connection -> IO [ConnId]
+setRestoredDeviceConns db = do
+  connIds <-
+    map fromOnly
+      <$> DB.query_
+        db
+        "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL"
+  forM_ connIds $ \connId -> DB.execute db "UPDATE device_conns SET rcv_restored = 1, rcv_lost = 1 WHERE conn_id = ?" (Only connId)
+  pure connIds
+
+-- | The device connections in the quarantine after a restore whose agreement of new keys was not started yet.
+getDeviceConnsRestoredResync :: DB.Connection -> IO [ConnId]
+getDeviceConnsRestoredResync db = map fromOnly <$> DB.query_ db "SELECT conn_id FROM device_conns WHERE rcv_restored = 1"
+
+-- | 2: the agreement of new keys was started; 0: the device sent what it knows of the leases again (LMStateEnd).
+setDeviceRcvRestored :: DB.Connection -> ConnId -> Int -> IO ()
+setDeviceRcvRestored db connId v = DB.execute db "UPDATE device_conns SET rcv_restored = ? WHERE conn_id = ? AND rcv_restored > 0" (v, connId)
+
+-- | A confirmed device connection of the user is in the quarantine after a restore. A device that the user forgot
+-- (removed, or confirmed as lost) does not count: the user's confirmation is the exit, as LeaseX's QuarExit.
+getUserDevicesRcvRestored :: DB.Connection -> UserId -> IO Bool
+getUserDevicesRcvRestored db userId =
+  not . null
+    <$> ( DB.query
+            db
+            [sql|
+              SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+              WHERE d.rcv_restored > 0 AND d.forgotten = 0 AND d.lease_version > 0 AND c.deleted = 0 AND c.user_id = ?
+              LIMIT 1
+            |]
+            (Only userId) ::
+            IO [Only Int]
+        )
