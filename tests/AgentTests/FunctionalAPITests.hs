@@ -603,6 +603,7 @@ functionalAPITests ps = do
     it "should keep the devices of one user apart from the other users of the agent" $ withSmpServer ps testDevicesPerUser
     it "should not send or read while the device connections are not confirmed" $ testLeaseFence ps
     it "should tell the client that the fence of the devices of a user is closed while a device connection is not confirmed, without other connections" $ testUserDevicesFence ps
+    it "should close the fence of the devices of a user once this device left the profile (E9vf12)" $ withSmpServer ps testUserDevicesFenceLeft
     it "should stop a forgotten device that holds the connection before taking it by force" $ withSmpServer ps testForcedTakeover
     it "should give the connection after a forced takeover to a device that knows a higher epoch of the older chain" $ withSmpServer ps testForcedEpochOwnView
     it "should give the connection after a forced takeover to a device that took a grant of the older chain after the takeover started" $ withSmpServer ps testForcedEpochOldChainGrants
@@ -4483,6 +4484,34 @@ testLeaseFence ps@(t, ASType qsType _) =
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
 
+
+-- | E9vf12: the fence of the devices of a user is closed once this device left the profile (it read its removal:
+-- abandonConnections sets it, here set by setLeaseUserLeft), also for the forget of a device (userDevicesFenceOpenForget),
+-- and while its device connections are still there. Before, it opened again when the removal was processed, until the
+-- client read DEV_REMOVED: a step of the main device could be made from the view before the removal.
+testUserDevicesFenceLeft :: HasTestEnv => IO ()
+testUserDevicesFenceLeft =
+  withAgent 1 agentCfg initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \a2 -> do
+      d2 <- runRight $ do
+        (d1, d2') <- makeConnection a1 a2
+        confirmDevices a1 d2' a2 d1
+        pure d2'
+      let fenceOf = runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
+          fenceOfExcept = runReaderT (userDevicesFenceOpen a1 1 (Just d2)) (agentEnv a1)
+          forgetFenceOf = runReaderT (userDevicesFenceOpenForget a1 1 d2) (agentEnv a1)
+          waitOpen :: Int -> IO Bool
+          waitOpen n = fenceOf >>= \isOpen -> if isOpen || n <= 0 then pure isOpen else threadDelay 500000 >> waitOpen (n - 1)
+      -- setup: the fence is open with the device connected
+      waitOpen 20 >>= \isOpen -> unless isOpen $ expectationFailure "setup: the fence of the devices did not open"
+      runRight_ $ setLeaseUserLeft a1 1 True
+      -- check 1: closed, with and without the device connection excepted, and for a forget
+      fenceOf `shouldReturn` False
+      fenceOfExcept `shouldReturn` False
+      forgetFenceOf `shouldReturn` False
+      -- check 2: open again when the mark is taken back
+      runRight_ $ setLeaseUserLeft a1 1 False
+      waitOpen 20 `shouldReturn` True
 
 -- | The fence of the devices of a user, for the client (E8, F16/F18; userDevicesFenceOpen): the user has a device
 -- connection and no other connection. While the router of the device connection is up the fence is open; while it is

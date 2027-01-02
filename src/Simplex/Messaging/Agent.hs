@@ -4475,6 +4475,8 @@ processLeaseMsg c deviceConn leaseMsg =
   -- Only a message about the same connection, or about the whole user, drops them (E8, F26): the leases are one
   -- instance for each connection, and the order of the messages of a device holds for each one. A device that was
   -- asked for one connection and got another one from the device that asked still answers the request.
+  -- the test knob (E9vf12, leaseTestHoldLease)
+  testHold >>
   atomically (modifyTVar' (leaseReqs c) (M.filterWithKey $ \(_, k) (d, _) -> requestStays k d) >> modifyTVar' (leaseAsked c) (M.filterWithKey $ \k (d, _) -> requestStays k d)) >>
   -- the confirmation of this device by the other one is recorded also before the user confirmed the other one here
   -- It does not say that the other device sent its leases again (an older build sends it alone): a message of it
@@ -4543,6 +4545,11 @@ processLeaseMsg c deviceConn leaseMsg =
     -- E9vf10c: the answer to the state request with this ID (askDevicesLeaseState) ends that wait; another ID does not
     LMStateDone {askId} -> withStore' c $ \db -> clearDeviceStateAsk db deviceConnId askId
   where
+    testHold = do
+      d <- atomically $ readTVar (leaseTestHoldLease c) >>= \case
+        Just (cId, m, dl) | cId == deviceConnId && m == leaseMsg -> dl <$ writeTVar (leaseTestHoldLease c) Nothing
+        _ -> pure 0
+      when (d > 0) $ liftIO $ threadDelay d
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId
     -- a request for connection k that came by device connection d; a message that names no connection is about the user

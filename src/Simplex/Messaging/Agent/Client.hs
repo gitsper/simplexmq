@@ -267,7 +267,7 @@ import Simplex.FileTransfer.Types (DeletedSndChunkReplica (..), NewSndChunkRepli
 import Simplex.FileTransfer.Util (uniqueCombine)
 import Simplex.Messaging.Agent.Env.SQLite
 import Simplex.Messaging.Agent.Lease.Clock
-import Simplex.Messaging.Agent.Lease.Protocol (Epoch)
+import Simplex.Messaging.Agent.Lease.Protocol (Epoch, LeaseMsg)
 import Simplex.Messaging.Agent.Lock
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Agent.RetryInterval
@@ -440,6 +440,10 @@ data AgentClient = AgentClient
     -- processed while this device held it (processLeaseMsg), so a test can tell the order in which it read a request
     -- and a notice of a forced takeover.
     leaseTestReqsHeld :: TVar (Maybe (Map ConnId Int)),
+    -- For tests only, off by default (E9vf12): the next lease message equal to this one from this device connection
+    -- is processed this long (microseconds) later, in the thread that processes the messages: the message stays
+    -- unacknowledged and the thread busy, and what comes after it waits in msgQ, as with a slow processing.
+    leaseTestHoldLease :: TVar (Maybe (ConnId, LeaseMsg, Int)),
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
@@ -668,6 +672,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseTestSubDelay <- newTVarIO Nothing
   leaseTestHeldDelay <- newTVarIO Nothing
   leaseTestReqsHeld <- newTVarIO Nothing
+  leaseTestHoldLease <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
   leaseSendsDirty <- newTVarIO S.empty
   leaseTestAnswerDelay <- newTVarIO Nothing
@@ -743,6 +748,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseTestSubDelay,
         leaseTestHeldDelay,
         leaseTestReqsHeld,
+        leaseTestHoldLease,
         leaseSendsLate,
         leaseSendsDirty,
         leaseTestAnswerDelay,
@@ -2301,11 +2307,19 @@ leaseSendLate = \case
 -- client is processing, the fence does not wait for that message (fenceRelease); without it, as before a send.
 userDevicesFenceOpen :: AgentClient -> UserId -> Maybe ConnId -> AM' Bool
 userDevicesFenceOpen c userId except_ =
-  leaseUserDeviceConns c userId >>= \case
-    Just deviceConnIds
-      | null deviceConnIds -> pure True
-      | otherwise -> deviceFenceOpen c (maybe fenceSend fenceRelease except_) deviceConnIds
-    Nothing -> pure False
+  ifM (leaseUserLeft c userId) (pure False) $
+    leaseUserDeviceConns c userId >>= \case
+      Just deviceConnIds
+        | null deviceConnIds -> pure True
+        | otherwise -> deviceFenceOpen c (maybe fenceSend fenceRelease except_) deviceConnIds
+      Nothing -> pure False
+
+-- | E9vf12: this device left the profile (it read its removal, and abandonConnections stopped its leases): the fence
+-- of the devices of the user is closed, as takeConnectionForced' refuses then. Without it the fence opened again once
+-- the removal was processed here, until the client read DEV_REMOVED: a step of the main device was made from the view
+-- before the removal. A store error closes it.
+leaseUserLeft :: AgentClient -> UserId -> AM' Bool
+leaseUserLeft c userId = either (const True) id <$> runExceptT (withStore' c (`userDevicesLeft` userId))
 
 -- | E9vf10c: the fence of the devices of the user for the client's forget of this device connection: as
 -- userDevicesFenceOpen (before a send), except that the loss of this device connection (rcv_lost) does not close it
@@ -2315,7 +2329,7 @@ userDevicesFenceOpen c userId except_ =
 -- the quarantine by itself (forgetRestoredDevice; E8, research/E8-check-E9vf10-forget.md). A store error closes it.
 userDevicesFenceOpenForget :: AgentClient -> UserId -> ConnId -> AM' Bool
 userDevicesFenceOpenForget c userId deviceConnId =
-  leaseUserDeviceConns c userId >>= \case
+  ifM (leaseUserLeft c userId) (pure False) $ leaseUserDeviceConns c userId >>= \case
     Nothing -> pure False
     Just [] -> pure True
     Just deviceConnIds ->

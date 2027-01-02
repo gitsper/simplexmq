@@ -68,6 +68,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     markDeviceRcvLost,
     markConnSendDirty,
     devicesRcvLost,
+    userDevicesLeft,
     markDeviceRcvAuth,
     devicesRcvAuth,
     getDeviceConns,
@@ -375,6 +376,7 @@ import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), 
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (getDevicesStateWait, getUserDevicesRestoredWaiting, setDeviceRcvLostUncommitted)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (userLeft)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth)
 #endif
 
@@ -2712,6 +2714,15 @@ devicesRcvLost :: DB.Connection -> [ConnId] -> IO Bool
 devicesRcvLost _ _ = pure False
 #else
 devicesRcvLost = getDevicesRcvLost
+#endif
+
+-- | E9vf12: this device left the profile of the user (it read its removal, abandonConnections): the fence of the
+-- devices of the user is closed (userDevicesFenceOpen).
+userDevicesLeft :: DB.Connection -> Int64 -> IO Bool
+#if defined(dbPostgres)
+userDevicesLeft _ _ = pure False
+#else
+userDevicesLeft = userLeft
 #endif
 
 -- | The router of this receive queue of a connection to another device of the user answered AUTH (E9f3b; E8, F11,
