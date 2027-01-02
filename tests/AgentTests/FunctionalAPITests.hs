@@ -660,6 +660,8 @@ functionalAPITests ps = do
     it "should drop every lease of a database that was restored from an earlier run, and take the connection back after the devices sent their leases" $ withSmpServer ps $ testRestoredDropsLeases RestoredEarlierRun
     it "should drop every lease of a database that the chat marked as imported, also with its identity file" $ withSmpServer ps $ testRestoredDropsLeases RestoredImported
     it "should not detect a database restored with its identity file and without the mark (a named limit)" $ withSmpServer ps $ testRestoredDropsLeases RestoredUndetected
+    it "should list the device that a restored profile waits for until it answers the new keys with its leases" $ withSmpServer ps $ testRestoredWaitingDevices WaitedAnswers
+    it "should list the device that a restored profile waits for until the user forgets it" $ withSmpServer ps $ testRestoredWaitingDevices WaitedForgotten
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -7743,6 +7745,80 @@ testRestoredDropsLeases rc =
         loop = do
           q <- withTransaction (store $ agentEnv c) (`getUserDevicesRcvRestored` 1)
           when q $ threadDelay 200000 >> loop
+
+data WaitedEnd = WaitedAnswers | WaitedForgotten
+  deriving (Eq, Show)
+
+-- | E9vf10b (R-RESTORE, E8 task 336 comment 993: the strict exit stays, and the client names the device that the
+-- quarantine waits for). The first device has two other devices; the third one is offline when the first device starts
+-- on a restored database (the chat's mark of an import). The list of the device connections that the quarantine waits
+-- for (restoredDeviceConnections) has the third device only, once the second device answered the new keys with its
+-- leases; it empties when the third device is back and answers (WaitedAnswers), or when the user forgets it
+-- (WaitedForgotten), and the quarantine ends with it.
+testRestoredWaitingDevices :: HasTestEnv => WaitedEnd -> IO ()
+testRestoredWaitingDevices we =
+  withAgent 2 aCfg initAgentServers testDB2 $ \a2 -> do
+    d13 <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
+        d13 <- runRight $ do
+          (d12, d21) <- makeConnection a1 a2
+          confirmDevices a1 d12 a2 d21
+          (d13, d31) <- makeConnection a1 a3
+          confirmDevices a1 d13 a3 d31
+          pure d13
+        withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
+          -- check 1: no restore, no device is waited for
+          w1 <- runRight $ restoredDeviceConnections a1 1
+          unless (null w1) $ expectationFailure $ "check 1: devices waited for without a restore: " <> show w1
+          threadDelay 500000
+        pure d13
+    -- the third device stays offline; the first device starts on a database that the chat imported
+    markLeaseStoreRestored testDB
+    withEvents a2 $ \_ -> withAgent 1 aCfg initAgentServers testDB $ \a1 -> withEvents a1 $ \_ -> do
+      runRight_ $ subscribeAllConnections a1 False Nothing
+      -- check 2: once the second device answered, only the third device is waited for
+      waitWaited "check 2: the restored device does not wait for the offline device only" a1 [d13]
+      -- check 3: it stays so while the third device is offline, and the profile is in the quarantine
+      threadDelay 3000000
+      w3 <- runRight $ restoredDeviceConnections a1 1
+      unless (w3 == [d13]) $ expectationFailure $ "check 3: the devices waited for while the third device is offline: " <> show w3 <> ", expected " <> show [d13]
+      q3 <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
+      unless q3 $ expectationFailure "check 3: the quarantine ended while the third device is offline"
+      case we of
+        WaitedAnswers ->
+          withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> withEvents a3 $ \_ -> do
+            runRight_ $ subscribeAllConnections a3 False Nothing
+            -- check 4: the third device answered: no device is waited for
+            waitWaited "check 4: the list did not empty when the third device answered" a1 []
+            checkQuarantineEnded a1
+        WaitedForgotten -> do
+          runRight_ $ forgetDeviceConnection a1 d13
+          -- check 4: the user forgot the third device: no device is waited for
+          w4 <- runRight $ restoredDeviceConnections a1 1
+          unless (null w4) $ expectationFailure $ "check 4: the list after the user forgot the third device: " <> show w4
+          checkQuarantineEnded a1
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitWaited :: String -> AgentClient -> [ConnId] -> IO ()
+    waitWaited check c expected =
+      timeout 60_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> do
+          w <- runRight $ restoredDeviceConnections c 1
+          expectationFailure $ check <> " in 60 seconds: " <> show w <> ", expected " <> show expected
+      where
+        loop = do
+          w <- runRight $ restoredDeviceConnections c 1
+          unless (w == expected) $ threadDelay 200000 >> loop
+    -- check 5: the list and the quarantine agree: it ended with the list
+    checkQuarantineEnded :: AgentClient -> IO ()
+    checkQuarantineEnded c = do
+      q <- withTransaction (store $ agentEnv c) (`getUserDevicesRcvRestored` 1)
+      when q $ expectationFailure "check 5: the quarantine did not end with the list of the devices waited for"
 
 testForgottenGrantDropped :: HasTestEnv => IO ()
 testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do

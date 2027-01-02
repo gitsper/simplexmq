@@ -111,6 +111,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getDeviceConnsRestoredResync,
     setDeviceRcvRestored,
     getUserDevicesRcvRestored,
+    getUserDevicesRestoredWaiting,
   )
 where
 
@@ -1474,3 +1475,18 @@ getUserDevicesRcvRestored db userId =
             (Only userId) ::
             IO [Only Int]
         )
+
+-- | E9vf10b: the device connections of the user that keep the quarantine after a restore (getUserDevicesRcvRestored):
+-- confirmed, not forgotten and not deleted, and the device did not answer the agreement of new keys with what it
+-- knows of the leases (LMStateEnd). For the client, to name the devices that it waits for.
+getUserDevicesRestoredWaiting :: DB.Connection -> UserId -> IO [ConnId]
+getUserDevicesRestoredWaiting db userId =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+        WHERE d.rcv_restored > 0 AND d.forgotten = 0 AND d.lease_version > 0 AND c.deleted = 0 AND c.user_id = ?
+        ORDER BY d.conn_id
+      |]
+      (Only userId)

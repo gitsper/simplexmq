@@ -121,6 +121,7 @@ module Simplex.Messaging.Agent
     getConnsGrantedTo,
     abandonConnections,
     connectionLeases,
+    restoredDeviceConnections,
     getSentMsgIdsAfter,
     watchSentMsgs,
     releaseConnections,
@@ -815,6 +816,13 @@ abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
 -- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
+
+-- | E9vf10b: after a restore of the database (R-RESTORE, restoreLeasesOnStart), the device connections of the user
+-- that the quarantine waits for: each device has to answer the agreement of new keys with what it knows of the leases,
+-- or the user forgets it (forgetDeviceConnection). Empty when the profile is not in the quarantine. The client asks
+-- (there is no event): to say which device the profile waits for, and that a device that is gone can be forgotten.
+restoredDeviceConnections :: AgentClient -> UserId -> AE [ConnId]
+restoredDeviceConnections c userId = withAgentEnv c $ withStore' c (`getUserDevicesRestoredWaiting` userId)
 
 -- | The messages of the client (A_MSG) that the agent of this device took for the connection since the client began
 -- to watch it (watchSentMsgs), with a number after this one, in their order. A client that was stopped after
