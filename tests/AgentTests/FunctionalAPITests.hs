@@ -8394,7 +8394,7 @@ testLeaseStaleRequestB48 =
               log2 <- withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
               putStrLn $ "DIAG stale request (b48): the second device's lease log after its start: " <> show (map logEvent log2)
               -- check 1: the third device holds, the others do not
-              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`authHeld` bId)
+              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`staleHeld` bId)
               unless (hs == ([False, False, True] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
               -- check 2: the third device took one grant (the first device's); a grant of the old chain was refused
               log3 <- withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
@@ -8460,7 +8460,7 @@ testLeaseGrantFenceMsgQ =
               when (reqsHeld < 1) $ expectationFailure "setup: order: the second device read the notice before the request"
               log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
               -- check 1: the first device holds, the others do not
-              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`authHeld` bId)
+              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`staleHeld` bId)
               unless (hs == ([True, False, False] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
               -- check 2: the second device gave nothing on the request and was forced away by the notice
               when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
@@ -8513,7 +8513,7 @@ testLeaseGrantFenceSameQueue =
             threadDelay 10000000
             log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
             -- check 1: the first device holds, the second does not
-            hs <- forM ([a1, a2'] :: [AgentClient]) (`authHeld` bId)
+            hs <- forM ([a1, a2'] :: [AgentClient]) (`staleHeld` bId)
             unless (hs == ([True, False] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second): " <> show hs
             -- check 2: the second device gave nothing on the request and was forced away by the notice
             when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
@@ -8526,6 +8526,15 @@ testLeaseGrantFenceSameQueue =
             when (any (staleLease bId True) evs2) $ expectationFailure "check 4: the second device said it holds after its start"
             -- check 5: the first device and the peer still exchange messages both ways
             staleExchange a1 ev1 bId b evb aId "check 5"
+
+-- | Whether the agent holds the connection: it has the connection, and its lease says so. getConnLease says "held" for
+-- a connection without a lease row (a connection made before the leases), and so for a connection that the agent does
+-- not have at all: the third device of testLeaseGrantFenceMsgQ, which asked and got nothing (b51).
+staleHeld :: AgentClient -> ConnId -> IO Bool
+staleHeld c connId =
+  withTransaction (store $ agentEnv c) (`getConn` connId) >>= \case
+    Right _ -> authHeld c connId
+    Left _ -> pure False
 
 staleDB4 :: HasTestEnv => FilePath
 staleDB4 = testPath "smp-agent4-stale.test.protocol.db"
