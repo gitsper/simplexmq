@@ -157,23 +157,28 @@ withStallingXFTPServer action = do
 -- | A proxy on xftpTestPort2 to the server on xftpTestPort. It forwards the client's data slowly:
 -- at most a block per blockDelay, and no more after stallAfter bytes.
 withThrottlingProxy :: (HasCallStack, HasTestEnv) => Int -> Maybe Int -> IO a -> IO a
-withThrottlingProxy blockDelay stallAfter action =
+withThrottlingProxy blockDelay stallAfter = withThrottlingProxy' (Just (blockDelay, stallAfter)) Nothing
+
+-- | As withThrottlingProxy, with the block delay and the stall of each direction, if any:
+-- for the client's data, then for the server's data.
+withThrottlingProxy' :: (HasCallStack, HasTestEnv) => Maybe (Int, Maybe Int) -> Maybe (Int, Maybe Int) -> IO a -> IO a
+withThrottlingProxy' toServer toClient action =
   serverBracket
     ( \started -> runLocalTCPServer started xftpTestPort2 $ \conn -> do
         srv <- connectTCPClient "localhost" xftpTestPort
-        (toServer conn srv 0 `race_` toClient srv conn) `finally` close srv
+        (forward toServer conn srv 0 `race_` forward toClient srv conn 0) `finally` close srv
     )
     (pure ())
     (const action)
   where
-    toServer conn srv n
-      | maybe False (n >=) stallAfter = threadDelay maxBound
-      | otherwise = do
-          bs <- recv conn 16384
-          unless (B.null bs) $ sendAll srv bs >> threadDelay blockDelay >> toServer conn srv (n + B.length bs)
-    toClient srv conn = do
-      bs <- recv srv 16384
-      unless (B.null bs) $ sendAll conn bs >> toClient srv conn
+    forward throttle from to n = case throttle of
+      Just (_, Just stallAfter) | n >= stallAfter -> threadDelay maxBound
+      _ -> do
+        bs <- recv from 16384
+        unless (B.null bs) $ do
+          sendAll to bs
+          mapM_ (threadDelay . fst) throttle
+          forward throttle from to (n + B.length bs)
 
 withXFTPServerThreadOn :: (HasCallStack, HasTestEnv) => (HasCallStack => ThreadId -> IO a) -> IO a
 withXFTPServerThreadOn = withXFTPServerCfg testXFTPServerConfig

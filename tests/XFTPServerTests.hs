@@ -82,6 +82,8 @@ xftpServerTests = do
       it "should release storage of interrupted uploads" testInterruptedUploadStorage
       it "should upload file chunk for longer than request timeout while it makes progress" testSlowChunkUpload
       it "should time out uploading file chunk that makes no progress" testStalledChunkUpload
+      it "should download file chunk for longer than request timeout while it makes progress" testSlowChunkDownload
+      it "should time out downloading file chunk that makes no progress" testStalledChunkDownload
       it "should store file records to log and restore them after server restart" testFileLog
       describe "XFTP basic auth" $ do
         --                                               allow FNEW | server auth | clnt auth | success
@@ -356,21 +358,40 @@ testStalledChunkUpload fsType =
     withThrottlingProxy 31250 (Just $ mb 1) $
       timeout 30000000 uploadChunkViaProxy `shouldReturn` Just (Left PCEResponseTimeout)
 
+testSlowChunkDownload :: HasTestEnv => AFStoreType -> Expectation
+testSlowChunkDownload fsType =
+  withXFTPServerConfigOn (cfgFS fsType) $ \_ ->
+    -- 4mb at about 512kb/s take 8 seconds, the chunk timeout is 2 seconds
+    withThrottlingProxy' Nothing (Just (31250, Nothing)) $
+      downloadChunkViaProxy `shouldReturn` Right ()
+
+testStalledChunkDownload :: HasTestEnv => AFStoreType -> Expectation
+testStalledChunkDownload fsType =
+  withXFTPServerConfigOn (cfgFS fsType) $ \_ ->
+    withThrottlingProxy' Nothing (Just (31250, Just $ mb 1)) $
+      timeout 30000000 downloadChunkViaProxy `shouldReturn` Just (Left PCEResponseTimeout)
+
 uploadChunkViaProxy :: HasTestEnv => IO (Either XFTPClientError ())
-uploadChunkViaProxy = do
+uploadChunkViaProxy = chunkViaProxy False
+
+downloadChunkViaProxy :: HasTestEnv => IO (Either XFTPClientError ())
+downloadChunkViaProxy = chunkViaProxy True
+
+chunkViaProxy :: HasTestEnv => Bool -> IO (Either XFTPClientError ())
+chunkViaProxy download = do
   ts <- getCurrentTime
   getXFTPClient (1, testXFTPServer2, Nothing) cfg [] ts (\_ -> pure Nothing) (\_ -> pure ()) >>= \case
     Left e -> error $ show e
     Right c -> do
       g <- C.newRandom
       (sndKey, spKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
-      (rcvKey, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+      (rcvKey, rpKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
       B.writeFile testChunkPath =<< atomically (C.randomBytes sz g)
       digest <- LC.sha256Hash <$> LB.readFile testChunkPath
       let file = FileInfo {sndKey, size = sz, digest}
           chunkSpec = XFTPChunkSpec {filePath = testChunkPath, chunkOffset = 0, chunkSize = sz}
-      (sId, _) <- runRight $ createXFTPChunk c spKey file [rcvKey] Nothing
-      runExceptT (uploadXFTPChunk c spKey sId chunkSpec) `finally` closeXFTPClient c
+      (sId, [rId]) <- runRight $ createXFTPChunk c spKey file [rcvKey] Nothing
+      runExceptT (uploadXFTPChunk c spKey sId chunkSpec >> when download (downloadXFTPChunk g c rpKey rId $ XFTPRcvChunkSpec (testPath "received_chunk1") sz digest)) `finally` closeXFTPClient c
   where
     sz :: Integral a => a
     sz = mb 4
