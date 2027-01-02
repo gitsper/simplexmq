@@ -12,6 +12,7 @@ module Simplex.Messaging.Agent.Lease.Protocol
     Epoch (..),
     noEpoch,
     reportMarker,
+    stateDoneMarker,
     grantPartSize,
     LeaseVersion,
     currentLeaseVersion,
@@ -82,11 +83,21 @@ data LeaseMsg
     -- connection and the epoch), which builds of the fork without it ignore (as with LMStateEnd): their parse failure of an
     -- unknown tag would leave the message of the device unacknowledged, and the lease fence closed, for good.
     LMReport {connId :: ByteString, epoch :: Epoch}
+  | -- | E9vf10c (E8, research/E8-check-E9vf10-forget.md): the end of what the sender knows of the leases, sent by its
+    -- client when the restored main device asked for it ("state?", with this ID) after the removal of a forgotten
+    -- device was committed, and after the sender forgot that device too. Only the answer to that request ends the
+    -- quarantine that the forget set again (an older LMStateEnd does not). Encoded as LMReport (stateDoneMarker), so
+    -- builds without it ignore it.
+    LMStateDone {askId :: Int64}
   deriving (Eq, Show)
 
 -- | The start of the ID in a request that is an LMReport: connection IDs are base64url, and none starts with a zero byte.
 reportMarker :: ByteString
 reportMarker = B.cons '\0' "D"
+
+-- | The start of the ID in a request that is an LMStateDone (E9vf10c).
+stateDoneMarker :: ByteString
+stateDoneMarker = B.cons '\0' "S"
 
 instance Encoding LeaseMsg where
   smpEncode = \case
@@ -97,6 +108,7 @@ instance Encoding LeaseMsg where
     LMConfirmed -> smpEncode 'K'
     LMStateEnd -> smpEncode ('R', B.empty)
     LMReport connId epoch -> smpEncode ('R', reportMarker <> smpEncode (connId, epoch))
+    LMStateDone askId -> smpEncode ('R', stateDoneMarker <> smpEncode askId)
   smpP =
     A.anyChar >>= \case
       'R' ->
@@ -105,7 +117,9 @@ instance Encoding LeaseMsg where
             then pure LMStateEnd
             else case B.stripPrefix reportMarker cId of
               Just report -> either fail (pure . uncurry LMReport) $ smpDecode report
-              Nothing -> pure $ LMReq cId
+              Nothing -> case B.stripPrefix stateDoneMarker cId of
+                Just done -> either fail (pure . LMStateDone) $ smpDecode done
+                Nothing -> pure $ LMReq cId
       'G' -> LMGrant <$> smpP <*> smpP <*> smpP <*> smpP <*> smpP <*> (unTail <$> smpP)
       'F' -> LMForced <$> smpP <*> smpP
       'X' -> pure LMRemoved

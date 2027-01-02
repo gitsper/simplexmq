@@ -121,6 +121,10 @@ module Simplex.Messaging.Agent
     getConnsGrantedTo,
     abandonConnections,
     connectionLeases,
+    restoredDeviceConnections,
+    askDevicesLeaseState,
+    sendDeviceLeaseState,
+    markDeviceRemovalsTold,
     getSentMsgIdsAfter,
     watchSentMsgs,
     releaseConnections,
@@ -779,7 +783,9 @@ takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 -- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
 forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
 forgetDeviceConnection c connId = withAgentEnv c $ do
-  withStore' c (`setDeviceConnForgotten` connId)
+  -- E9vf10c: a device that the restore quarantine waits for: its flags are cleared and the other devices wait again
+  -- (forgetRestoredDevice), in one transaction with the forget
+  withStore' c $ \db -> forgetRestoredDevice db connId >> setDeviceConnForgotten db connId
   -- E9vf4: the forget is the user's sign that the device is gone, so a notice that its router refused with AUTH
   -- counts as read now (authNoticeWaits in runSmpQueueMsgDelivery). Its delivery tries again at once, not after the
   -- slow retry interval: a forced takeover or a removal that waits for it ends.
@@ -816,6 +822,62 @@ abandonConnections c userId = withAgentEnv c . abandonConnections' c userId
 -- of it with the LEASE event; an event that it did not process (it was stopped) is lost, and it asks when it starts.
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` userId)
+
+-- | E9vf10b: after a restore of the database (R-RESTORE, restoreLeasesOnStart), the device connections of the user
+-- that the quarantine waits for: each device has to answer the agreement of new keys with what it knows of the leases,
+-- or the user forgets it (forgetDeviceConnection). Empty when the profile is not in the quarantine. The client asks
+-- (there is no event): to say which device the profile waits for, and that a device that is gone can be forgotten.
+restoredDeviceConnections :: AgentClient -> UserId -> AE [ConnId]
+restoredDeviceConnections c userId = withAgentEnv c $ withStore' c (`getUserDevicesRestoredWaiting` userId)
+
+-- | E9vf10c (E8, research/E8-check-E9vf10-forget.md): the client committed the removal of the forgotten device of
+-- this connection (it told the other devices, after the notice of the removal aged), or asks again (Nothing). The
+-- commit is recorded for that device only, and only when its forget made the others wait again (setDeviceRemovalCommitted;
+-- E8's re-check, 6 (i)). Then, unless another such removal is not committed yet (getUserStateAskHeld), each device
+-- connection that waits for its state (rcv_restored 3) without a request gets a new request ID; with again (when the
+-- client starts), those with a request get theirs again. The client sends it to that device after the "removed";
+-- only the LMStateDone with it ends the wait.
+askDevicesLeaseState :: AgentClient -> UserId -> Maybe ConnId -> Bool -> AE [(ConnId, Int64)]
+askDevicesLeaseState c userId removedConnId_ again = withAgentEnv c $ do
+  g <- asks random
+  withStore' c $ \db -> do
+    mapM_ (setDeviceRemovalCommitted db) removedConnId_
+    held <- getUserStateAskHeld db userId
+    if held
+      then pure []
+      else do
+        conns <- getDeviceConnsStateAsk db userId
+        fmap catMaybes . forM conns $ \(connId, ask_) -> case ask_ of
+          Nothing -> do
+            askId <- either (const 0) id . smpDecode <$> atomically (C.randomBytes 8 g)
+            setDeviceStateAsk db connId askId
+            pure $ Just (connId, askId)
+          Just askId
+            | again -> pure $ Just (connId, askId)
+            | otherwise -> pure Nothing
+
+-- | E9vf10c (E8's re-check 2, N1): the client committed the removals of the devices of these connections before the
+-- agent recorded commits (removal_told), and says so when it starts: their forgets do not hold the state requests.
+markDeviceRemovalsTold :: AgentClient -> [ConnId] -> AE ()
+markDeviceRemovalsTold c connIds = withAgentEnv c $ withStore' c (`setDeviceRemovalsTold` connIds)
+
+-- | E9vf10c: the client of this device answers the state request of its main device (the ID) after it forgot the
+-- devices that the main device removed (the connections to them here that are still there): what this device knows of
+-- the leases now, then LMStateDone with the ID. Only when the agent forgot each of them (E8's re-check, 2: the state
+-- is checked here, in the transaction that reads what is sent, not inferred from the order of the client's events);
+-- False, and nothing is sent, otherwise. A grant of such a device is accepted in a transaction that checks the forget
+-- (acceptGrant), so it is in this state or it is dropped.
+sendDeviceLeaseState :: AgentClient -> ConnId -> Int64 -> [ConnId] -> AE Bool
+sendDeviceLeaseState c deviceConnId askId removedConnIds = withAgentEnv c $ do
+  state_ <- withStore' c $ \db ->
+    ifM
+      (getDeviceConnsLeft db removedConnIds)
+      (Just <$> ((,) <$> getUserForcedEpochs db deviceConnId <*> deviceConnForgotten db deviceConnId))
+      (pure Nothing)
+  forM_ state_ $ \(forced, removed) ->
+    forM_ (map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMStateDone askId]) $
+      void . sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags . smpEncode . DMLease
+  pure $ isJust state_
 
 -- | The messages of the client (A_MSG) that the agent of this device took for the connection since the client began
 -- to watch it (watchSentMsgs), with a number after this one, in their order. A client that was stopped after
@@ -3444,6 +3506,14 @@ markStartSendsDirty _ = pure ()
 
 restoreLeasesOnStart :: AgentClient -> AM' ()
 restoreLeasesOnStart _ = pure ()
+
+-- no grants without the lease tables: leaseGrantMsgs stays empty
+deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
+deleteLeaseGrant _ _ _ = pure ()
+
+-- no connections to other devices: nothing was given to one
+reclaimGrants :: AgentClient -> ConnId -> AM ()
+reclaimGrants _ _ = pure ()
 #else
 -- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
 -- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
@@ -3465,7 +3535,7 @@ requestConnection' c userId connId = do
   -- of a message of this device there without the leases sent again. No connection has an empty ID.
   when (B.null connId) $ throwE $ CMD PROHIBITED "requestConnection: empty connection ID"
   -- and one that starts with reportMarker as LMReport (E9vf3b); no connection ID does
-  when (reportMarker `B.isPrefixOf` connId) $ throwE $ CMD PROHIBITED "requestConnection: bad connection ID"
+  when (reportMarker `B.isPrefixOf` connId || stateDoneMarker `B.isPrefixOf` connId) $ throwE $ CMD PROHIBITED "requestConnection: bad connection ID"
   -- the model's quarantine (E9f3b; E8, F11, Q1 (b)): a device whose router answered AUTH for a queue of a device does
   -- not ask for connections (Want, Request) while that device connection is there
   whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "requestConnection: a queue of a device connection is not at its router"
@@ -4433,8 +4503,9 @@ processLeaseMsg c deviceConn leaseMsg =
       -- (removed, or lost): its conversations are taken by force instead (the chat's takeForgotten), at an epoch above
       -- every notice that this device read, which notifies the other devices as any takeover does. A grant of the
       -- forgotten device can come from a chain whose forced takeover a device did not read (E9f3; E8, F22, Q2 (a)).
+      -- The forget is checked in the transaction that accepts (acceptGrant; E8, F23, and the re-check of E9vf10c, 1).
       -- Its notices of forced takeovers are still processed (LMForced below).
-      whenM ((&&) <$> notOtherUser connId <*> (not <$> withStore' c (`deviceConnForgotten` deviceConnId))) $
+      whenM (notOtherUser connId) $
         acceptGrant c userId deviceConnId connId epoch forcedEpoch (fromIntegral partNo) (fromIntegral parts) part
     LMForced {connId, epoch} ->
       -- also from a device that was removed: it may still run and have taken the connection
@@ -4457,7 +4528,11 @@ processLeaseMsg c deviceConn leaseMsg =
     -- again before it (deviceLeaseState; E9f3; E8, F18 and F19, (i)). Only from a device that the user confirmed: the
     -- lease messages of another one are ignored, so its state was not read.
     -- It also ends the quarantine after a restore for this device (R-RESTORE, E9vf10).
-    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False >> setDeviceRcvRestored db deviceConnId 0
+    -- Not the wait after the forget of a device (rcv_restored 3, E9vf10c): an LMStateEnd of the device can have been built
+    -- before it forgot that device.
+    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False >> setDeviceRcvRestoredEnd db deviceConnId
+    -- E9vf10c: the answer to the state request with this ID (askDevicesLeaseState) ends that wait; another ID does not
+    LMStateDone {askId} -> withStore' c $ \db -> clearDeviceStateAsk db deviceConnId askId
   where
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId
@@ -4740,8 +4815,14 @@ acceptGrant c userId deviceConnId connId epoch fe partNo parts part = do
       -- also what a notice of a forced takeover said before this device had the connection (for this user only)
       (knownEpoch, fs) <- liftIO $ getLeaseBounds db userId connId
       left <- liftIO $ userLeft db userId
+      -- not from a device that this device forgot (see LMGrant), checked here and not before: the forget (and the state
+      -- that sendDeviceLeaseState reads after it) commits before this transaction or after it (E8, F23; the re-check
+      -- of E9vf10c, 1), so a device that answers a state request after its forget has this grant in it, or drops it
+      forgotten <- liftIO $ deviceConnForgotten db deviceConnId
       let newer = fe > fs || (fe == fs && epoch > knownEpoch)
       accepted <- case smpDecode $ B.concat $ map snd ps of
+        -- dropped, as it was before it came here (not logged)
+        _ | forgotten -> pure False
         Right snapshot@ConnSnapshot {connId = connId'} | connId' == connId && newer && not left -> do
           ExceptT $ importConnSnapshot db userId snapshot
           liftIO $ setConnLease db connId ConnLease {holds = True, epoch, fe, fs = fe}

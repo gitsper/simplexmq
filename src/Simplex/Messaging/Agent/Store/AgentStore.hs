@@ -72,6 +72,8 @@ module Simplex.Messaging.Agent.Store.AgentStore
     devicesRcvAuth,
     getDeviceConns,
     getUserDeviceConns,
+    userDevicesRestoredWaiting,
+    devicesStateWait,
     getConnDeviceConns,
     deleteOrphanLeases,
     getDeletedConn,
@@ -372,7 +374,8 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getDevicesStateWait, getUserDevicesRestoredWaiting, setDeviceRcvLostUncommitted)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2690,7 +2693,7 @@ markDeviceRcvLost :: DB.Connection -> ConnId -> IO ()
 #if defined(dbPostgres)
 markDeviceRcvLost _ _ = pure ()
 #else
-markDeviceRcvLost db connId = setDeviceRcvLost db connId True
+markDeviceRcvLost = setDeviceRcvLostUncommitted
 #endif
 
 -- | A SEND of this leased connection may reach the router at a time that this device does not know (E9vf3b, R-REPORT:
@@ -2743,6 +2746,22 @@ getUserDeviceConns :: DB.Connection -> UserId -> IO [ConnId]
 getUserDeviceConns _ _ = pure []
 #else
 getUserDeviceConns = getUserDeviceConnIds
+#endif
+
+-- | E9vf10b: the device connections of this user that the quarantine after a restore waits for.
+userDevicesRestoredWaiting :: DB.Connection -> UserId -> IO [ConnId]
+#if defined(dbPostgres)
+userDevicesRestoredWaiting _ _ = pure []
+#else
+userDevicesRestoredWaiting = getUserDevicesRestoredWaiting
+#endif
+
+-- | E9vf10c: one of these device connections waits for the answer to a state request (leaseFenceOpen, before a send).
+devicesStateWait :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesStateWait _ _ = pure False
+#else
+devicesStateWait = getDevicesStateWait
 #endif
 
 -- | The connections to the other devices of the user of this connection.

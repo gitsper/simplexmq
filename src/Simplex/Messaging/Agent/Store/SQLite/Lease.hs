@@ -110,6 +110,19 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     getDeviceConnsRestoredResync,
     setDeviceRcvRestored,
     getUserDevicesRcvRestored,
+    getUserDevicesRestoredWaiting,
+    clearDeviceRestoredForgotten,
+    forgetRestoredDevice,
+    getDeviceConnsStateAsk,
+    setDeviceStateAsk,
+    setDeviceRemovalCommitted,
+    getUserStateAskHeld,
+    setDeviceRemovalsTold,
+    clearDeviceStateAsk,
+    setDeviceRcvRestoredEnd,
+    setDeviceRcvLostUncommitted,
+    getDevicesStateWait,
+    getDeviceConnsLeft,
   )
 where
 
@@ -161,7 +174,10 @@ schemaMigrations =
     ("l20261230_grant_parts_fe", l20261230_grant_parts_fe, Just down_l20261230_grant_parts_fe),
     ("l20270116_e9q3_request_counts", l20270116_e9q3_request_counts, Just down_l20270116_e9q3_request_counts),
     ("l20270117_e9vf3b_send_dirty", l20270117_e9vf3b_send_dirty, Just down_l20270117_e9vf3b_send_dirty),
-    ("l20270118_e9vf10_restore", l20270118_e9vf10_restore, Just down_l20270118_e9vf10_restore)
+    ("l20270118_e9vf10_restore", l20270118_e9vf10_restore, Just down_l20270118_e9vf10_restore),
+    ("l20270118_e9vf10b_state_ask", l20270118_e9vf10b_state_ask, Just down_l20270118_e9vf10b_state_ask),
+    ("l20270119_e9vf10b_forget_rearmed", l20270119_e9vf10b_forget_rearmed, Just down_l20270119_e9vf10b_forget_rearmed),
+    ("l20270119_e9vf10b_removal_told", l20270119_e9vf10b_removal_told, Just down_l20270119_e9vf10b_removal_told)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -408,6 +424,59 @@ CREATE TABLE lease_db_identity(
   db_id BLOB NOT NULL
 ) STRICT;
 ALTER TABLE device_conns ADD COLUMN rcv_restored INTEGER NOT NULL DEFAULT 0;
+|]
+
+-- | E9vf10c (E8, research/E8-check-E9vf10-forget.md). rcv_restored 3: the user forgot a device that the restore
+-- quarantine waited for, and this device waits for what the other device knows of the leases after it forgot that
+-- device too (LMStateDone with state_ask, the ID of the request that the client sent after the removal was committed).
+-- removal_committed: the removal of this forgotten device was committed (the other devices were told): a message of
+-- it that cannot be decrypted then is not a loss any more (E8, F22 (d): it is fenced for good).
+l20270118_e9vf10b_state_ask :: Query
+l20270118_e9vf10b_state_ask =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN state_ask INTEGER;
+ALTER TABLE device_conns ADD COLUMN removal_committed INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270118_e9vf10b_state_ask :: Query
+down_l20270118_e9vf10b_state_ask =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN removal_committed;
+ALTER TABLE device_conns DROP COLUMN state_ask;
+|]
+
+-- | E9vf10c (E8's re-check, 6 (i)): forget_rearmed, the forget of this device made the other devices wait for their
+-- state again (forgetRestoredDevice, or the restore for a device forgotten before the backup). Only the commit of such
+-- a removal clears the device's loss and ignores its later losses (setDeviceRemovalCommitted): the state requests that
+-- follow it cover what the device could still have done. Any other forgotten device stays fenced until it is gone
+-- (E8, F22 Q2).
+l20270119_e9vf10b_forget_rearmed :: Query
+l20270119_e9vf10b_forget_rearmed =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN forget_rearmed INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270119_e9vf10b_forget_rearmed :: Query
+down_l20270119_e9vf10b_forget_rearmed =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN forget_rearmed;
+|]
+
+-- | E9vf10c (E8's re-check 2, N1): removal_told, the client committed the removal of this forgotten device (it told the
+-- other devices), whether or not its forget made the others wait again. Set at every commit (setDeviceRemovalCommitted)
+-- and, for the removals committed before this column, when the client starts (setDeviceRemovalsTold). A forgotten
+-- device whose removal was told does not hold the state requests (getUserStateAskHeld), and a later restore does not
+-- count its forget as one that makes the others wait again: no commit of it is pending.
+l20270119_e9vf10b_removal_told :: Query
+l20270119_e9vf10b_removal_told =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN removal_told INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270119_e9vf10b_removal_told :: Query
+down_l20270119_e9vf10b_removal_told =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN removal_told;
 |]
 
 down_l20270118_e9vf10_restore :: Query
@@ -1432,6 +1501,11 @@ getLeaseUserIds db = map fromOnly <$> DB.query_ db "SELECT user_id FROM users WH
 -- | R-RESTORE: every confirmed device connection is in the quarantine after a restore (rcv_restored = 1), and a
 -- message of the device counts as lost (rcv_lost): the fence stays closed until the device sent what it knows of the
 -- leases again (LMStateEnd). Returns the device connections.
+-- A device that the user forgot (in the backup) does not count in the quarantine (getUserDevicesRcvRestored), and the
+-- restore sets no loss for it: the forget is the user's exit for it (as forgetRestoredDevice), and a loss that it had
+-- stays. When its removal was not committed, the forget counts as one that made the others wait again (forget_rearmed;
+-- E8's re-check, 6 (ii)): their LMStateEnd can predate their own forget of it, so they wait for the state request
+-- after its commit too (setDeviceRcvRestoredEnd).
 setRestoredDeviceConns :: DB.Connection -> IO [ConnId]
 setRestoredDeviceConns db = do
   connIds <-
@@ -1439,7 +1513,17 @@ setRestoredDeviceConns db = do
       <$> DB.query_
         db
         "SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id WHERE d.lease_version > 0 AND c.deleted = 0 AND c.deleted_at_wait_delivery IS NULL"
-  forM_ connIds $ \connId -> DB.execute db "UPDATE device_conns SET rcv_restored = 1, rcv_lost = 1 WHERE conn_id = ?" (Only connId)
+  forM_ connIds $ \connId ->
+    DB.execute
+      db
+      [sql|
+        UPDATE device_conns
+        SET rcv_restored = 1,
+          rcv_lost = CASE WHEN forgotten = 0 THEN 1 ELSE rcv_lost END,
+          forget_rearmed = CASE WHEN forgotten = 1 AND removal_told = 0 THEN 1 ELSE forget_rearmed END
+        WHERE conn_id = ?
+      |]
+      (Only connId)
   pure connIds
 
 -- | The device connections in the quarantine after a restore whose agreement of new keys was not started yet.
@@ -1465,3 +1549,157 @@ getUserDevicesRcvRestored db userId =
             (Only userId) ::
             IO [Only Int]
         )
+
+-- | E9vf10b: the device connections of the user that keep the quarantine after a restore (getUserDevicesRcvRestored):
+-- confirmed, not forgotten and not deleted, and the device did not answer the agreement of new keys with what it
+-- knows of the leases (LMStateEnd). For the client, to name the devices that it waits for.
+getUserDevicesRestoredWaiting :: DB.Connection -> UserId -> IO [ConnId]
+getUserDevicesRestoredWaiting db userId =
+  map fromOnly
+    <$> DB.query
+      db
+      [sql|
+        SELECT d.conn_id FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+        WHERE d.rcv_restored > 0 AND d.forgotten = 0 AND d.lease_version > 0 AND c.deleted = 0 AND c.user_id = ?
+        ORDER BY d.conn_id
+      |]
+      (Only userId)
+
+-- | E9vf10c: the user forgot a device that the quarantine after a restore waits for (rcv_restored > 0): the user's
+-- confirmation that it is off or wiped is the exit for it (LeaseX's QuarExit), so the loss that the restore set
+-- (rcv_lost) does not keep the fence closed any more. A loss of a device that is not in that quarantine stays.
+clearDeviceRestoredForgotten :: DB.Connection -> ConnId -> IO ()
+clearDeviceRestoredForgotten db connId = DB.execute db "UPDATE device_conns SET rcv_lost = 0, rcv_restored = 0 WHERE conn_id = ? AND rcv_restored > 0" (Only connId)
+
+-- | E9vf10c (E8, research/E8-check-E9vf10-forget.md): the user forgot a device that the restore quarantine waits for.
+-- Its flags of the restore are cleared (clearDeviceRestoredForgotten), and every other confirmed device connection of
+-- the user that is not forgotten waits again (rcv_restored 3, without rcv_lost: the commit of the removal waits for the
+-- full fence): the states that they sent before the forget may predate a grant that the forgotten device made, so the
+-- quarantine ends only with their answers to the request after the commit (LMStateDone). In one transaction with the
+-- forget. Nothing for a device that the quarantine does not wait for.
+forgetRestoredDevice :: DB.Connection -> ConnId -> IO ()
+forgetRestoredDevice db connId = do
+  waited <- not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_restored > 0" (Only connId) :: IO [Only Int])
+  when waited $ do
+    clearDeviceRestoredForgotten db connId
+    DB.execute db "UPDATE device_conns SET forget_rearmed = 1 WHERE conn_id = ?" (Only connId)
+    DB.execute
+      db
+      [sql|
+        UPDATE device_conns SET rcv_restored = 3, state_ask = NULL
+        WHERE conn_id != ? AND forgotten = 0 AND lease_version > 0
+          AND conn_id IN (
+            SELECT c.conn_id FROM connections c
+            WHERE c.deleted = 0 AND c.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+          )
+      |]
+      (connId, connId)
+
+-- | E9vf10c: the device connections of the user that wait for the answer to a state request (rcv_restored 3), with the
+-- ID of the request that was made (none yet: Nothing).
+getDeviceConnsStateAsk :: DB.Connection -> UserId -> IO [(ConnId, Maybe Int64)]
+getDeviceConnsStateAsk db userId =
+  DB.query
+    db
+    [sql|
+      SELECT d.conn_id, d.state_ask FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+      WHERE d.rcv_restored = 3 AND d.forgotten = 0 AND c.deleted = 0 AND c.user_id = ?
+      ORDER BY d.conn_id
+    |]
+    (Only userId)
+
+-- | E9vf10c: the ID of the state request that the client sends to the device now; only its answer counts.
+setDeviceStateAsk :: DB.Connection -> ConnId -> Int64 -> IO ()
+setDeviceStateAsk db connId askId = DB.execute db "UPDATE device_conns SET state_ask = ? WHERE conn_id = ? AND rcv_restored = 3" (askId, connId)
+
+-- | E9vf10c (E8's re-check, 6 (i)): the client committed the removal of this forgotten device (it told the other
+-- devices). Only when its forget made the other devices wait for their state again (forget_rearmed): its loss is
+-- cleared, and a message of it that cannot be decrypted is not a loss any more (setDeviceRcvLostUncommitted), as the
+-- state requests after the commit cover what it could still have done. Nothing for another device, and nothing for a
+-- device that no wait followed: a forgotten device that was lost stays fenced until it is gone (E8, F22 Q2).
+-- Every commit is recorded (removal_told; E8's re-check 2, N1).
+setDeviceRemovalCommitted :: DB.Connection -> ConnId -> IO ()
+setDeviceRemovalCommitted db connId = do
+  DB.execute db "UPDATE device_conns SET removal_told = 1 WHERE conn_id = ? AND forgotten = 1" (Only connId)
+  DB.execute db "UPDATE device_conns SET removal_committed = 1, rcv_lost = 0 WHERE conn_id = ? AND forgotten = 1 AND forget_rearmed = 1" (Only connId)
+
+-- | E9vf10c (E8's re-check 2, N1): the client says that it committed the removals of these forgotten devices (when it
+-- starts: those committed before removal_told existed). Only the record: their losses stay.
+setDeviceRemovalsTold :: DB.Connection -> [ConnId] -> IO ()
+setDeviceRemovalsTold db = mapM_ $ \connId -> DB.execute db "UPDATE device_conns SET removal_told = 1 WHERE conn_id = ? AND forgotten = 1" (Only connId)
+
+-- | E9vf10c: the user has a forgotten device whose forget made the others wait for their state again and whose removal
+-- was not committed (not deleted): the state requests wait for that commit, as an answer before it can predate the
+-- other device's forget of it.
+getUserStateAskHeld :: DB.Connection -> UserId -> IO Bool
+getUserStateAskHeld db userId =
+  not . null
+    <$> ( DB.query
+            db
+            [sql|
+              SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+              WHERE d.forgotten = 1 AND d.forget_rearmed = 1 AND d.removal_told = 0 AND c.deleted = 0 AND c.user_id = ?
+              LIMIT 1
+            |]
+            (Only userId) ::
+            IO [Only Int]
+        )
+
+-- | E9vf10c: the answer to the state request with this ID ends the wait for the device; another ID does nothing.
+clearDeviceStateAsk :: DB.Connection -> ConnId -> Int64 -> IO ()
+clearDeviceStateAsk db connId askId = DB.execute db "UPDATE device_conns SET rcv_restored = 0, state_ask = NULL WHERE conn_id = ? AND rcv_restored = 3 AND state_ask = ?" (connId, askId)
+
+-- | LMStateEnd ends the restore quarantine for the device (1, 2), not the wait after a forget (3, E9vf10c). While the
+-- user has a forgotten device whose forget made the others wait again and whose removal was not committed
+-- (getUserStateAskHeld: forgotten before the backup, E8's re-check, 6 (ii)), the device waits for the state request
+-- after that commit instead (3): this LMStateEnd can predate its forget of that device. The commit itself comes only
+-- after this (it waits for the fence of the devices, which the loss of this device closes).
+setDeviceRcvRestoredEnd :: DB.Connection -> ConnId -> IO ()
+setDeviceRcvRestoredEnd db connId =
+  DB.execute
+    db
+    [sql|
+      UPDATE device_conns
+      SET rcv_restored = CASE
+          WHEN EXISTS (
+            SELECT 1 FROM device_conns f JOIN connections fc ON fc.conn_id = f.conn_id
+            WHERE f.forgotten = 1 AND f.forget_rearmed = 1 AND f.removal_told = 0 AND fc.deleted = 0
+              AND fc.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
+          ) THEN 3
+          ELSE 0
+        END,
+        state_ask = NULL
+      WHERE conn_id = ? AND rcv_restored IN (1, 2)
+    |]
+    (connId, connId)
+
+-- | E9vf10c (E8's re-check, 4): one of these device connections waits for the answer to a state request (rcv_restored 3,
+-- not forgotten): the lease fence of a connection of the user is closed for sending (leaseFenceOpen), as LeaseX's
+-- quarantined device does not transmit. Not the fence of the devices: the commit of the removal waits for that one.
+getDevicesStateWait :: DB.Connection -> [ConnId] -> IO Bool
+getDevicesStateWait db = fmap or . mapM waits
+  where
+    waits connId = not . null <$> (DB.query db "SELECT 1 FROM device_conns WHERE conn_id = ? AND rcv_restored = 3 AND forgotten = 0" (Only connId) :: IO [Only Int])
+
+-- | E9vf10c (E8's re-check, 2): this device has forgotten each of these device connections, or they are deleted or gone:
+-- the state that it sends now is built after its forget of them (sendDeviceLeaseState). In the transaction that reads
+-- the state: a grant that the agent accepts from such a device commits before it (and is in the state) or is dropped
+-- (acceptGrant checks the forget in its own transaction).
+getDeviceConnsLeft :: DB.Connection -> [ConnId] -> IO Bool
+getDeviceConnsLeft db = fmap and . mapM left
+  where
+    left connId =
+      null
+        <$> ( DB.query
+                db
+                [sql|
+                  SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
+                  WHERE d.conn_id = ? AND d.forgotten = 0 AND c.deleted = 0
+                |]
+                (Only connId) ::
+                IO [Only Int]
+            )
+
+-- | E9vf10c: a message of the device was lost here, unless the removal of the forgotten device was committed.
+setDeviceRcvLostUncommitted :: DB.Connection -> ConnId -> IO ()
+setDeviceRcvLostUncommitted db connId = DB.execute db "UPDATE device_conns SET rcv_lost = 1 WHERE conn_id = ? AND removal_committed = 0" (Only connId)
