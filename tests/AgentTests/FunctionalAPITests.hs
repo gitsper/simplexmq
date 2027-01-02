@@ -7838,6 +7838,11 @@ testRestoredWaitingDevices we =
           unless (again20 == asked) $ expectationFailure $ "check 20: the requests given again at the start: " <> show again20 <> ", expected " <> show asked
           none20 <- runRight $ askDevicesLeaseState a1 1 Nothing False
           unless (null none20) $ expectationFailure $ "check 20: a request made again without the start: " <> show none20
+          -- check 23: an LMStateEnd of the second device after the commit (another resync) does not end the wait either
+          void $ runRight $ synchronizeRatchet a2 d21 PQSupportOn True
+          threadDelay 8000000
+          w23 <- runRight $ restoredDeviceConnections a1 1
+          unless (w23 == [d12]) $ expectationFailure $ "check 23: an LMStateEnd after the commit ended the wait: " <> show w23
           -- check 22 (E8's re-check, 2): the second device does not answer while its agent has not forgotten a connection
           -- that the client names as removed (here its connection to the first device, which it did not forget)
           answered22 <- runRight $ sendDeviceLeaseState a2 d21 askId [d21]
