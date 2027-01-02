@@ -9,9 +9,14 @@
 module XFTPClient where
 
 import Control.Concurrent (ThreadId, threadDelay)
+import Control.Concurrent.Async (race_)
+import Control.Exception (finally)
+import Control.Monad (unless)
+import qualified Data.ByteString.Char8 as B
 import Data.String (fromString)
 import Data.Time.Clock (getCurrentTime)
-import Network.Socket (ServiceName)
+import Network.Socket (ServiceName, close)
+import Network.Socket.ByteString (recv, sendAll)
 import SMPClient (serverBracket)
 import Simplex.FileTransfer.Client
 import Simplex.FileTransfer.Description
@@ -25,6 +30,7 @@ import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Crypto.File (CryptoFile)
 import Simplex.Messaging.Protocol (XFTPServer)
 import Simplex.Messaging.Transport (defaultSupportedParams)
+import Simplex.Messaging.Transport.Client (connectTCPClient)
 import Simplex.Messaging.Transport.HTTP2 (defaultHTTP2BufferSize, httpALPN)
 import Simplex.Messaging.Transport.HTTP2.Server (runHTTP2Server)
 import Simplex.Messaging.Transport.Server
@@ -147,6 +153,27 @@ withStallingXFTPServer action = do
     (const $ action requested closed)
   where
     XFTPServerConfig {xftpCredentials, transportConfig} = testXFTPServerConfig
+
+-- | A proxy on xftpTestPort2 to the server on xftpTestPort. It forwards the client's data slowly:
+-- at most a block per blockDelay, and no more after stallAfter bytes.
+withThrottlingProxy :: (HasCallStack, HasTestEnv) => Int -> Maybe Int -> IO a -> IO a
+withThrottlingProxy blockDelay stallAfter action =
+  serverBracket
+    ( \started -> runLocalTCPServer started xftpTestPort2 $ \conn -> do
+        srv <- connectTCPClient "localhost" xftpTestPort
+        (toServer conn srv 0 `race_` toClient srv conn) `finally` close srv
+    )
+    (pure ())
+    (const action)
+  where
+    toServer conn srv n
+      | maybe False (n >=) stallAfter = threadDelay maxBound
+      | otherwise = do
+          bs <- recv conn 16384
+          unless (B.null bs) $ sendAll srv bs >> threadDelay blockDelay >> toServer conn srv (n + B.length bs)
+    toClient srv conn = do
+      bs <- recv srv 16384
+      unless (B.null bs) $ sendAll conn bs >> toClient srv conn
 
 withXFTPServerThreadOn :: (HasCallStack, HasTestEnv) => (HasCallStack => ThreadId -> IO a) -> IO a
 withXFTPServerThreadOn = withXFTPServerCfg testXFTPServerConfig
