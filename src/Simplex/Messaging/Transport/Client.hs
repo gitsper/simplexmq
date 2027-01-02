@@ -9,6 +9,7 @@
 
 module Simplex.Messaging.Transport.Client
   ( runTransportClient,
+    connectTCPClient,
     runTLSTransportClient,
     smpClientHandshake,
     defaultSMPPort,

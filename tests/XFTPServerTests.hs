@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -11,7 +12,7 @@ module XFTPServerTests (xftpServerTests) where
 
 import AgentTests.FunctionalAPITests (runRight, runRight_)
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket)
+import Control.Exception (SomeException, bracket, finally)
 import Control.Monad
 import Control.Monad.Except
 import Control.Monad.IO.Unlift
@@ -36,7 +37,7 @@ import SMPClient (copyWebCredential, testCredentialCheckInterval, testWebCredent
 import ServerTests (logSize)
 import Simplex.FileTransfer.Client hiding (createXFTPChunk)
 import qualified Simplex.FileTransfer.Client as A
-import Simplex.FileTransfer.Description (kb)
+import Simplex.FileTransfer.Description (kb, mb)
 import Simplex.FileTransfer.Protocol (FileCmd (..), FileCommand (..), FileInfo (..), SFileParty (..), XFTPFileId, xftpBlockSize, xftpEncodeAuthTransmission)
 import Simplex.FileTransfer.Server.Env (AFStoreType, XFTPServerConfig (..))
 import Simplex.FileTransfer.Transport (XFTPClientHandshake (..), XFTPClientHello (..), XFTPErrorType (..), XFTPRcvChunkSpec (..), XFTPServerHandshake (..), receiveFile, pattern VersionXFTP)
@@ -79,6 +80,8 @@ xftpServerTests = do
       it "should time out receiving file chunk" $ \_ -> testReceiveFileTimeout
       it "should not allow uploading chunks after specified storage quota" testFileStorageQuota
       it "should release storage of interrupted uploads" testInterruptedUploadStorage
+      it "should upload file chunk for longer than request timeout while it makes progress" testSlowChunkUpload
+      it "should time out uploading file chunk that makes no progress" testStalledChunkUpload
       it "should store file records to log and restore them after server restart" testFileLog
       describe "XFTP basic auth" $ do
         --                                               allow FNEW | server auth | clnt auth | success
@@ -339,6 +342,40 @@ testInterruptedUploadStorage fsType = withXFTPServerConfigOn (updateXFTPCfg (cfg
     threadDelay 1000000
     listDirectory xftpServerFiles `shouldReturn` []
     testXFTPClient $ \c -> runRight_ $ forM_ (take 10 sIds) $ \sId -> uploadXFTPChunk c spKey sId chunkSpec
+
+testSlowChunkUpload :: HasTestEnv => AFStoreType -> Expectation
+testSlowChunkUpload fsType =
+  withXFTPServerConfigOn (updateXFTPCfg (cfgFS fsType) $ \c -> c {fileTimeout = 60000000}) $ \_ ->
+    -- 4mb at about 512kb/s take 8 seconds, the request timeout is 4 seconds
+    withThrottlingProxy 31250 Nothing $
+      uploadChunkViaProxy `shouldReturn` Right ()
+
+testStalledChunkUpload :: HasTestEnv => AFStoreType -> Expectation
+testStalledChunkUpload fsType =
+  withXFTPServerConfigOn (updateXFTPCfg (cfgFS fsType) $ \c -> c {fileTimeout = 60000000}) $ \_ ->
+    withThrottlingProxy 31250 (Just $ mb 1) $
+      timeout 30000000 uploadChunkViaProxy `shouldReturn` Just (Left PCEResponseTimeout)
+
+uploadChunkViaProxy :: HasTestEnv => IO (Either XFTPClientError ())
+uploadChunkViaProxy = do
+  ts <- getCurrentTime
+  getXFTPClient (1, testXFTPServer2, Nothing) cfg [] ts (\_ -> pure Nothing) (\_ -> pure ()) >>= \case
+    Left e -> error $ show e
+    Right c -> do
+      g <- C.newRandom
+      (sndKey, spKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+      (rcvKey, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+      B.writeFile testChunkPath =<< atomically (C.randomBytes sz g)
+      digest <- LC.sha256Hash <$> LB.readFile testChunkPath
+      let file = FileInfo {sndKey, size = sz, digest}
+          chunkSpec = XFTPChunkSpec {filePath = testChunkPath, chunkOffset = 0, chunkSize = sz}
+      (sId, _) <- runRight $ createXFTPChunk c spKey file [rcvKey] Nothing
+      runExceptT (uploadXFTPChunk c spKey sId chunkSpec) `finally` closeXFTPClient c
+  where
+    sz :: Integral a => a
+    sz = mb 4
+    nt = NetworkTimeout 2000000 2000000
+    cfg = testXFTPClientConfig {xftpNetworkConfig = defaultNetworkConfig {tcpConnectTimeout = nt, tcpTimeout = nt, tcpTimeoutPerKb = 0}}
 
 testFileLog :: HasTestEnv => AFStoreType -> Expectation
 testFileLog _ = do
