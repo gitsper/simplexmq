@@ -1003,6 +1003,7 @@ smpClientDisconnected c@AgentClient {active, smpClients, smpProxiedRelays} tSess
                   unless (null qs) $ void $ subscribeQueues c True qs
         runReaderT resubscribe env
 
+-- | Starts the worker that subscribes the pending subscriptions of the session, unless it runs or none are pending.
 resubscribeSMPSession :: AgentClient -> SMPTransportSession -> AM' ()
 resubscribeSMPSession c@AgentClient {smpSubWorkers, workerSeq} tSess = do
   ts <- liftIO getCurrentTime
@@ -2188,7 +2189,7 @@ data FenceCheck = FenceCheck
     fenceWindowOnly :: Bool
   }
 
--- before every attempt to send to the peer
+-- | Before every attempt to send to the peer.
 fenceSend :: FenceCheck
 fenceSend = FenceCheck {fencePing = True, fenceWaitRcv = True, fenceExcept = Nothing, fenceWindowOnly = False}
 
@@ -2197,11 +2198,11 @@ fenceSend = FenceCheck {fencePing = True, fenceWaitRcv = True, fenceExcept = Not
 fenceSubscribe :: FenceCheck
 fenceSubscribe = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = True}
 
--- before reading a message of a leased connection, in the thread that processes the messages
+-- | Before reading a message of a leased connection, in the thread that processes the messages.
 fenceReceive :: FenceCheck
 fenceReceive = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = False}
 
--- before giving a connection to the device that asked for it, in the thread that processes its request
+-- | Before giving a connection to the device that asked for it, in the thread that processes its request.
 fenceRelease :: ConnId -> FenceCheck
 fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, fenceExcept = Just deviceConnId, fenceWindowOnly = False}
 
@@ -2269,6 +2270,7 @@ userDevicesFenceOpen c userId except_ =
 setUserDevicesListWait :: AgentClient -> UserId -> Bool -> IO ()
 setUserDevicesListWait c userId wait = atomically $ modifyTVar' (leaseListWait c) $ if wait then S.insert userId else S.delete userId
 
+-- | Whether the client of the user waits for the list of the devices (setUserDevicesListWait).
 userDevicesListWait :: AgentClient -> UserId -> IO Bool
 userDevicesListWait c userId = S.member userId <$> readTVarIO (leaseListWait c)
 

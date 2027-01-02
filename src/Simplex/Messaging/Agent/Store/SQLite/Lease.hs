@@ -49,7 +49,6 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     userLeft,
     setConnGrantedTo,
     getGrantedTo,
-    sndMsgPending,
     sndNoticeState,
     getSndPendingNotice,
     getUndeliveredMsgIdsWith,
@@ -925,14 +924,6 @@ getDeviceConnGone db connId =
             (Only connId) ::
             IO [Only Int]
         )
-
--- | The message is not delivered yet, and did not fail: the router did not accept it.
--- For a notice of the lease protocol to a device (LMForced, LMRemoved) the delivery ends only when the router
--- accepted it or refused it for good because the device deleted its queue, or with the connection: it does not
--- expire (E9f3, leaseNotice in runSmpQueueMsgDelivery).
-sndMsgPending :: DB.Connection -> ConnId -> Int64 -> IO Bool
-sndMsgPending db connId internalId =
-  not . null <$> (DB.query db "SELECT 1 FROM snd_message_deliveries WHERE conn_id = ? AND internal_id = ? AND failed = 0 LIMIT 1" (connId, internalId) :: IO [Only Int])
 
 -- | The delivery of a notice of the lease protocol: Nothing when there is none (the router accepted the notice, or
 -- refused it because the queue is deleted, or the connection is deleted), Just False while it waits, Just True

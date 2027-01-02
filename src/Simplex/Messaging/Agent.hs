@@ -771,6 +771,7 @@ requestConnection c userId = withAgentEnv c . requestConnection' c userId
 -- comes when it ends).
 takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
 takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
+{-# INLINE takeConnectionForced #-}
 
 -- | The device of this connection was removed from the profile, by this device or by another one: it is not asked
 -- for connections and gets none (its requests are ignored), but its connection stays until it says that it left,
@@ -788,14 +789,14 @@ forgetDeviceConnection c connId = withAgentEnv c $ do
         TM.lookup (qAddress sq) (smpDeliveryWorkers c) >>= mapM_ (\(_, retryLock) -> tryPutTMVar retryLock ())
     _ -> pure ()
 
--- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
--- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
--- fenced).
 -- | This device removes the device of this connection from the profile (or forgets it): the removal goes as a lease
 -- message, so that its agent processes it before it acknowledges it, whatever its client does (E8, #199 comment 513).
 sendDeviceRemoved :: AgentClient -> ConnId -> AE ()
 sendDeviceRemoved c deviceConnId = withAgentEnv c . void $ sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags $ smpEncode $ DMLease LMRemoved
 
+-- | The device of the user left the profile (abandonConnections sets it), or is a device of the profile again (False):
+-- a device that left accepts no grants (E8, #199 comment 511: a holder without connections to the devices cannot be
+-- fenced).
 setLeaseUserLeft :: AgentClient -> UserId -> Bool -> AE ()
 setLeaseUserLeft c userId left = withAgentEnv c $ withStore' c $ \db -> setUserLeft db userId left
 
@@ -827,7 +828,6 @@ getSentMsgIdsAfter c connId afterId = withAgentEnv c $ withStore' c $ \db -> get
 -- forgotten first), or stops (False).
 watchSentMsgs :: AgentClient -> ConnId -> Bool -> AE ()
 watchSentMsgs c connId watch = withAgentEnv c $ withStore' c $ \db -> watchSndTaken db connId watch
-{-# INLINE takeConnectionForced #-}
 
 -- | Gives the connections that this device holds to another device of the user that did not ask for them
 -- (R-SLEEP, R-BG, R-QUIT: the device stops and gives its conversations to the main device).
