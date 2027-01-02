@@ -20,17 +20,22 @@ module Simplex.Messaging.Transport.HTTP2.Client
     attachHTTP2Client,
     closeHTTP2Client,
     sendRequest,
+    sendRequestWithProgress,
     sendRequestDirect,
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async
 import Control.Exception (Handler (..), IOException, SomeAsyncException, SomeException)
 import qualified Control.Exception as E
 import Control.Monad
 import Data.Functor (($>))
+import Data.Int (Int64)
 import Data.Time (UTCTime, getCurrentTime)
+import Data.Word (Word64)
 import qualified Data.X509 as X
 import qualified Data.X509.CertificateStore as XS
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.HPACK (BufferSize)
 import Network.HTTP2.Client (ClientConfig (..), Request, Response)
 import qualified Network.HTTP2.Client as H
@@ -187,11 +192,28 @@ closeHTTP2Client :: HTTP2Client -> IO ()
 closeHTTP2Client = mapM_ uninterruptibleCancel . action
 
 sendRequest :: HTTP2Client -> Request -> Maybe Int -> IO (Either HTTP2ClientError HTTP2Response)
-sendRequest HTTP2Client {client_ = HClient {config, reqQ}} req reqTimeout_ = do
+sendRequest c req = sendRequest_ c req timeout
+
+-- | The timeout is counted from the last time written to the TVar (getMonotonicTimeNSec),
+-- so the request fails only when it made no progress for the timeout.
+sendRequestWithProgress :: HTTP2Client -> Request -> TVar Word64 -> Maybe Int -> IO (Either HTTP2ClientError HTTP2Response)
+sendRequestWithProgress c req progressAt = sendRequest_ c req (progressTimeout progressAt)
+
+sendRequest_ :: HTTP2Client -> Request -> (Int -> IO HTTP2Response -> IO (Maybe HTTP2Response)) -> Maybe Int -> IO (Either HTTP2ClientError HTTP2Response)
+sendRequest_ HTTP2Client {client_ = HClient {config, reqQ}} req waitResp reqTimeout_ = do
   resp <- newEmptyTMVarIO
   atomically $ writeTBQueue reqQ (req, resp)
   let reqTimeout = http2RequestTimeout config reqTimeout_
-  maybe (Left HCResponseTimeout) Right <$> (reqTimeout `timeout` atomically (takeTMVar resp))
+  maybe (Left HCResponseTimeout) Right <$> (reqTimeout `waitResp` atomically (takeTMVar resp))
+
+progressTimeout :: TVar Word64 -> Int -> IO a -> IO (Maybe a)
+progressTimeout progressAt t a = either (const Nothing) Just <$> race expired a
+  where
+    expired = do
+      ts <- readTVarIO progressAt
+      now <- getMonotonicTimeNSec
+      let left = fromIntegral t - fromIntegral (now - ts) `div` 1000 :: Int64
+      when (left > 0) $ threadDelay (fromIntegral left) >> expired
 
 -- | this function should not be used until HTTP2 is thread safe, use sendRequest
 sendRequestDirect :: HTTP2Client -> Request -> Maybe Int -> IO (Either HTTP2ClientError HTTP2Response)

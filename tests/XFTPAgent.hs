@@ -33,7 +33,7 @@ import Simplex.FileTransfer.Description (FileChunk (..), FileDescription (..), F
 import Simplex.FileTransfer.Protocol (FileParty (..), GrantedStorageTime (..))
 import Simplex.FileTransfer.Server.Env (AFStoreType, XFTPServerConfig (..), defaultFileExpiration)
 import Simplex.FileTransfer.Server.Store (STMFileStore)
-import Simplex.FileTransfer.Transport (XFTPErrorType (AUTH))
+import Simplex.FileTransfer.Transport (XFTPErrorType (AUTH, FILE_IO))
 import Simplex.FileTransfer.Types (FileErrorType (NO_FILE), RcvFileId, SndFileId)
 import Simplex.Messaging.Agent (AgentClient, testProtocolServer, xftpDeleteRcvFile, xftpDeleteSndFileInternal, xftpDeleteSndFileRemote, xftpPrepareReceiveFile, xftpPrepareSendFile, xftpReceiveFile, xftpSendDescription, xftpStartReceiveFile, xftpStartSendFile, xftpStartWorkers)
 import qualified Simplex.Messaging.Agent as XA
@@ -42,7 +42,7 @@ import Simplex.Messaging.Agent.Env.SQLite (AgentConfig, xftpCfg)
 import qualified Simplex.Messaging.Agent.Env.SQLite as AEnv
 import Simplex.Messaging.Agent.Protocol hiding (SFDONE)
 import qualified Simplex.Messaging.Agent.Protocol as A
-import Simplex.Messaging.Agent.Stats (AgentXFTPServerStats (downloadAttempts, uploadAttempts))
+import Simplex.Messaging.Agent.Stats (AgentXFTPServerStats (downloadAttempts, uploadAttempts, uploads))
 import Simplex.Messaging.Agent.Store.Common (withTransaction)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Messaging.Agent.Store.Interface (closeDBStore)
@@ -94,6 +94,8 @@ xftpAgentTests =
       it "should resume sending file after restart" $ \_ -> testXFTPAgentSendRestore
       it "should give the descriptions of a complete upload again until it is deleted" $ withXFTPServer testXFTPAgentSendDoneAgain
       it "should cleanup snd prefix path after permanent error" $ \_ -> testXFTPAgentSendCleanup
+      it "should retry uploading chunk once after server file error" $ \_ -> testXFTPAgentSendRetryFileIO
+      it "should report repeated server file error when uploading chunk" $ \_ -> testXFTPAgentSendFileIOError
       it "should delete sent file on server" testXFTPAgentDelete
       it "should resume deleting file after restart" $ \_ -> testXFTPAgentDeleteRestore
       -- TODO when server is fixed to correctly send AUTH error, this test has to be modified to expect AUTH error
@@ -119,6 +121,7 @@ xftpAgentTests =
         testXFTPAgentSuspendAfter $ \sndr -> XA.disconnectAgentClient sndr >> XA.resumeAgentClient sndr
       it "should not access database when suspending while database is suspended" $ \_ -> testXFTPAgentSuspendDatabaseSuspended
       it "should not wait for database when suspending" $ \_ -> testXFTPAgentSuspendDatabaseBusy
+      it "should report error for unfinished file removed by TTL cleanup" $ \_ -> testXFTPAgentSendExpired
       it "should not wait for file removed by TTL cleanup while agent is suspending" $ \_ -> testXFTPAgentSuspendExpiredFile
       it "should not wait for file resumed at worker start" $ \_ -> testXFTPAgentSuspendResumedFile
       it "should stop uploads when sending network is suspended while agent is suspending" testXFTPAgentSuspendSndNetworkSuspended
@@ -750,6 +753,56 @@ testXFTPAgentSendCleanup = withGlobalLogging logCfgNoLogs $ do
   doesDirectoryExist prefixPath `shouldReturn` False
   doesFileExist encPath `shouldReturn` False
 
+-- server answers FILE_IO to the upload while its files folder is read-only,
+-- as it does to a repeated upload of a chunk while an earlier upload is stalled
+testXFTPAgentSendRetryFileIO :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendRetryFileIO = withGlobalLogging logCfgNoLogs $ do
+  filePath <- createRandomFile_ (kb 128 :: Integer) "testfile"
+  withXFTPServerThreadOn $ \_ -> withReadOnlyServerFiles $ \restorePerms ->
+    withAgent 1 agentCfg {AEnv.xftpStalledUploadDelay = 3000000} initAgentServers testDB $ \sndr -> do
+      sfId <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath) 1
+      -- the first upload fails with FILE_IO, the retry starts after xftpStalledUploadDelay
+      timeout 10000000 (atomically $ uploadAttemptsCount sndr >>= checkSTM . (>= 1)) `shouldReturn` Just ()
+      threadDelay 1000000
+      restorePerms
+      timeout 30000000 (waitSndFileDone sndr sfId) `shouldReturn` Just ()
+      -- the file has several chunks: exactly one attempt failed and was retried
+      atomically ((-) <$> uploadAttemptsCount sndr <*> uploadsCount sndr) `shouldReturn` 1
+
+testXFTPAgentSendFileIOError :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendFileIOError = withGlobalLogging logCfgNoLogs $ do
+  filePath <- createRandomFile_ (kb 128 :: Integer) "testfile"
+  withXFTPServerThreadOn $ \_ -> withReadOnlyServerFiles $ \_ ->
+    withAgent 1 agentCfg {AEnv.xftpStalledUploadDelay = 1000000} initAgentServers testDB $ \sndr -> do
+      sfId <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath) 1
+      timeout 30000000 (sfGet sndr) >>= \case
+        Just ("", sfId', SFERR (XFTP srv FILE_IO)) -> do
+          sfId' `shouldBe` sfId
+          srv `shouldBe` testXFTPServerStr
+        r -> expectationFailure $ "unexpected event " <> show r
+      atomically (uploadAttemptsCount sndr) `shouldReturn` 2
+
+withReadOnlyServerFiles :: HasTestEnv => (IO () -> IO ()) -> IO ()
+withReadOnlyServerFiles action = do
+  perms <- getPermissions xftpServerFiles
+  setPermissions xftpServerFiles perms {writable = False}
+  let restorePerms = setPermissions xftpServerFiles perms
+      probe = xftpServerFiles </> ".probe"
+  writeBlocked <- (writeFile probe "" >> removeFile probe >> pure False) `catchAny` \_ -> pure True
+  if writeBlocked
+    then action restorePerms `finally` restorePerms
+    else restorePerms >> pendingWith "root may write to a read-only directory"
+
+uploadAttemptsCount :: AgentClient -> STM Int
+uploadAttemptsCount c = readTVar (xftpServersStats c) >>= fmap sum . mapM (readTVar . uploadAttempts) . M.elems
+
+uploadsCount :: AgentClient -> STM Int
+uploadsCount c = readTVar (xftpServersStats c) >>= fmap sum . mapM (readTVar . uploads) . M.elems
+
 testXFTPAgentSuspendSending :: (HasCallStack, HasTestEnv) => AFStoreType -> IO ()
 testXFTPAgentSuspendSending = withXFTPServer $ do
   filePath <- createRandomFile
@@ -844,6 +897,31 @@ testXFTPAgentSuspendDatabaseBusy = withGlobalLogging logCfgNoLogs $
       timeout 1000000 (XA.suspendAgent sndr 500000) `shouldReturn` Just ()
       timeout 5000000 (atomically $ readTVar (XA.sndNetworkOp sndr) >>= checkSTM . opSuspended) `shouldReturn` Just ()
     shouldSuspend sndr sfId
+
+testXFTPAgentSendExpired :: (HasCallStack, HasTestEnv) => IO ()
+testXFTPAgentSendExpired = withGlobalLogging logCfgNoLogs $ do
+  filePath1 <- createRandomFile_ (kb 128 :: Integer) "testfile1"
+  filePath2 <- createRandomFile_ (kb 128 :: Integer) "testfile2"
+  -- file 1 is sent, file 2 is not sent as the server is down
+  sfId2 <- withAgent 1 agentCfg initAgentServers testDB $ \sndr -> do
+    withXFTPServerThreadOn $ \_ -> do
+      sfId1 <- runRight $ do
+        xftpStartWorkers sndr (Just senderFiles)
+        xftpSendFile sndr 1 (CF.plain filePath1) 1
+      timeout 30000000 (waitSndFileDone sndr sfId1) `shouldReturn` Just ()
+    sfId2 <- runRight $ xftpSendFile sndr 1 (CF.plain filePath2) 1
+    threadDelay 1000000
+    pure sfId2
+  threadDelay 1000000
+  -- workers ignore expired files, so only cleanup can report the error
+  let cfg = agentCfg {AEnv.initialCleanupDelay = 1000000, AEnv.cleanupInterval = 1000000, AEnv.sndFilesTTL = 1}
+  withAgent 2 cfg initAgentServers testDB $ \sndr -> do
+    runRight_ $ xftpStartWorkers sndr (Just senderFiles)
+    timeout 10000000 (sfGet sndr) >>= \case
+      Just ("", sfId', SFERR e) -> (sfId', e) `shouldBe` (sfId2, FILE NO_FILE)
+      r -> expectationFailure $ "unexpected event " <> show r
+    -- completed file 1 is removed without error
+    timeout 3000000 (sfGet sndr) `shouldReturn` Nothing
 
 testXFTPAgentSuspendExpiredFile :: (HasCallStack, HasTestEnv) => IO ()
 testXFTPAgentSuspendExpiredFile = withGlobalLogging logCfgNoLogs $ do

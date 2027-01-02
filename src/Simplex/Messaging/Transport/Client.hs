@@ -10,6 +10,7 @@
 module Simplex.Messaging.Transport.Client
   ( runTransportClient,
     runTransportClientSock,
+    connectTCPClient,
     runTLSTransportClient,
     setSocketUserTimeout,
     abortSocket,
