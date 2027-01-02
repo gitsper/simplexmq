@@ -7781,7 +7781,7 @@ testRestoredWaitingDevices we =
       -- check 3: it stays so while the third device is offline, and the profile is in the quarantine
       threadDelay 3000000
       w3 <- runRight $ restoredDeviceConnections a1 1
-      unless (w3 == [d13]) $ expectationFailure $ "check 3: the devices waited for while the third device is offline: " <> show w3 <> ", expected " <> show [d13]
+      unless (w3 == [d13]) $ expectationFailure $ "check 3: the devices waited for while the third device is offline: " <> show w3 <> ", expected " <> show ([d13] :: [ConnId])
       q3 <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
       unless q3 $ expectationFailure "check 3: the quarantine ended while the third device is offline"
       case we of
