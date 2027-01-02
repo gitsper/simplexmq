@@ -118,6 +118,8 @@ module Simplex.Messaging.Agent.Client
     fenceSend,
     fenceReceive,
     fenceRelease,
+    fenceGrant,
+    leaseGrantFenceOpen,
     leaseFenceOpen,
     leaseFenceOpenAt,
     leaseSendDeadline,
@@ -2203,9 +2205,20 @@ fenceSubscribe = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcep
 fenceReceive :: FenceCheck
 fenceReceive = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = False}
 
--- | Before giving a connection to the device that asked for it, in the thread that processes its request.
+-- | While the client processes a message of the device connection (userDevicesFenceOpen with it): what was received
+-- is not waited for, and that device connection is not checked.
 fenceRelease :: ConnId -> FenceCheck
 fenceRelease deviceConnId = FenceCheck {fencePing = True, fenceWaitRcv = False, fenceExcept = Just deviceConnId, fenceWindowOnly = False}
+
+-- | E9vf11 (E8's check of b49d, fix (c)): under the locks of a grant, only the window of the full check (fenceSend)
+-- that the caller made before it took them, with no device connection excepted: a grant is made only after all that
+-- was received from the devices was processed, the request's own queue included (its request acknowledged, and what
+-- came after it processed), as the model's FenceOK at ProcessG "req". Before, a grant was made in the thread that
+-- processes the messages (fenceRelease): a notice of a forced takeover that was received and waited in msgQ, or that
+-- came after the request on the same queue, was not seen, and the device gave a connection that another device had
+-- taken, with its ratchet (b49d).
+fenceGrant :: FenceCheck
+fenceGrant = FenceCheck {fencePing = False, fenceWaitRcv = False, fenceExcept = Nothing, fenceWindowOnly = True}
 
 -- | A device that holds connections may send to the peers, subscribe and read their queues, and give the
 -- connections away only while it knows that no other device took them by force. It knows that while
@@ -2221,6 +2234,19 @@ leaseFenceOpen c chk connId =
     Just deviceConnIds
       | null deviceConnIds || connId `elem` deviceConnIds -> pure True
       | otherwise -> stateWaitClosed c chk deviceConnIds >>= \closed -> if closed then pure False else deviceFenceOpen c chk deviceConnIds
+    Nothing -> pure False
+
+-- | E9vf11: the full check before a grant, out of the thread that processes the messages and before the locks
+-- (retryGrant, releaseConnections'): as leaseFenceOpen with fenceSend (it waits for the acknowledgement of every device
+-- message and for all that was received to be processed, with no device connection excepted, and it opens the window
+-- that fenceGrant checks under the locks), without the wait for a state request (stateWaitClosed): that closes sends
+-- only, and grants were not closed by it before.
+leaseGrantFenceOpen :: AgentClient -> ConnId -> AM' Bool
+leaseGrantFenceOpen c connId =
+  leaseConnDeviceConns c connId >>= \case
+    Just deviceConnIds
+      | null deviceConnIds || connId `elem` deviceConnIds -> pure True
+      | otherwise -> deviceFenceOpen c fenceSend deviceConnIds
     Nothing -> pure False
 
 -- | As leaseFenceOpen, with the time when the fence was found open (E9vf3): the send-by time of a SEND starts there.

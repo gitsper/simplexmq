@@ -618,6 +618,8 @@ functionalAPITests ps = do
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
     it "should not take a connection by force on a device that left the profile" $ withSmpServer ps testForcedTakeoverLeft
     it "should not grant on a request queued before a start ahead of the notices read after it, without park data (lease, b48)" $ withSmpServer ps testLeaseStaleRequestB48
+    it "should not grant on a request while a notice of a forced takeover waits to be processed (lease, E9vf11)" $ withSmpServer ps testLeaseGrantFenceMsgQ
+    it "should not grant on a request with a notice of a forced takeover behind it on the same queue (lease, E9vf11)" $ withSmpServer ps testLeaseGrantFenceSameQueue
     it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False GBForce
     it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True GBForce
     it "should get a connection back when asked for while its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False GBRequest
@@ -8408,6 +8410,116 @@ testLeaseStaleRequestB48 =
               when rc2 $ expectationFailure "check 4: the second device has a ratchet of the connection"
               -- check 5: the third device and the peer still exchange messages both ways
               staleExchange a3 ev3 bId b evb aId "check 5"
+
+-- | E9vf11 (E8's check of b49d, fix (c)), the form with the notice in msgQ: the second device (the old holder) holds
+-- the connection and is away; the third device asks for it (its request goes to the first and the second device), and
+-- then the first device takes it by force (its notice goes to the second and the third device). The second device comes
+-- back and subscribes the connection to the third device first, in the same batch as the connection to the first
+-- device: the request comes into msgQ ahead of the notice. It must not give the connection on that request: its grant
+-- waits until the request is acknowledged and all that was received is processed, and the notice forces it away first.
+-- (The order in msgQ is the order of the batch, the order of the connections given to subscribeConnections: not checked
+-- here.)
+testLeaseGrantFenceMsgQ :: HasTestEnv => IO ()
+testLeaseGrantFenceMsgQ =
+  withAgent 1 aCfgE initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 aCfgE initAgentServers testDB3
+      withAgent 4 aCfgE initAgentServers staleDB4 $ \a3 -> do
+        (aId, bId, d21, d23) <- runRight $ do
+          (aId', bId') <- makeConnection a1 b
+          (d1', d2') <- makeConnection a1 a2
+          (d31', d3') <- makeConnection a1 a3
+          (d32', d23') <- makeConnection a2 a3
+          confirmDevices a1 d2' a2 d1'
+          confirmDevices a1 d3' a3 d31'
+          confirmDevices a2 d23' a3 d32'
+          exchangeGreetings a1 bId' b aId'
+          pure (aId', bId', d1', d23')
+        withStaleEvents a1 $ \ev1 -> withStaleEvents a2 $ \ev2 -> withStaleEvents b $ \_ -> withStaleEvents a3 $ \_ -> do
+          runRight_ $ requestConnection a2 1 bId
+          waitStaleEvt "setup: the first device did not give the connection" ev1 $ staleLease bId False
+          waitStaleEvt "setup: the second device did not get the connection" ev2 $ staleLease bId True
+        disposeAgentClient a2
+        withStaleEvents a1 $ \ev1 -> withStaleEvents b $ \evb -> withStaleEvents a3 $ \ev3 -> do
+          -- the request of the third device waits at the router of the second device, ahead of the notice
+          runRight_ $ requestConnection a3 1 bId
+          threadDelay 2000000
+          True <- runRight $ takeConnectionForced a1 1 bId
+          waitStaleEvt "setup: the first device did not take the connection" ev1 $ staleLease bId True
+          waitStaleEvt "setup: the first device did not agree the keys" ev1 $ ratchetSyncP' bId RSOk
+          waitStaleEvt "setup: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
+          withAgent 3 aCfgE initAgentServers testDB3 $ \a2' -> withStaleEvents a2' $ \ev2 ->
+            withStaleDiag [("first device", a1), ("second device", a2'), ("third device", a3)] $ do
+              _ <- runRight $ subscribeConnections a2' [d23, d21, bId]
+              threadDelay 10000000
+              log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
+              -- check 1: the first device holds, the others do not
+              hs <- forM [a1, a2', a3] (`authHeld` bId)
+              unless (hs == [True, False, False]) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
+              -- check 2: the second device gave nothing on the request and was forced away by the notice
+              when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
+              unless (LLForcedAway `elem` log2) $ expectationFailure $ "check 2: the second device was not forced away: " <> show log2
+              -- check 3: no grant reached the third device
+              log3 <- map logEvent <$> withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+              when (LLAccepted `elem` log3 || LLRejected `elem` log3) $ expectationFailure $ "check 3: the third device got a grant: " <> show log3
+              evs3 <- readTVarIO ev3
+              when (any (staleLease bId True) evs3) $ expectationFailure "check 3: the third device said it holds"
+              -- check 4: the second device's client was not told that it holds after the start
+              evs2 <- readTVarIO ev2
+              when (any (staleLease bId True) evs2) $ expectationFailure "check 4: the second device said it holds after its start"
+              -- check 5: the first device and the peer still exchange messages both ways
+              staleExchange a1 ev1 bId b evb aId "check 5"
+
+-- | E9vf11 (E8's check of b49d, fix (c)), the form with the notice behind the request on the same queue ("ask, then
+-- force"): the second device holds the connection and is away; the first device asks for it, gets no answer, and takes
+-- it by force. The second device comes back with the request and the notice in that order on the queue from the first
+-- device. It must not give the connection on the request: its grant waits until the request is acknowledged and what
+-- the router delivers after it is processed, and the notice forces it away first. Before, it gave the connection in
+-- the thread that processes the request, the first device refused the grant of the old chain, and the ratchet of the
+-- second device was lost.
+testLeaseGrantFenceSameQueue :: HasTestEnv => IO ()
+testLeaseGrantFenceSameQueue =
+  withAgent 1 aCfgE initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 aCfgE initAgentServers testDB3
+      (aId, bId) <- runRight $ do
+        (aId', bId') <- makeConnection a1 b
+        (d1', d2') <- makeConnection a1 a2
+        confirmDevices a1 d2' a2 d1'
+        exchangeGreetings a1 bId' b aId'
+        pure (aId', bId')
+      withStaleEvents a1 $ \ev1 -> withStaleEvents a2 $ \ev2 -> withStaleEvents b $ \_ -> do
+        runRight_ $ requestConnection a2 1 bId
+        waitStaleEvt "setup: the first device did not give the connection" ev1 $ staleLease bId False
+        waitStaleEvt "setup: the second device did not get the connection" ev2 $ staleLease bId True
+      disposeAgentClient a2
+      withStaleEvents a1 $ \ev1 -> withStaleEvents b $ \evb -> do
+        -- ask, get no answer, force: the request waits at the router of the second device, ahead of the notice
+        runRight_ $ requestConnection a1 1 bId
+        threadDelay 2000000
+        True <- runRight $ takeConnectionForced a1 1 bId
+        waitStaleEvt "setup: the first device did not take the connection" ev1 $ staleLease bId True
+        waitStaleEvt "setup: the first device did not agree the keys" ev1 $ ratchetSyncP' bId RSOk
+        waitStaleEvt "setup: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
+        withAgent 3 aCfgE initAgentServers testDB3 $ \a2' -> withStaleEvents a2' $ \ev2 ->
+          withStaleDiag [("first device", a1), ("second device", a2')] $ do
+            runRight_ $ subscribeAllConnections a2' False Nothing
+            threadDelay 10000000
+            log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
+            -- check 1: the first device holds, the second does not
+            hs <- forM [a1, a2'] (`authHeld` bId)
+            unless (hs == [True, False]) $ expectationFailure $ "check 1: holders (first, second): " <> show hs
+            -- check 2: the second device gave nothing on the request and was forced away by the notice
+            when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
+            unless (LLForcedAway `elem` log2) $ expectationFailure $ "check 2: the second device was not forced away: " <> show log2
+            -- check 3: the first device refused no grant of the old chain
+            log1 <- map logEvent <$> withTransaction (store $ agentEnv a1) (`getLeaseLog` bId)
+            when (LLRejected `elem` log1) $ expectationFailure $ "check 3: the first device refused a grant: " <> show log1
+            -- check 4: the second device's client was not told that it holds after the start
+            evs2 <- readTVarIO ev2
+            when (any (staleLease bId True) evs2) $ expectationFailure "check 4: the second device said it holds after its start"
+            -- check 5: the first device and the peer still exchange messages both ways
+            staleExchange a1 ev1 bId b evb aId "check 5"
 
 staleDB4 :: HasTestEnv => FilePath
 staleDB4 = testPath "smp-agent4-stale.test.protocol.db"

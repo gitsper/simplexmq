@@ -4442,7 +4442,9 @@ resumeLeaseGrants' c = do
 -- As a grant for a request: under the lock of the connection to the device, the lock of each connection inside it.
 -- Only to a device that the user confirmed, and only the connections of its user.
 releaseConnections' :: AgentClient -> ConnId -> [ConnId] -> AM [ConnId]
-releaseConnections' c deviceConnId connIds =
+releaseConnections' c deviceConnId connIds0 = do
+  -- E9vf11: the full fence before the locks (leaseGrantFenceOpen; grantConnection checks its window under them)
+  connIds <- lift $ filterM (leaseGrantFenceOpen c) (filter (/= deviceConnId) connIds0)
   withConnLock c deviceConnId "releaseConnections" $
     withStore c (`getConn` deviceConnId) >>= \(SomeConn _ deviceConn) -> do
       let ConnData {userId} = toConnData deviceConn
@@ -4492,12 +4494,15 @@ processLeaseMsg c deviceConn leaseMsg =
           Nothing -> Nothing <$ keepLeaseRequest c userId deviceConnId connId
           u -> pure u
         when (connUser_ == Just userId) $ do
-          granted <- grantConnection c deviceConnId connId
-          -- Also when this request did not give the connection now: a grant to this device that was made when this
-          -- request was processed before, and was not put into the delivery queue then (the processing failed after
-          -- the grant was written), is sent now. A grant that is queued is not queued again (sendLeaseGrants).
+          -- A grant to this device that was made when this request was processed before, and was not put into the
+          -- delivery queue then (the processing failed after the grant was written), is sent now. A grant that is
+          -- queued is not queued again (sendLeaseGrants).
           sendLeaseGrants c deviceConn
-          unless granted $ retryGrant c deviceConnId connId
+          -- E9vf11 (E8's check of b49d, fix (c)): the grant is not made here, in the thread that processes the
+          -- messages, but by retryGrant, after this request is acknowledged and all that was received from the
+          -- devices is processed (the full fence, leaseGrantFenceOpen): a notice of a forced takeover that waits in
+          -- msgQ, or that the router delivers after this request on the same queue, is read first.
+          retryGrant c deviceConnId connId
     LMGrant {connId, epoch, forcedEpoch, partNo, parts, part} ->
       -- A grant does not replace a connection of another user. And not from a device that this device forgot
       -- (removed, or lost): its conversations are taken by force instead (the chat's takeForgotten), at an epoch above
@@ -4624,12 +4629,24 @@ retryGrant c deviceConnId connId = do
       let loop :: UTCTime -> AM' ()
           loop retryEnd = do
             liftIO $ threadDelay 100000
-            r <- tryAllErrors' $ withConnLock c deviceConnId "retryGrant" $
-              ifM ((/= Just retryKey) . M.lookup connId <$> readTVarIO (leaseAsked c)) (pure True) $
-                ifM (not <$> withStore' c (`getConnHolds` connId)) (not . M.member connId <$> readTVarIO (leaseWanted c)) $ do
-                  granted <- grantConnection c deviceConnId connId
-                  when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
-                  pure granted
+            let asked = (== Just retryKey) . M.lookup connId <$> readTVarIO (leaseAsked c)
+                held = withStore' c (`getConnHolds` connId)
+                notWanted = not . M.member connId <$> readTVarIO (leaseWanted c)
+            r <- tryAllErrors' $
+              ifM (not <$> asked) (pure True) $
+                ifM (not <$> held) notWanted $
+                  -- E9vf11: the full fence before the locks, with no device connection excepted
+                  -- (leaseGrantFenceOpen: it waits for the acknowledgement of the request and for all that was
+                  -- received to be processed); grantConnection checks its window under them. The request and the
+                  -- holding are checked again under the lock: a message of the device that asked, processed meanwhile,
+                  -- drops the request (processLeaseMsg)
+                  ifM (not <$> lift (leaseGrantFenceOpen c connId)) (False <$ logGrantFenceClosed) $
+                    withConnLock c deviceConnId "retryGrant" $
+                      ifM (not <$> asked) (pure True) $
+                        ifM (not <$> held) notWanted $ do
+                          granted <- grantConnection c deviceConnId connId
+                          when granted $ withStore c (`getConn` deviceConnId) >>= \(SomeConn _ conn) -> sendLeaseGrants c conn
+                          pure granted
             case r of
               Right False -> do
                 now <- liftIO getCurrentTime
@@ -4639,6 +4656,12 @@ retryGrant c deviceConnId connId = do
                       _ -> retryEnd
                 when (now < retryEnd') $ loop retryEnd'
               _ -> pure ()
+          -- as grantConnection records a refusal (a closed fence before the locks is not seen there)
+          logGrantFenceClosed :: AM ()
+          logGrantFenceClosed = do
+            fenceWhy <- readTVarIO (leaseFenceWhy c)
+            withStore' c $ \db -> getConnLease db connId >>= \ConnLease {holds, epoch = Epoch n0 _} ->
+              when holds $ createLeaseLog db connId (LLRefused $ "fence (" <> fenceWhy <> ")") (Epoch n0 "")
       loop (addUTCTime leaseRequestKept retryStart) `E.finally` atomically (modifyTVar' (leaseAsked c) $ M.update (\r -> if r == retryKey then Nothing else Just r) connId)
 
 -- | A request for a connection that this device has no record of. A device gets its connections with grants, so
@@ -4685,9 +4708,9 @@ leaseWantedFor = 10
 -- The new epoch, the grant with the snapshot and the loss of the ratchet are one transaction.
 grantConnection :: AgentClient -> ConnId -> ConnId -> AM Bool
 grantConnection c deviceConnId connId = withConnLock c connId "grantConnection" $ do
-  -- R-FENCE: a holder gives a connection away only while the fence is open.
-  -- The request is not acknowledged yet, so a message that follows it from the same device is not seen here.
-  fenceOpen' <- lift $ leaseFenceOpen c (fenceRelease deviceConnId) connId
+  -- R-FENCE: a holder gives a connection away only while the fence is open: under the locks, the window of the full
+  -- check that the caller made before it took them (E9vf11, fenceGrant; retryGrant, releaseConnections')
+  fenceOpen' <- lift $ leaseFenceOpen c fenceGrant connId
   kept' <- S.member connId <$> readTVarIO (leaseKept c)
   -- A device that asked for the connection and got it has not sent yet: the chat learns of the connection after
   -- the subscription, and the request of another device that waited for the lock of the connection in that time
