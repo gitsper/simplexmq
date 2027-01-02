@@ -155,9 +155,10 @@ import Simplex.Messaging.Agent.Client (fenceSend, leaseFenceOpen)
 import Simplex.Messaging.Agent.Store.AgentStore (markDeviceRcvLost)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch, reportMarker)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getPendingSndMsgs, getDevicesRcvLost, getUserDevicesRcvRestored, getUserForcedEpochs, markLeaseStoreRestored, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), connHasRatchet, LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getPendingSndMsgs, getDevicesRcvLost, getUserDevicesRcvRestored, getUserForcedEpochs, markLeaseStoreRestored, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
 import Simplex.Messaging.Agent.Store.SQLite.Snapshot (ConnSnapshot (ConnSnapshot), SnapTable (SnapTable), exportConnSnapshot)
 import Database.SQLite.Simple (Only (..))
+import Data.String (fromString)
 import Simplex.Messaging.Transport.Client (abortSocket, leasedSendEnd, leasedSendStart, newLeasedSends, setSocketUserTimeout)
 import System.IO.Error (isResourceVanishedError)
 #endif
@@ -616,6 +617,7 @@ functionalAPITests ps = do
     it "should not end a forced takeover while the client waits for the list of the devices" $ withSmpServer ps $ testForcedTakeoverWaits forcedListWait
     it "should not take by force a connection that the device does not have" $ withSmpServer ps testForcedTakeoverNotHad
     it "should not take a connection by force on a device that left the profile" $ withSmpServer ps testForcedTakeoverLeft
+    it "should not grant on a request queued before a start ahead of the notices read after it, without park data (lease, b48)" $ withSmpServer ps testLeaseStaleRequestB48
     it "should get a connection back when its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False GBForce
     it "should not end a forced takeover before a device that is offline got a grant whose last part was tried" $ withSmpServer ps $ testForcedGrantQueued 690 True GBForce
     it "should get a connection back when asked for while its grant waits behind the full queue of a device that is offline" $ withSmpServer ps $ testForcedGrantQueued 2000 False GBRequest
@@ -8344,6 +8346,117 @@ authHeld c connId = (\ConnLease {holds} -> holds) <$> withTransaction (store $ a
 
 authUntilEvt :: AgentClient -> (ATransmission -> Bool) -> IO ()
 authUntilEvt c p = pGet c >>= \evt -> unless (p evt) (authUntilEvt c p)
+
+-- | b49d's stale request race in the lease layer alone (the b48 copy of testLeaseStaleRequestAfterStart of the E9vf8
+-- line, without park code). Three devices of one user and the peer; the second and the third device are connected.
+-- The second device (the old holder) holds the connection and is away; the user forgets it on the first device, which
+-- takes the connection by force; the peer sends nothing to the old generation. The third device asks (its request goes
+-- to the first and the second device) and gets the connection from the first one. Then the second device comes back
+-- with the request of the third device in its queue, ahead of anything that tells it of the takeover: does its grant on
+-- that request lose a message, leave the connection stuck, or leave a device without agreed keys?
+testLeaseStaleRequestB48 :: HasTestEnv => IO ()
+testLeaseStaleRequestB48 =
+  withAgent 1 aCfgE initAgentServers testDB $ \a1 ->
+    withAgent 2 agentCfg initAgentServers testDB2 $ \b -> do
+      a2 <- getSMPAgentClient' 3 aCfgE initAgentServers testDB3
+      withAgent 4 aCfgE initAgentServers staleDB4 $ \a3 -> do
+        (aId, bId, d2) <- runRight $ do
+          (aId', bId') <- makeConnection a1 b
+          (d1', d2') <- makeConnection a1 a2
+          (d31', d3') <- makeConnection a1 a3
+          (d32', d23') <- makeConnection a2 a3
+          confirmDevices a1 d2' a2 d1'
+          confirmDevices a1 d3' a3 d31'
+          confirmDevices a2 d23' a3 d32'
+          exchangeGreetings a1 bId' b aId'
+          pure (aId', bId', d2')
+        withStaleEvents a1 $ \ev1 -> withStaleEvents a2 $ \ev2 -> withStaleEvents b $ \_ -> withStaleEvents a3 $ \_ -> do
+          runRight_ $ requestConnection a2 1 bId
+          waitStaleEvt "setup: the first device did not give the connection" ev1 $ staleLease bId False
+          waitStaleEvt "setup: the second device did not get the connection" ev2 $ staleLease bId True
+        disposeAgentClient a2
+        withStaleEvents a1 $ \ev1 -> withStaleEvents b $ \evb -> withStaleEvents a3 $ \ev3 -> do
+          runRight_ $ forgetDeviceConnection a1 d2
+          True <- runRight $ takeConnectionForced a1 1 bId
+          waitStaleEvt "setup: the first device did not take the connection" ev1 $ staleLease bId True
+          waitStaleEvt "setup: the first device did not agree the keys" ev1 $ ratchetSyncP' bId RSOk
+          waitStaleEvt "setup: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
+          runRight_ $ requestConnection a3 1 bId
+          waitStaleEvt "setup: the first device did not give the connection" ev1 $ staleLease bId False
+          waitStaleEvt "setup: the third device did not get the connection" ev3 $ staleLease bId True
+          staleExchange a3 ev3 bId b evb aId "setup"
+          withAgent 3 aCfgE initAgentServers testDB3 $ \a2' -> withStaleEvents a2' $ \ev2 ->
+            withStaleDiag [("first device", a1), ("second device", a2'), ("third device", a3)] $ do
+              runRight_ $ subscribeAllConnections a2' False Nothing
+              threadDelay 10000000
+              log2 <- withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
+              putStrLn $ "DIAG stale request (b48): the second device's lease log after its start: " <> show (map logEvent log2)
+              -- check 1: the third device holds, the others do not
+              hs <- forM [a1, a2', a3] (`authHeld` bId)
+              unless (hs == [False, False, True]) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
+              -- check 2: the third device took one grant (the first device's); a grant of the old chain was refused
+              log3 <- withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
+              let accepted = length $ filter (== LLAccepted) $ map logEvent log3
+              unless (accepted == 1) $ expectationFailure $ "check 2: the third device accepted " <> show accepted <> " grants: " <> show (map logEvent log3)
+              -- check 3: the second device's client was not told that it holds the connection after the start
+              evs2 <- readTVarIO ev2
+              when (any (staleLease bId True) evs2) $ expectationFailure "check 3: the second device said it holds after its start"
+              -- check 4: nothing of the second device waits to be sent on the connection, and it has no ratchet to send with
+              pending2 <- withTransaction (store $ agentEnv a2') (`getPendingSndMsgs` bId)
+              unless (null pending2) $ expectationFailure $ "check 4: the second device has messages waiting: " <> show (length pending2)
+              rc2 <- withTransaction (store $ agentEnv a2') (`connHasRatchet` bId)
+              when rc2 $ expectationFailure "check 4: the second device has a ratchet of the connection"
+              -- check 5: the third device and the peer still exchange messages both ways
+              staleExchange a3 ev3 bId b evb aId "check 5"
+
+staleDB4 :: HasTestEnv => FilePath
+staleDB4 = testPath "smp-agent4-stale.test.protocol.db"
+
+withStaleEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+withStaleEvents c action = do
+  ev <- newTVarIO ([] :: [ATransmission])
+  withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+
+waitStaleEvt :: String -> TVar [ATransmission] -> (ATransmission -> Bool) -> IO ()
+waitStaleEvt check ev p =
+  timeout 60_000000 (atomically $ readTVar ev >>= checkSTM . any p) >>= \case
+    Just () -> pure ()
+    Nothing -> readTVarIO ev >>= \ts -> expectationFailure $ check <> " in 60 seconds; events: " <> show ts
+
+staleLease :: ConnId -> Bool -> ATransmission -> Bool
+staleLease conn h = \case
+  ("", c, AEvt SAEConn (LEASE h')) -> c == conn && h' == h
+  _ -> False
+
+staleExchange :: AgentClient -> TVar [ATransmission] -> ConnId -> AgentClient -> TVar [ATransmission] -> ConnId -> String -> IO ()
+staleExchange a ev connId b evb peerConnId check = do
+  (mId, _) <- runRight $ A.sendMessage a connId PQEncOn SMP.noMsgFlags "from the holder"
+  waitStaleEvt (check <> ": the holder did not send") ev $ \case ("", c, AEvt SAEConn (A.SENT m _)) -> c == connId && m == mId; _ -> False
+  waitStaleEvt (check <> ": the peer did not get it") evb $ \case ("", c, AEvt SAEConn (Msg' _ _ "from the holder")) -> c == peerConnId; _ -> False
+  _ <- runRight $ A.sendMessage b peerConnId PQEncOn SMP.noMsgFlags "from the peer"
+  waitStaleEvt (check <> ": the holder did not get the peer's message") ev $ \case ("", c, AEvt SAEConn (MSG _ _ "from the peer")) -> c == connId; _ -> False
+
+-- | On a failure, the lease state of each agent (every table whose name starts with lease_, conn_leases and
+-- device_conns; blobs over 40 bytes by their length), then the failure again.
+withStaleDiag :: [(String, AgentClient)] -> IO a -> IO a
+withStaleDiag agents action = action `catchAny` \e -> do
+  forM_ agents $ \(name, c) -> do
+    dump <- tryAny $ withTransaction (store $ agentEnv c) staleDiagDump
+    putStrLn $ "LEASEDIAG " <> name <> ":\n" <> either (\e' -> "  (no dump: " <> show e' <> ")") id dump
+  throwIO e
+
+staleDiagDump :: DB.Connection -> IO String
+staleDiagDump db = do
+  tables <- map fromOnly <$> (DB.query_ db "SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'lease_%' OR name IN ('conn_leases', 'device_conns')) AND name NOT LIKE 'lease_migrations%' ORDER BY name" :: IO [Only T.Text])
+  ts <- forM tables $ \t -> do
+    cols <- map fromOnly <$> (DB.query_ db (fromString $ "SELECT name FROM pragma_table_info('" <> T.unpack t <> "')") :: IO [Only T.Text])
+    let cell col = "quote(CASE WHEN typeof(" <> col <> ") = 'blob' AND length(" <> col <> ") > 40 THEN 'blob:' || length(" <> col <> ") ELSE " <> col <> " END)"
+        expr = T.intercalate " || ' | ' || " $ map cell cols
+        select q = map fromOnly <$> (DB.query_ db (fromString $ T.unpack q) :: IO [Only T.Text])
+    rows <- (reverse <$> select ("SELECT " <> expr <> " FROM " <> t <> " ORDER BY rowid DESC LIMIT 40")) `catchAny` \_ -> select ("SELECT " <> expr <> " FROM " <> t <> " LIMIT 40")
+    pure $ "  " <> T.unpack t <> " (" <> T.unpack (T.intercalate ", " cols) <> "):\n" <> concatMap (\r -> "    " <> T.unpack r <> "\n") rows
+  pending <- DB.query_ db "SELECT hex(conn_id), count(*) FROM snd_message_deliveries GROUP BY conn_id" :: IO [(T.Text, Int)]
+  pure $ concat ts <> "  snd_message_deliveries per connection: " <> show pending <> "\n"
 
 #endif
 testSendMessagesB2 :: HasTestEnv => IO ()
