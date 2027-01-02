@@ -123,6 +123,7 @@ module Simplex.Messaging.Agent.Client
     leaseSendDeadline,
     leaseSendLate,
     userDevicesFenceOpen,
+    userDevicesFenceOpenForget,
     setUserDevicesListWait,
     userDevicesListWait,
     clearFenceWindows,
@@ -2259,6 +2260,22 @@ userDevicesFenceOpen c userId except_ =
       | null deviceConnIds -> pure True
       | otherwise -> deviceFenceOpen c (maybe fenceSend fenceRelease except_) deviceConnIds
     Nothing -> pure False
+
+-- | E9vf10c: the fence of the devices of the user for the client's forget of this device connection: as
+-- userDevicesFenceOpen (before a send), without the device connection when the quarantine after a restore waits for
+-- it (rcv_restored > 0). Its loss was set by the restore, not by a message of it, and the user's confirmation that it
+-- is gone is the exit (LeaseX's QuarExit); without this, the forget that ends the quarantine would be refused by the
+-- fence that the quarantine closed. The other devices count as before. A store error closes it.
+userDevicesFenceOpenForget :: AgentClient -> UserId -> ConnId -> AM' Bool
+userDevicesFenceOpenForget c userId deviceConnId =
+  leaseUserDeviceConns c userId >>= \case
+    Nothing -> pure False
+    Just deviceConnIds ->
+      either (const Nothing) Just <$> runExceptT (withStore' c (`userDevicesRestoredWaiting` userId)) >>= \case
+        Nothing -> pure False
+        Just restored -> do
+          let conns = if deviceConnId `elem` restored then filter (/= deviceConnId) deviceConnIds else deviceConnIds
+          if null conns then pure True else deviceFenceOpen c fenceSend conns
 
 -- | The client of the user does not know every device of the user now (E9m; E8, F19): a message of a device that
 -- could not be decrypted can have been the message of its main device that a device was added, and the client waits

@@ -779,7 +779,8 @@ takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 -- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
 forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
 forgetDeviceConnection c connId = withAgentEnv c $ do
-  withStore' c (`setDeviceConnForgotten` connId)
+  -- E9vf10c: the order matters for the restore quarantine: the loss that the restore set is cleared only with the forget
+  withStore' c $ \db -> clearDeviceRestoredForgotten db connId >> setDeviceConnForgotten db connId
   -- E9vf4: the forget is the user's sign that the device is gone, so a notice that its router refused with AUTH
   -- counts as read now (authNoticeWaits in runSmpQueueMsgDelivery). Its delivery tries again at once, not after the
   -- slow retry interval: a forced takeover or a removal that waits for it ends.

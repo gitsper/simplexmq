@@ -150,6 +150,7 @@ import Simplex.Messaging.Agent.Store.Entity (DBEntityId' (..))
 import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSubAction (NSANtf, NSASMP), NtfSubNTFAction (NSACreate), NtfSubSMPAction (NSASmpKey), newNtfSubscription)
 #else
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
+import Simplex.Messaging.Agent.Client (userDevicesFenceOpenForget)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch, reportMarker)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getPendingSndMsgs, getDevicesRcvLost, getUserDevicesRcvRestored, getUserForcedEpochs, markLeaseStoreRestored, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
@@ -7792,11 +7793,20 @@ testRestoredWaitingDevices we =
             waitWaited "check 4: the list did not empty when the third device answered" a1 []
             checkQuarantineEnded a1
         WaitedForgotten -> do
+          -- check 6 (E9vf10c): the fence for the forget of the third device is open without it (the client's forget
+          -- is allowed), while the fence of the devices is closed by its quarantine
+          waitFence "check 6: the fence for the forget of the third device did not open" $ runReaderT (userDevicesFenceOpenForget a1 1 d13) (agentEnv a1)
+          open6 <- runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
+          when open6 $ expectationFailure "check 6: the fence of the devices is open while the third device is in the quarantine"
           runRight_ $ forgetDeviceConnection a1 d13
           -- check 4: the user forgot the third device: no device is waited for
           w4 <- runRight $ restoredDeviceConnections a1 1
           unless (null w4) $ expectationFailure $ "check 4: the list after the user forgot the third device: " <> show w4
           checkQuarantineEnded a1
+          -- check 7 (E9vf10c): the forget cleared the loss that the restore set, and the fence of the devices opens
+          lost7 <- withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d13])
+          when lost7 $ expectationFailure "check 7: the forgotten device still counts as lost"
+          waitFence "check 7: the fence of the devices did not open after the forget" $ runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
@@ -7814,6 +7824,13 @@ testRestoredWaitingDevices we =
         loop = do
           w <- runRight $ restoredDeviceConnections c 1
           unless (w == expected) $ threadDelay 200000 >> loop
+    waitFence :: String -> IO Bool -> IO ()
+    waitFence check action =
+      timeout 30_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> expectationFailure $ check <> " in 30 seconds"
+      where
+        loop = action >>= \isOpen -> unless isOpen $ threadDelay 200000 >> loop
     -- check 5: the list and the quarantine agree: it ended with the list
     checkQuarantineEnded :: AgentClient -> IO ()
     checkQuarantineEnded c = do

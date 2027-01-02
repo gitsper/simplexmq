@@ -72,6 +72,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     devicesRcvAuth,
     getDeviceConns,
     getUserDeviceConns,
+    userDevicesRestoredWaiting,
     getConnDeviceConns,
     deleteOrphanLeases,
     getDeletedConn,
@@ -372,6 +373,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getUserDevicesRestoredWaiting)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth, setDeviceRcvLost)
 #endif
 
@@ -2743,6 +2745,14 @@ getUserDeviceConns :: DB.Connection -> UserId -> IO [ConnId]
 getUserDeviceConns _ _ = pure []
 #else
 getUserDeviceConns = getUserDeviceConnIds
+#endif
+
+-- | E9vf10b: the device connections of this user that the quarantine after a restore waits for.
+userDevicesRestoredWaiting :: DB.Connection -> UserId -> IO [ConnId]
+#if defined(dbPostgres)
+userDevicesRestoredWaiting _ _ = pure []
+#else
+userDevicesRestoredWaiting = getUserDevicesRestoredWaiting
 #endif
 
 -- | The connections to the other devices of the user of this connection.

@@ -112,6 +112,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDeviceRcvRestored,
     getUserDevicesRcvRestored,
     getUserDevicesRestoredWaiting,
+    clearDeviceRestoredForgotten,
   )
 where
 
@@ -1490,3 +1491,9 @@ getUserDevicesRestoredWaiting db userId =
         ORDER BY d.conn_id
       |]
       (Only userId)
+
+-- | E9vf10c: the user forgot a device that the quarantine after a restore waits for (rcv_restored > 0): the user's
+-- confirmation that it is off or wiped is the exit for it (LeaseX's QuarExit), so the loss that the restore set
+-- (rcv_lost) does not keep the fence closed any more. A loss of a device that is not in that quarantine stays.
+clearDeviceRestoredForgotten :: DB.Connection -> ConnId -> IO ()
+clearDeviceRestoredForgotten db connId = DB.execute db "UPDATE device_conns SET rcv_lost = 0, rcv_restored = 0 WHERE conn_id = ? AND rcv_restored > 0" (Only connId)
