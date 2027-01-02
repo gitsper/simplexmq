@@ -436,6 +436,10 @@ data AgentClient = AgentClient
     -- For tests only, off by default (E9vf7b): the next subscription of this connection after it came to this device
     -- (subscribeIfHeld) waits this long (microseconds) before its full fence check and the lock of the connection.
     leaseTestHeldDelay :: TVar (Maybe (ConnId, Int)),
+    -- For tests only, off by default (E9vf11): when set, the number of requests for each connection that were
+    -- processed while this device held it (processLeaseMsg), so a test can tell the order in which it read a request
+    -- and a notice of a forced takeover.
+    leaseTestReqsHeld :: TVar (Maybe (Map ConnId Int)),
     -- The number of SENDs on leased connections that the SMP client dropped because their fence check was older than
     -- δ (E9vf3, fenceSendDeadline); the delivery checked the fence again and tried again.
     leaseSendsLate :: TVar Int,
@@ -663,6 +667,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
   leaseTestSendDelay <- newTVarIO Nothing
   leaseTestSubDelay <- newTVarIO Nothing
   leaseTestHeldDelay <- newTVarIO Nothing
+  leaseTestReqsHeld <- newTVarIO Nothing
   leaseSendsLate <- newTVarIO 0
   leaseSendsDirty <- newTVarIO S.empty
   leaseTestAnswerDelay <- newTVarIO Nothing
@@ -737,6 +742,7 @@ newAgentClient clientId InitialAgentServers {smp, ntf, xftp, entitlements, netCf
         leaseTestSendDelay,
         leaseTestSubDelay,
         leaseTestHeldDelay,
+        leaseTestReqsHeld,
         leaseSendsLate,
         leaseSendsDirty,
         leaseTestAnswerDelay,

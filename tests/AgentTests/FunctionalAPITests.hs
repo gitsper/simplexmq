@@ -8394,8 +8394,8 @@ testLeaseStaleRequestB48 =
               log2 <- withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
               putStrLn $ "DIAG stale request (b48): the second device's lease log after its start: " <> show (map logEvent log2)
               -- check 1: the third device holds, the others do not
-              hs <- forM [a1, a2', a3] (`authHeld` bId)
-              unless (hs == [False, False, True]) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
+              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`authHeld` bId)
+              unless (hs == ([False, False, True] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
               -- check 2: the third device took one grant (the first device's); a grant of the old chain was refused
               log3 <- withTransaction (store $ agentEnv a3) (`getLeaseLog` bId)
               let accepted = length $ filter (== LLAccepted) $ map logEvent log3
@@ -8450,12 +8450,18 @@ testLeaseGrantFenceMsgQ =
           waitStaleEvt "setup: the peer did not agree the keys" evb $ ratchetSyncP' aId RSOk
           withAgent 3 aCfgE initAgentServers testDB3 $ \a2' -> withStaleEvents a2' $ \ev2 ->
             withStaleDiag [("first device", a1), ("second device", a2'), ("third device", a3)] $ do
+              atomically $ writeTVar (leaseTestReqsHeld a2') (Just M.empty)
               _ <- runRight $ subscribeConnections a2' [d23, d21, bId]
               threadDelay 10000000
+              -- the setup's order (E8, research/E8-check-b49d.md, 7.4): the second device read the request while it
+              -- still held the connection, so the request came ahead of the notice. Without it the checks below pass
+              -- also without the fix.
+              reqsHeld <- maybe 0 (M.findWithDefault 0 bId) <$> readTVarIO (leaseTestReqsHeld a2')
+              when (reqsHeld < 1) $ expectationFailure "setup: order: the second device read the notice before the request"
               log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
               -- check 1: the first device holds, the others do not
-              hs <- forM [a1, a2', a3] (`authHeld` bId)
-              unless (hs == [True, False, False]) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
+              hs <- forM ([a1, a2', a3] :: [AgentClient]) (`authHeld` bId)
+              unless (hs == ([True, False, False] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second, third): " <> show hs
               -- check 2: the second device gave nothing on the request and was forced away by the notice
               when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
               unless (LLForcedAway `elem` log2) $ expectationFailure $ "check 2: the second device was not forced away: " <> show log2
@@ -8507,8 +8513,8 @@ testLeaseGrantFenceSameQueue =
             threadDelay 10000000
             log2 <- map logEvent <$> withTransaction (store $ agentEnv a2') (`getLeaseLog` bId)
             -- check 1: the first device holds, the second does not
-            hs <- forM [a1, a2'] (`authHeld` bId)
-            unless (hs == [True, False]) $ expectationFailure $ "check 1: holders (first, second): " <> show hs
+            hs <- forM ([a1, a2'] :: [AgentClient]) (`authHeld` bId)
+            unless (hs == ([True, False] :: [Bool])) $ expectationFailure $ "check 1: holders (first, second): " <> show hs
             -- check 2: the second device gave nothing on the request and was forced away by the notice
             when (LLGranted `elem` log2) $ expectationFailure $ "check 2: the second device granted: " <> show log2
             unless (LLForcedAway `elem` log2) $ expectationFailure $ "check 2: the second device was not forced away: " <> show log2

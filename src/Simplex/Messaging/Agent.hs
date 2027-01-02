@@ -4498,6 +4498,10 @@ processLeaseMsg c deviceConn leaseMsg =
           -- delivery queue then (the processing failed after the grant was written), is sent now. A grant that is
           -- queued is not queued again (sendLeaseGrants).
           sendLeaseGrants c deviceConn
+          -- the test knob (E9vf11, leaseTestReqsHeld)
+          whenM (isJust <$> readTVarIO (leaseTestReqsHeld c)) $
+            whenM (withStore' c (`getConnHolds` connId)) $
+              atomically $ modifyTVar' (leaseTestReqsHeld c) $ fmap (M.insertWith (+) connId 1)
           -- E9vf11 (E8's check of b49d, fix (c)): the grant is not made here, in the thread that processes the
           -- messages, but by retryGrant, after this request is acknowledged and all that was received from the
           -- devices is processed (the full fence, leaseGrantFenceOpen): a notice of a forced takeover that waits in
