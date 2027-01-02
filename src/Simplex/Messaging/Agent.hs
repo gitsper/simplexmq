@@ -3444,6 +3444,14 @@ markStartSendsDirty _ = pure ()
 
 restoreLeasesOnStart :: AgentClient -> AM' ()
 restoreLeasesOnStart _ = pure ()
+
+-- no grants without the lease tables: leaseGrantMsgs stays empty
+deleteLeaseGrant :: DB.Connection -> ConnId -> Epoch -> IO ()
+deleteLeaseGrant _ _ _ = pure ()
+
+-- no connections to other devices: nothing was given to one
+reclaimGrants :: AgentClient -> ConnId -> AM ()
+reclaimGrants _ _ = pure ()
 #else
 -- | What this device knows of the leases of the user of a connection to another device, sent to it when the ratchet
 -- of the connection was agreed again, and before each confirmation (E9f3; E8, F18, Q1): the epochs of the forced
