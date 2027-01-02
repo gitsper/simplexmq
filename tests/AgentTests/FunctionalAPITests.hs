@@ -7761,9 +7761,9 @@ testRestoredWaitingDevices we =
     d13 <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
       withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
         d13 <- runRight $ do
-          (d12, d21) <- makeConnection a1 a2
+          (d21, d12) <- makeConnection a1 a2
           confirmDevices a1 d12 a2 d21
-          (d13, d31) <- makeConnection a1 a3
+          (d31, d13) <- makeConnection a1 a3
           confirmDevices a1 d13 a3 d31
           pure d13
         withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
