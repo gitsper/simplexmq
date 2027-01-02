@@ -118,6 +118,7 @@ module Simplex.Messaging.Agent.Store.SQLite.Lease
     setDeviceStateAsk,
     setDeviceRemovalCommitted,
     getUserStateAskHeld,
+    setDeviceRemovalsTold,
     clearDeviceStateAsk,
     setDeviceRcvRestoredEnd,
     setDeviceRcvLostUncommitted,
@@ -176,7 +177,8 @@ schemaMigrations =
     ("l20270117_e9vf3b_send_dirty", l20270117_e9vf3b_send_dirty, Just down_l20270117_e9vf3b_send_dirty),
     ("l20270118_e9vf10_restore", l20270118_e9vf10_restore, Just down_l20270118_e9vf10_restore),
     ("l20270118_e9vf10b_state_ask", l20270118_e9vf10b_state_ask, Just down_l20270118_e9vf10b_state_ask),
-    ("l20270119_e9vf10b_forget_rearmed", l20270119_e9vf10b_forget_rearmed, Just down_l20270119_e9vf10b_forget_rearmed)
+    ("l20270119_e9vf10b_forget_rearmed", l20270119_e9vf10b_forget_rearmed, Just down_l20270119_e9vf10b_forget_rearmed),
+    ("l20270119_e9vf10b_removal_told", l20270119_e9vf10b_removal_told, Just down_l20270119_e9vf10b_removal_told)
   ]
 
 -- | The list of lease migrations in ascending order by date
@@ -459,6 +461,23 @@ down_l20270119_e9vf10b_forget_rearmed :: Query
 down_l20270119_e9vf10b_forget_rearmed =
   [sql|
 ALTER TABLE device_conns DROP COLUMN forget_rearmed;
+|]
+
+-- | E9vf10c (E8's re-check 2, N1): removal_told, the client committed the removal of this forgotten device (it told the
+-- other devices), whether or not its forget made the others wait again. Set at every commit (setDeviceRemovalCommitted)
+-- and, for the removals committed before this column, when the client starts (setDeviceRemovalsTold). A forgotten
+-- device whose removal was told does not hold the state requests (getUserStateAskHeld), and a later restore does not
+-- count its forget as one that makes the others wait again: no commit of it is pending.
+l20270119_e9vf10b_removal_told :: Query
+l20270119_e9vf10b_removal_told =
+  [sql|
+ALTER TABLE device_conns ADD COLUMN removal_told INTEGER NOT NULL DEFAULT 0;
+|]
+
+down_l20270119_e9vf10b_removal_told :: Query
+down_l20270119_e9vf10b_removal_told =
+  [sql|
+ALTER TABLE device_conns DROP COLUMN removal_told;
 |]
 
 down_l20270118_e9vf10_restore :: Query
@@ -1510,7 +1529,7 @@ setRestoredDeviceConns db = do
         UPDATE device_conns
         SET rcv_restored = 1,
           rcv_lost = CASE WHEN forgotten = 0 THEN 1 ELSE rcv_lost END,
-          forget_rearmed = CASE WHEN forgotten = 1 AND removal_committed = 0 THEN 1 ELSE forget_rearmed END
+          forget_rearmed = CASE WHEN forgotten = 1 AND removal_told = 0 THEN 1 ELSE forget_rearmed END
         WHERE conn_id = ?
       |]
       (Only connId)
@@ -1607,9 +1626,16 @@ setDeviceStateAsk db connId askId = DB.execute db "UPDATE device_conns SET state
 -- cleared, and a message of it that cannot be decrypted is not a loss any more (setDeviceRcvLostUncommitted), as the
 -- state requests after the commit cover what it could still have done. Nothing for another device, and nothing for a
 -- device that no wait followed: a forgotten device that was lost stays fenced until it is gone (E8, F22 Q2).
+-- Every commit is recorded (removal_told; E8's re-check 2, N1).
 setDeviceRemovalCommitted :: DB.Connection -> ConnId -> IO ()
-setDeviceRemovalCommitted db connId =
+setDeviceRemovalCommitted db connId = do
+  DB.execute db "UPDATE device_conns SET removal_told = 1 WHERE conn_id = ? AND forgotten = 1" (Only connId)
   DB.execute db "UPDATE device_conns SET removal_committed = 1, rcv_lost = 0 WHERE conn_id = ? AND forgotten = 1 AND forget_rearmed = 1" (Only connId)
+
+-- | E9vf10c (E8's re-check 2, N1): the client says that it committed the removals of these forgotten devices (when it
+-- starts: those committed before removal_told existed). Only the record: their losses stay.
+setDeviceRemovalsTold :: DB.Connection -> [ConnId] -> IO ()
+setDeviceRemovalsTold db = mapM_ $ \connId -> DB.execute db "UPDATE device_conns SET removal_told = 1 WHERE conn_id = ? AND forgotten = 1" (Only connId)
 
 -- | E9vf10c: the user has a forgotten device whose forget made the others wait for their state again and whose removal
 -- was not committed (not deleted): the state requests wait for that commit, as an answer before it can predate the
@@ -1621,7 +1647,7 @@ getUserStateAskHeld db userId =
             db
             [sql|
               SELECT 1 FROM device_conns d JOIN connections c ON c.conn_id = d.conn_id
-              WHERE d.forgotten = 1 AND d.forget_rearmed = 1 AND d.removal_committed = 0 AND c.deleted = 0 AND c.user_id = ?
+              WHERE d.forgotten = 1 AND d.forget_rearmed = 1 AND d.removal_told = 0 AND c.deleted = 0 AND c.user_id = ?
               LIMIT 1
             |]
             (Only userId) ::
@@ -1646,7 +1672,7 @@ setDeviceRcvRestoredEnd db connId =
       SET rcv_restored = CASE
           WHEN EXISTS (
             SELECT 1 FROM device_conns f JOIN connections fc ON fc.conn_id = f.conn_id
-            WHERE f.forgotten = 1 AND f.forget_rearmed = 1 AND f.removal_committed = 0 AND fc.deleted = 0
+            WHERE f.forgotten = 1 AND f.forget_rearmed = 1 AND f.removal_told = 0 AND fc.deleted = 0
               AND fc.user_id = (SELECT user_id FROM connections WHERE conn_id = ?)
           ) THEN 3
           ELSE 0

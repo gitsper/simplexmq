@@ -124,6 +124,7 @@ module Simplex.Messaging.Agent
     restoredDeviceConnections,
     askDevicesLeaseState,
     sendDeviceLeaseState,
+    markDeviceRemovalsTold,
     getSentMsgIdsAfter,
     watchSentMsgs,
     releaseConnections,
@@ -853,6 +854,11 @@ askDevicesLeaseState c userId removedConnId_ again = withAgentEnv c $ do
           Just askId
             | again -> pure $ Just (connId, askId)
             | otherwise -> pure Nothing
+
+-- | E9vf10c (E8's re-check 2, N1): the client committed the removals of the devices of these connections before the
+-- agent recorded commits (removal_told), and says so when it starts: their forgets do not hold the state requests.
+markDeviceRemovalsTold :: AgentClient -> [ConnId] -> AE ()
+markDeviceRemovalsTold c connIds = withAgentEnv c $ withStore' c (`setDeviceRemovalsTold` connIds)
 
 -- | E9vf10c: the client of this device answers the state request of its main device (the ID) after it forgot the
 -- devices that the main device removed (the connections to them here that are still there): what this device knows of

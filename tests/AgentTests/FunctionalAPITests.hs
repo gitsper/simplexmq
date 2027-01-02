@@ -667,6 +667,8 @@ functionalAPITests ps = do
     it "should list the device that a restored profile waits for until the user forgets it" $ withSmpServer ps $ testRestoredWaitingDevices WaitedForgotten
     it "should make the other devices of a restored profile wait for a state request after the commit of a device forgotten before the backup" $ withSmpServer ps testRestoredForgottenBefore
     it "should keep the loss of a forgotten device that no restore waited for at the commit of a removal" $ withSmpServer ps testRemovalCommitNotRearmed
+    it "should end the quarantine of a restore when a device was forgotten and its removal committed before the backup" $ withSmpServer ps $ testRestoredAfterCommit CommitRecorded
+    it "should end the quarantine of a restore when the removal was committed before the agent recorded commits" $ withSmpServer ps $ testRestoredAfterCommit CommitOldDb
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -8018,6 +8020,81 @@ commitNotRearmed a1 d12 d13 = do
   withTransaction st $ \db -> markDeviceRcvLost db d12
   lost4 <- withTransaction st (`getDevicesRcvLost` [d12])
   unless lost4 $ expectationFailure "check 4: a loss of a forgotten device after the commit of its removal was ignored"
+
+data CommitCase = CommitRecorded | CommitOldDb
+  deriving (Eq, Show)
+
+-- | E9vf10c (E8's re-check 2, N1). The user forgot the third device (it is off, it never says that it left), and the
+-- removal was committed, outside any restore; then the backup. On the restored database the forget of the third device
+-- must not hold the state requests: no commit of it is pending. CommitRecorded: the agent recorded the commit
+-- (removal_told), and the quarantine ends when the second device answers the new keys. CommitOldDb: the commit was made
+-- before the agent recorded commits (the column is cleared before the backup); the second device's answer waits for a
+-- state request, the client says at its start which removals it committed (markDeviceRemovalsTold), and the request
+-- after that ends the wait.
+testRestoredAfterCommit :: HasTestEnv => CommitCase -> IO ()
+testRestoredAfterCommit cc =
+  withAgent 2 aCfg initAgentServers testDB2 $ \a2 -> do
+    (d12, d21, d13) <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
+        ids@(_, _, d13) <- runRight $ do
+          (d21, d12) <- makeConnection a1 a2
+          confirmDevices a1 d12 a2 d21
+          (d31, d13) <- makeConnection a1 a3
+          confirmDevices a1 d13 a3 d31
+          pure (d12, d21, d13)
+        withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
+          -- the user forgets the third device, and the chat commits the removal (no restore: no state request)
+          runRight_ $ forgetDeviceConnection a1 d13
+          asked <- runRight $ askDevicesLeaseState a1 1 (Just d13) False
+          unless (null asked) $ expectationFailure $ "setup: state requests at a commit without a restore: " <> show asked
+          when (cc == CommitOldDb) $ withTransaction (store $ agentEnv a1) (`DB.execute_` "UPDATE device_conns SET removal_told = 0")
+          threadDelay 500000
+        pure ids
+    markLeaseStoreRestored testDB
+    withEvents a2 $ \_ -> withAgent 1 aCfg initAgentServers testDB $ \a1 -> withEvents a1 $ \_ -> do
+      runRight_ $ subscribeAllConnections a1 False Nothing
+      case cc of
+        CommitRecorded ->
+          -- check 24: the answer of the second device to the new keys ends the wait and the quarantine
+          waitWaited "check 24: the quarantine did not end after a restore with a committed forgotten device" a1 []
+        CommitOldDb -> do
+          waitFence "check 25: the second device did not answer the new keys" $ not <$> withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d12])
+          -- the client's start: the removal of the third device was committed (its uid is in the removed list)
+          runRight_ $ markDeviceRemovalsTold a1 [d13]
+          -- check 25: then a state request is made to the second device, and its answer ends the wait
+          asked <- runRight $ askDevicesLeaseState a1 1 Nothing False
+          askId <- case asked of
+            [(c', k)] | c' == d12 -> pure k
+            _ -> expectationFailure ("check 25: the state requests after the client's start: " <> show asked) >> pure 0
+          answered <- runRight $ sendDeviceLeaseState a2 d21 askId []
+          unless answered $ expectationFailure "check 25: the state was not sent"
+          waitWaited "check 25: the answer to the state request did not end the wait" a1 []
+      q <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
+      when q $ expectationFailure "check 24: the quarantine did not end with the list"
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitWaited :: String -> AgentClient -> [ConnId] -> IO ()
+    waitWaited check c expected =
+      timeout 60_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> do
+          w <- runRight $ restoredDeviceConnections c 1
+          expectationFailure $ check <> " in 60 seconds: " <> show w <> ", expected " <> show expected
+      where
+        loop = do
+          w <- runRight $ restoredDeviceConnections c 1
+          unless (w == expected) $ threadDelay 200000 >> loop
+    waitFence :: String -> IO Bool -> IO ()
+    waitFence check action =
+      timeout 30_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> expectationFailure $ check <> " in 30 seconds"
+      where
+        loop = action >>= \isOpen -> unless isOpen $ threadDelay 200000 >> loop
 
 testForgottenGrantDropped :: HasTestEnv => IO ()
 testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do
