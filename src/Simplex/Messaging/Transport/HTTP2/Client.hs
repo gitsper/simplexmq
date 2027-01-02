@@ -22,6 +22,7 @@ module Simplex.Messaging.Transport.HTTP2.Client
     sendRequest,
     sendRequestWithProgress,
     sendRequestDirect,
+    progressTimeout,
   ) where
 
 import Control.Concurrent (threadDelay)
