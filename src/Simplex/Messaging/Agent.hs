@@ -122,6 +122,8 @@ module Simplex.Messaging.Agent
     abandonConnections,
     connectionLeases,
     restoredDeviceConnections,
+    askDevicesLeaseState,
+    sendDeviceLeaseState,
     getSentMsgIdsAfter,
     watchSentMsgs,
     releaseConnections,
@@ -779,8 +781,9 @@ takeConnectionForced c userId = withAgentEnv c . takeConnectionForced' c userId
 -- deleted unread loses a notice, and a forgotten device that still runs must be fenced by later takeovers).
 forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
 forgetDeviceConnection c connId = withAgentEnv c $ do
-  -- E9vf10c: the order matters for the restore quarantine: the loss that the restore set is cleared only with the forget
-  withStore' c $ \db -> clearDeviceRestoredForgotten db connId >> setDeviceConnForgotten db connId
+  -- E9vf10c: a device that the restore quarantine waits for: its flags are cleared and the other devices wait again
+  -- (forgetRestoredDevice), in one transaction with the forget
+  withStore' c $ \db -> forgetRestoredDevice db connId >> setDeviceConnForgotten db connId
   -- E9vf4: the forget is the user's sign that the device is gone, so a notice that its router refused with AUTH
   -- counts as read now (authNoticeWaits in runSmpQueueMsgDelivery). Its delivery tries again at once, not after the
   -- slow retry interval: a forced takeover or a removal that waits for it ends.
@@ -824,6 +827,30 @@ connectionLeases c userId = withAgentEnv c $ withStore' c (`getUserConnLeases` u
 -- (there is no event): to say which device the profile waits for, and that a device that is gone can be forgotten.
 restoredDeviceConnections :: AgentClient -> UserId -> AE [ConnId]
 restoredDeviceConnections c userId = withAgentEnv c $ withStore' c (`getUserDevicesRestoredWaiting` userId)
+
+-- | E9vf10c (E8, research/E8-check-E9vf10-forget.md): the client committed the removal of a device that it forgot (it
+-- told the other devices, after the notice of the removal aged). The forgotten devices of the user are committed here
+-- too (their loss is cleared, and a message of them that cannot be decrypted is not a loss any more: F22 (d)), and
+-- each device connection that waits again after the forget (rcv_restored 3) gets a new request ID. The client sends it
+-- to that device after its "removed", in the same stream; only the LMStateDone with it ends the wait.
+askDevicesLeaseState :: AgentClient -> UserId -> AE [(ConnId, Int64)]
+askDevicesLeaseState c userId = withAgentEnv c $ do
+  g <- asks random
+  withStore' c $ \db -> do
+    setUserRemovalsCommitted db userId
+    conns <- getDeviceConnsStateAsk db userId
+    forM conns $ \connId -> do
+      askId <- either (const 0) id . smpDecode <$> atomically (C.randomBytes 8 g)
+      setDeviceStateAsk db connId askId
+      pure (connId, askId)
+
+-- | E9vf10c: the client of this device answers the state request of its main device (the ID) after it forgot the
+-- device that the main device removed: what this device knows of the leases now, then LMStateDone with the ID.
+sendDeviceLeaseState :: AgentClient -> ConnId -> Int64 -> AE ()
+sendDeviceLeaseState c deviceConnId askId = withAgentEnv c $ do
+  (forced, removed) <- withStore' c $ \db -> (,) <$> getUserForcedEpochs db deviceConnId <*> deviceConnForgotten db deviceConnId
+  forM_ (map (uncurry LMForced) forced <> [LMRemoved | removed] <> [LMStateDone askId]) $
+    void . sendMessage' c deviceConnId PQEncOn SMP.noMsgFlags . smpEncode . DMLease
 
 -- | The messages of the client (A_MSG) that the agent of this device took for the connection since the client began
 -- to watch it (watchSentMsgs), with a number after this one, in their order. A client that was stopped after
@@ -3474,7 +3501,7 @@ requestConnection' c userId connId = do
   -- of a message of this device there without the leases sent again. No connection has an empty ID.
   when (B.null connId) $ throwE $ CMD PROHIBITED "requestConnection: empty connection ID"
   -- and one that starts with reportMarker as LMReport (E9vf3b); no connection ID does
-  when (reportMarker `B.isPrefixOf` connId) $ throwE $ CMD PROHIBITED "requestConnection: bad connection ID"
+  when (reportMarker `B.isPrefixOf` connId || stateDoneMarker `B.isPrefixOf` connId) $ throwE $ CMD PROHIBITED "requestConnection: bad connection ID"
   -- the model's quarantine (E9f3b; E8, F11, Q1 (b)): a device whose router answered AUTH for a queue of a device does
   -- not ask for connections (Want, Request) while that device connection is there
   whenM (withStore' c (`getUserDevicesRcvAuth` userId)) $ throwE $ CMD PROHIBITED "requestConnection: a queue of a device connection is not at its router"
@@ -4466,7 +4493,11 @@ processLeaseMsg c deviceConn leaseMsg =
     -- again before it (deviceLeaseState; E9f3; E8, F18 and F19, (i)). Only from a device that the user confirmed: the
     -- lease messages of another one are ignored, so its state was not read.
     -- It also ends the quarantine after a restore for this device (R-RESTORE, E9vf10).
-    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False >> setDeviceRcvRestored db deviceConnId 0
+    -- Not the wait after the forget of a device (rcv_restored 3, E9vf10c): an LMStateEnd of the device can have been built
+    -- before it forgot that device.
+    LMStateEnd -> withStore' c $ \db -> setDeviceRcvLost db deviceConnId False >> setDeviceRcvRestoredEnd db deviceConnId
+    -- E9vf10c: the answer to the state request with this ID (askDevicesLeaseState) ends that wait; another ID does not
+    LMStateDone {askId} -> withStore' c $ \db -> clearDeviceStateAsk db deviceConnId askId
   where
     connUser connId = either (const Nothing) (\(SomeConn _ conn) -> Just $ (\ConnData {userId = u} -> u) $ toConnData conn) <$> withStore' c (`getConn` connId)
     notOtherUser connId = maybe True (== userId) <$> connUser connId

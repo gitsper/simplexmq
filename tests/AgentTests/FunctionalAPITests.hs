@@ -7759,20 +7759,20 @@ data WaitedEnd = WaitedAnswers | WaitedForgotten
 testRestoredWaitingDevices :: HasTestEnv => WaitedEnd -> IO ()
 testRestoredWaitingDevices we =
   withAgent 2 aCfg initAgentServers testDB2 $ \a2 -> do
-    d13 <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    (d12, d21, d13) <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
       withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
-        d13 <- runRight $ do
+        ids <- runRight $ do
           (d21, d12) <- makeConnection a1 a2
           confirmDevices a1 d12 a2 d21
           (d31, d13) <- makeConnection a1 a3
           confirmDevices a1 d13 a3 d31
-          pure d13
+          pure (d12, d21, d13)
         withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
           -- check 1: no restore, no device is waited for
           w1 <- runRight $ restoredDeviceConnections a1 1
           unless (null w1) $ expectationFailure $ "check 1: devices waited for without a restore: " <> show w1
           threadDelay 500000
-        pure d13
+        pure ids
     -- the third device stays offline; the first device starts on a database that the chat imported
     markLeaseStoreRestored testDB
     withEvents a2 $ \_ -> withAgent 1 aCfg initAgentServers testDB $ \a1 -> withEvents a1 $ \_ -> do
@@ -7793,20 +7793,45 @@ testRestoredWaitingDevices we =
             waitWaited "check 4: the list did not empty when the third device answered" a1 []
             checkQuarantineEnded a1
         WaitedForgotten -> do
-          -- check 6 (E9vf10c): the fence for the forget of the third device is open without it (the client's forget
-          -- is allowed), while the fence of the devices is closed by its quarantine
+          -- check 6 (E9vf10c): the fence for the forget of the third device is open without the loss of it (the
+          -- client's forget is allowed), while the fence of the devices is closed by its quarantine
           waitFence "check 6: the fence for the forget of the third device did not open" $ runReaderT (userDevicesFenceOpenForget a1 1 d13) (agentEnv a1)
           open6 <- runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
           when open6 $ expectationFailure "check 6: the fence of the devices is open while the third device is in the quarantine"
           runRight_ $ forgetDeviceConnection a1 d13
-          -- check 4: the user forgot the third device: no device is waited for
+          -- check 4 (E9vf10c, E8's fix): the forget does not end the quarantine: the second device is waited for
+          -- again, until it answers the state request after the removal was committed
           w4 <- runRight $ restoredDeviceConnections a1 1
-          unless (null w4) $ expectationFailure $ "check 4: the list after the user forgot the third device: " <> show w4
-          checkQuarantineEnded a1
+          unless (w4 == [d12]) $ expectationFailure $ "check 4: the list after the user forgot the third device: " <> show w4 <> ", expected " <> show ([d12] :: [ConnId])
+          q4 <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
+          unless q4 $ expectationFailure "check 4: the forget ended the quarantine"
           -- check 7 (E9vf10c): the forget cleared the loss that the restore set, and the fence of the devices opens
+          -- (the commit of the removal waits for it)
           lost7 <- withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d13])
           when lost7 $ expectationFailure "check 7: the forgotten device still counts as lost"
           waitFence "check 7: the fence of the devices did not open after the forget" $ runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
+          -- check 9: requests and forced takeovers stay refused as restored
+          refusedRestored "check 9" a1 True
+          -- check 10: an LMStateEnd of the second device (after a resync that it starts) does not end the wait
+          void $ runRight $ synchronizeRatchet a2 d21 PQSupportOn True
+          threadDelay 8000000
+          w10 <- runRight $ restoredDeviceConnections a1 1
+          unless (w10 == [d12]) $ expectationFailure $ "check 10: an LMStateEnd ended the wait after the forget: " <> show w10
+          -- the removal is committed (the client calls it after it told the devices): one request, to the second device
+          asked <- runRight $ askDevicesLeaseState a1 1
+          askId <- case asked of
+            [(c', k)] | c' == d12 -> pure k
+            _ -> expectationFailure ("the state requests: " <> show asked) >> pure 0
+          -- check 11: an answer to another request does not end the wait
+          runRight_ $ sendDeviceLeaseState a2 d21 (askId + 1)
+          threadDelay 3000000
+          w11 <- runRight $ restoredDeviceConnections a1 1
+          unless (w11 == [d12]) $ expectationFailure $ "check 11: the answer to another request ended the wait: " <> show w11
+          -- check 12: the answer to the request ends it, and requests and forced takeovers are no longer refused as restored
+          runRight_ $ sendDeviceLeaseState a2 d21 askId
+          waitWaited "check 12: the answer to the state request did not end the wait" a1 []
+          checkQuarantineEnded a1
+          refusedRestored "check 12" a1 False
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
@@ -7824,6 +7849,17 @@ testRestoredWaitingDevices we =
         loop = do
           w <- runRight $ restoredDeviceConnections c 1
           unless (w == expected) $ threadDelay 200000 >> loop
+    -- a request and a forced takeover (of a connection that this device does not have) are refused because the
+    -- database was restored (True), or not for that reason (False)
+    refusedRestored :: String -> AgentClient -> Bool -> IO ()
+    refusedRestored check c expected = do
+      ra <- runExceptT $ requestConnection c 1 "no such connection"
+      rb <- runExceptT $ takeConnectionForced c 1 "no such connection"
+      let restored = \case
+            Left (A.CMD PROHIBITED e) -> "the database was restored" `isInfixOf` e
+            _ -> False
+      unless (restored ra == expected && restored rb == expected) $
+        expectationFailure $ check <> ": the request and the forced takeover, expected refused as restored: " <> show expected <> ", got " <> show (ra, rb)
     waitFence :: String -> IO Bool -> IO ()
     waitFence check action =
       timeout 30_000000 loop >>= \case

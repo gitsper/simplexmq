@@ -373,8 +373,8 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (getUserDevicesRestoredWaiting)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth, setDeviceRcvLost)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getUserDevicesRestoredWaiting, setDeviceRcvLostUncommitted)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth)
 #endif
 
 checkConstraint :: StoreError -> IO (Either StoreError a) -> IO (Either StoreError a)
@@ -2692,7 +2692,7 @@ markDeviceRcvLost :: DB.Connection -> ConnId -> IO ()
 #if defined(dbPostgres)
 markDeviceRcvLost _ _ = pure ()
 #else
-markDeviceRcvLost db connId = setDeviceRcvLost db connId True
+markDeviceRcvLost = setDeviceRcvLostUncommitted
 #endif
 
 -- | A SEND of this leased connection may reach the router at a time that this device does not know (E9vf3b, R-REPORT:

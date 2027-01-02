@@ -2262,20 +2262,20 @@ userDevicesFenceOpen c userId except_ =
     Nothing -> pure False
 
 -- | E9vf10c: the fence of the devices of the user for the client's forget of this device connection: as
--- userDevicesFenceOpen (before a send), without the device connection when the quarantine after a restore waits for
--- it (rcv_restored > 0). Its loss was set by the restore, not by a message of it, and the user's confirmation that it
--- is gone is the exit (LeaseX's QuarExit); without this, the forget that ends the quarantine would be refused by the
--- fence that the quarantine closed. The other devices count as before. A store error closes it.
+-- userDevicesFenceOpen (before a send), except that the loss of this device connection (rcv_lost) does not close it
+-- when the quarantine after a restore waits for it (rcv_restored > 0): that loss was set by the restore (or means the
+-- same), and the forget is the one membership step that the exit of the quarantine needs. Its queues, their sessions,
+-- their unacknowledged messages and AUTH (rcv_auth) still count, and so does every other device. The forget does not end
+-- the quarantine by itself (forgetRestoredDevice; E8, research/E8-check-E9vf10-forget.md). A store error closes it.
 userDevicesFenceOpenForget :: AgentClient -> UserId -> ConnId -> AM' Bool
 userDevicesFenceOpenForget c userId deviceConnId =
   leaseUserDeviceConns c userId >>= \case
     Nothing -> pure False
+    Just [] -> pure True
     Just deviceConnIds ->
       either (const Nothing) Just <$> runExceptT (withStore' c (`userDevicesRestoredWaiting` userId)) >>= \case
         Nothing -> pure False
-        Just restored -> do
-          let conns = if deviceConnId `elem` restored then filter (/= deviceConnId) deviceConnIds else deviceConnIds
-          if null conns then pure True else deviceFenceOpen c fenceSend conns
+        Just restored -> isJust <$> deviceFenceOpenAtLost c fenceSend (if deviceConnId `elem` restored then Just deviceConnId else Nothing) deviceConnIds
 
 -- | The client of the user does not know every device of the user now (E9m; E8, F19): a message of a device that
 -- could not be decrypted can have been the message of its main device that a device was added, and the client waits
@@ -2303,11 +2303,16 @@ deviceFenceOpen c chk deviceConnIds = isJust <$> deviceFenceOpenAt c chk deviceC
 
 -- | The time when the fence was found open (E9vf3), or Nothing when it is closed
 deviceFenceOpenAt :: AgentClient -> FenceCheck -> [ConnId] -> AM' (Maybe FenceTime)
-deviceFenceOpenAt c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} deviceConnIds = do
+deviceFenceOpenAt c chk = deviceFenceOpenAtLost c chk Nothing
+
+-- | As deviceFenceOpenAt, without the loss (rcv_lost) of this device connection (E9vf10c, userDevicesFenceOpenForget).
+deviceFenceOpenAtLost :: AgentClient -> FenceCheck -> Maybe ConnId -> [ConnId] -> AM' (Maybe FenceTime)
+deviceFenceOpenAtLost c FenceCheck {fencePing, fenceWaitRcv, fenceExcept, fenceWindowOnly} lostExcept deviceConnIds = do
   cfg <- asks $ leaseFence . config
   -- A message of a device that could not be decrypted here can have been a notice of a forced takeover: closed until
   -- the device sent what it knows of the leases again (E9f3; E8, F18, Q1). A store error closes it too.
-  lost <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvLost` deviceConnIds))
+  let lostConnIds = maybe deviceConnIds (\x -> filter (/= x) deviceConnIds) lostExcept
+  lost <- either (const True) id <$> runExceptT (withStore' c (`devicesRcvLost` lostConnIds))
   -- The router of a queue of a device answered AUTH here: the device may have sent a notice that the router refused,
   -- and the device counts it as read. Closed while the device connection is there (E9f3b; E8, F11, Q1 (b): the
   -- model's quarantine). A store error closes it too.
