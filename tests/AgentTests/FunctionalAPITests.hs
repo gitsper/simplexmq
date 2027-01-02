@@ -151,6 +151,8 @@ import Simplex.Messaging.Notifications.Types (NtfAgentSubStatus (NASNew), NtfSub
 #else
 import Simplex.Messaging.Agent.Client (setUserDevicesListWait, userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Client (userDevicesFenceOpenForget)
+import Simplex.Messaging.Agent.Client (fenceSend, leaseFenceOpen)
+import Simplex.Messaging.Agent.Store.AgentStore (markDeviceRcvLost)
 import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..))
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (..), Epoch (..), LeaseMsg (..), grantPartSize, noEpoch, reportMarker)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (ConnLease (..), LeaseGrantState (..), LeaseLogEntry (..), LeaseLogEvent (..), getConnLease, getConnReportPending, getConnSendDirty, getDevicesRcvAuth, getLastInternalId, getLeaseGrantState, getLeaseLog, getLeaseNotice, getLeaseRequestProbes, getLeaseRequestsSent, getPendingSndMsgs, getDevicesRcvLost, getUserDevicesRcvRestored, getUserForcedEpochs, markLeaseStoreRestored, setConnHolds, setConnLease, setDeviceRcvLost, setLeaseNotice)
@@ -663,6 +665,8 @@ functionalAPITests ps = do
     it "should not detect a database restored with its identity file and without the mark (a named limit)" $ withSmpServer ps $ testRestoredDropsLeases RestoredUndetected
     it "should list the device that a restored profile waits for until it answers the new keys with its leases" $ withSmpServer ps $ testRestoredWaitingDevices WaitedAnswers
     it "should list the device that a restored profile waits for until the user forgets it" $ withSmpServer ps $ testRestoredWaitingDevices WaitedForgotten
+    it "should make the other devices of a restored profile wait for a state request after the commit of a device forgotten before the backup" $ withSmpServer ps testRestoredForgottenBefore
+    it "should keep the loss of a forgotten device that no restore waited for at the commit of a removal" $ withSmpServer ps testRemovalCommitNotRearmed
 #endif
     it "should send messages to the 2 connections" $ withSmpServer ps testSendMessagesB2
   describe "Async agent commands" $ do
@@ -7759,14 +7763,16 @@ data WaitedEnd = WaitedAnswers | WaitedForgotten
 testRestoredWaitingDevices :: HasTestEnv => WaitedEnd -> IO ()
 testRestoredWaitingDevices we =
   withAgent 2 aCfg initAgentServers testDB2 $ \a2 -> do
-    (d12, d21, d13) <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+    (d12, d21, d13, c12) <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
       withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
         ids <- runRight $ do
           (d21, d12) <- makeConnection a1 a2
           confirmDevices a1 d12 a2 d21
           (d31, d13) <- makeConnection a1 a3
           confirmDevices a1 d13 a3 d31
-          pure (d12, d21, d13)
+          -- a connection of the user that is not to a device (for the lease fence of check 19)
+          (_, c12) <- makeConnection a1 a2
+          pure (d12, d21, d13, c12)
         withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
           -- check 1: no restore, no device is waited for
           w1 <- runRight $ restoredDeviceConnections a1 1
@@ -7810,6 +7816,10 @@ testRestoredWaitingDevices we =
           lost7 <- withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d13])
           when lost7 $ expectationFailure "check 7: the forgotten device still counts as lost"
           waitFence "check 7: the fence of the devices did not open after the forget" $ runReaderT (userDevicesFenceOpen a1 1 Nothing) (agentEnv a1)
+          -- check 19 (E8's re-check, 4): the lease fence of a connection of the user is closed for sending while the second
+          -- device is waited for (the fence of the devices is open: check 7)
+          open19 <- runReaderT (leaseFenceOpen a1 fenceSend c12) (agentEnv a1)
+          when open19 $ expectationFailure "check 19: the lease fence for sending is open while a device waits for the state request"
           -- check 9: requests and forced takeovers stay refused as restored
           refusedRestored "check 9" a1 True
           -- check 10: an LMStateEnd of the second device (after a resync that it starts) does not end the wait
@@ -7818,20 +7828,36 @@ testRestoredWaitingDevices we =
           w10 <- runRight $ restoredDeviceConnections a1 1
           unless (w10 == [d12]) $ expectationFailure $ "check 10: an LMStateEnd ended the wait after the forget: " <> show w10
           -- the removal is committed (the client calls it after it told the devices): one request, to the second device
-          asked <- runRight $ askDevicesLeaseState a1 1
+          asked <- runRight $ askDevicesLeaseState a1 1 (Just d13) False
           askId <- case asked of
             [(c', k)] | c' == d12 -> pure k
             _ -> expectationFailure ("the state requests: " <> show asked) >> pure 0
+          -- check 20 (E8's re-check, 4): asked again when the client starts, a request that was made is given again with
+          -- its ID; asked again otherwise, nothing
+          again20 <- runRight $ askDevicesLeaseState a1 1 Nothing True
+          unless (again20 == asked) $ expectationFailure $ "check 20: the requests given again at the start: " <> show again20 <> ", expected " <> show asked
+          none20 <- runRight $ askDevicesLeaseState a1 1 Nothing False
+          unless (null none20) $ expectationFailure $ "check 20: a request made again without the start: " <> show none20
+          -- check 22 (E8's re-check, 2): the second device does not answer while its agent has not forgotten a connection
+          -- that the client names as removed (here its connection to the first device, which it did not forget)
+          answered22 <- runRight $ sendDeviceLeaseState a2 d21 askId [d21]
+          when answered22 $ expectationFailure "check 22: the state was sent while a removed device is not forgotten"
+          threadDelay 3000000
+          w22 <- runRight $ restoredDeviceConnections a1 1
+          unless (w22 == [d12]) $ expectationFailure $ "check 22: the wait ended without the forget on the second device: " <> show w22
           -- check 11: an answer to another request does not end the wait
-          runRight_ $ sendDeviceLeaseState a2 d21 (askId + 1)
+          void $ runRight $ sendDeviceLeaseState a2 d21 (askId + 1) []
           threadDelay 3000000
           w11 <- runRight $ restoredDeviceConnections a1 1
           unless (w11 == [d12]) $ expectationFailure $ "check 11: the answer to another request ended the wait: " <> show w11
           -- check 12: the answer to the request ends it, and requests and forced takeovers are no longer refused as restored
-          runRight_ $ sendDeviceLeaseState a2 d21 askId
+          answered12 <- runRight $ sendDeviceLeaseState a2 d21 askId []
+          unless answered12 $ expectationFailure "check 12: the state was not sent"
           waitWaited "check 12: the answer to the state request did not end the wait" a1 []
           checkQuarantineEnded a1
           refusedRestored "check 12" a1 False
+          -- check 19: the lease fence for sending opens again
+          waitFence "check 19: the lease fence for sending did not open after the wait ended" $ runReaderT (leaseFenceOpen a1 fenceSend c12) (agentEnv a1)
   where
     aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
     withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
@@ -7872,6 +7898,121 @@ testRestoredWaitingDevices we =
     checkQuarantineEnded c = do
       q <- withTransaction (store $ agentEnv c) (`getUserDevicesRcvRestored` 1)
       when q $ expectationFailure "check 5: the quarantine did not end with the list of the devices waited for"
+
+-- | E9vf10c (E8's re-check of E9vf10c, 6 (ii) and 5). The user forgot the third device (it is off) before the backup, and
+-- the removal was not committed then. On the restored database the forgotten device is not waited for and has no loss of
+-- the restore (the forget is the user's exit for it), but its forget counts as one that made the others wait again:
+-- the second device's answer to the new keys (LMStateEnd) can predate its own forget of the third device, so it waits
+-- for the state request after the commit. No request is made before the commit.
+testRestoredForgottenBefore :: HasTestEnv => IO ()
+testRestoredForgottenBefore =
+  withAgent 2 aCfg initAgentServers testDB2 $ \a2 -> do
+    (d12, d21, d13) <- withAgent 1 aCfg initAgentServers testDB $ \a1 ->
+      withAgent 3 aCfg initAgentServers testDB3 $ \a3 -> do
+        ids@(_, _, d13) <- runRight $ do
+          (d21, d12) <- makeConnection a1 a2
+          confirmDevices a1 d12 a2 d21
+          (d31, d13) <- makeConnection a1 a3
+          confirmDevices a1 d13 a3 d31
+          pure (d12, d21, d13)
+        withEvents a1 $ \_ -> withEvents a2 $ \_ -> withEvents a3 $ \_ -> do
+          -- the user forgets the third device; the chat did not commit the removal (the backup is made now)
+          runRight_ $ forgetDeviceConnection a1 d13
+          threadDelay 500000
+        pure ids
+    -- the third device stays offline; the first device starts on a database that the chat imported
+    markLeaseStoreRestored testDB
+    withEvents a2 $ \_ -> withAgent 1 aCfg initAgentServers testDB $ \a1 -> withEvents a1 $ \_ -> do
+      runRight_ $ subscribeAllConnections a1 False Nothing
+      -- check 13: the forgotten device is not waited for (E8's re-check, 5: the restore sets rcv_restored on it too)
+      w13 <- runRight $ restoredDeviceConnections a1 1
+      unless (w13 == [d12]) $ expectationFailure $ "check 13: the devices waited for after the restore: " <> show w13 <> ", expected " <> show ([d12] :: [ConnId])
+      -- check 14: the restore set no loss for the forgotten device
+      lost14 <- withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d13])
+      when lost14 $ expectationFailure "check 14: the restore set a loss for the device that the user forgot before the backup"
+      -- check 15: the second device answered the new keys (its loss is cleared), and it still waits
+      waitFence "check 15: the second device did not answer the new keys" $ not <$> withTransaction (store $ agentEnv a1) (`getDevicesRcvLost` [d12])
+      threadDelay 1000000
+      w15 <- runRight $ restoredDeviceConnections a1 1
+      unless (w15 == [d12]) $ expectationFailure $ "check 15: the answer to the new keys ended the wait before the commit of the forgotten device: " <> show w15
+      q15 <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
+      unless q15 $ expectationFailure "check 15: the quarantine ended before the commit of the forgotten device"
+      -- check 16: no state request before the commit
+      asked16 <- runRight $ askDevicesLeaseState a1 1 Nothing False
+      unless (null asked16) $ expectationFailure $ "check 16: state requests before the commit: " <> show asked16
+      -- check 17: the commit makes the request to the second device
+      asked <- runRight $ askDevicesLeaseState a1 1 (Just d13) False
+      askId <- case asked of
+        [(c', k)] | c' == d12 -> pure k
+        _ -> expectationFailure ("check 17: the state requests at the commit: " <> show asked) >> pure 0
+      -- check 18: its answer ends the wait and the quarantine
+      answered <- runRight $ sendDeviceLeaseState a2 d21 askId []
+      unless answered $ expectationFailure "check 18: the state was not sent"
+      waitWaited "check 18: the answer to the state request did not end the wait" a1 []
+      q18 <- withTransaction (store $ agentEnv a1) (`getUserDevicesRcvRestored` 1)
+      when q18 $ expectationFailure "check 18: the quarantine did not end with the answer"
+  where
+    aCfg = agentCfg {leaseFence = FenceConfig {fenceInterval = 2, fenceGrace = 0.5}, messageRetryInterval = fastMessageRetryInterval}
+    withEvents :: AgentClient -> (TVar [ATransmission] -> IO a) -> IO a
+    withEvents c action = do
+      ev <- newTVarIO ([] :: [ATransmission])
+      withAsync (forever (pGet c >>= \t -> atomically $ modifyTVar' ev (<> [t])) :: IO ()) $ \_ -> action ev
+    waitWaited :: String -> AgentClient -> [ConnId] -> IO ()
+    waitWaited check c expected =
+      timeout 60_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> do
+          w <- runRight $ restoredDeviceConnections c 1
+          expectationFailure $ check <> " in 60 seconds: " <> show w <> ", expected " <> show expected
+      where
+        loop = do
+          w <- runRight $ restoredDeviceConnections c 1
+          unless (w == expected) $ threadDelay 200000 >> loop
+    waitFence :: String -> IO Bool -> IO ()
+    waitFence check action =
+      timeout 30_000000 loop >>= \case
+        Just () -> pure ()
+        Nothing -> expectationFailure $ check <> " in 30 seconds"
+      where
+        loop = action >>= \isOpen -> unless isOpen $ threadDelay 200000 >> loop
+
+-- | E9vf10c (E8's re-check, 6 (i)): the commit of the removal of a forgotten device that no restore quarantine waited for
+-- changes nothing of the losses. The third device's message could not be decrypted here (lost), and the user forgot the
+-- second and the third device; the client commits the removal of the second one. The third device stays lost (fenced
+-- until it is gone: E8, F22 Q2), and a later loss of the second device still counts.
+testRemovalCommitNotRearmed :: HasTestEnv => IO ()
+testRemovalCommitNotRearmed = withAgentClients3 $ \a1 a2 a3 -> do
+  (d12, d13) <- runRight $ do
+    (d21, d12) <- makeConnection a1 a2
+    confirmDevices a1 d12 a2 d21
+    (d31, d13) <- makeConnection a1 a3
+    confirmDevices a1 d13 a3 d31
+    pure (d12, d13)
+  withEvents a1 $ withEvents a2 $ withEvents a3 $ commitNotRearmed a1 d12 d13
+  where
+    withEvents :: AgentClient -> IO () -> IO ()
+    withEvents c = withAsync (forever (void $ pGet c) :: IO ()) . const
+
+commitNotRearmed :: HasCallStack => AgentClient -> ConnId -> ConnId -> IO ()
+commitNotRearmed a1 d12 d13 = do
+  let st = store $ agentEnv a1
+  -- as the agent does on A_CRYPTO of the third device
+  withTransaction st $ \db -> markDeviceRcvLost db d13
+  -- check 1: it counts as lost
+  lost1 <- withTransaction st (`getDevicesRcvLost` [d13])
+  unless lost1 $ expectationFailure "check 1: the loss of the third device was not recorded"
+  runRight_ $ forgetDeviceConnection a1 d13
+  runRight_ $ forgetDeviceConnection a1 d12
+  -- check 2: the commit of the removal of the second device makes no state request
+  asked <- runRight $ askDevicesLeaseState a1 1 (Just d12) False
+  unless (null asked) $ expectationFailure $ "check 2: state requests at the commit without a restore: " <> show asked
+  -- check 3: the third device is still lost
+  lost3 <- withTransaction st (`getDevicesRcvLost` [d13])
+  unless lost3 $ expectationFailure "check 3: the commit of another removal cleared the loss of a forgotten device"
+  -- check 4: a later loss of the second device counts
+  withTransaction st $ \db -> markDeviceRcvLost db d12
+  lost4 <- withTransaction st (`getDevicesRcvLost` [d12])
+  unless lost4 $ expectationFailure "check 4: a loss of a forgotten device after the commit of its removal was ignored"
 
 testForgottenGrantDropped :: HasTestEnv => IO ()
 testForgottenGrantDropped = withAgentClients3 $ \a1 b a2 -> runRight_ $ do

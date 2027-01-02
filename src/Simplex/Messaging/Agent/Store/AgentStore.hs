@@ -73,6 +73,7 @@ module Simplex.Messaging.Agent.Store.AgentStore
     getDeviceConns,
     getUserDeviceConns,
     userDevicesRestoredWaiting,
+    devicesStateWait,
     getConnDeviceConns,
     deleteOrphanLeases,
     getDeletedConn,
@@ -373,7 +374,7 @@ import Database.PostgreSQL.Simple.SqlQQ (sql)
 import Database.SQLite.Simple (FromRow (..), Only (..), Query (..), ToRow (..), field, (:.) (..))
 import qualified Database.SQLite.Simple as SQL
 import Database.SQLite.Simple.QQ (sql)
-import Simplex.Messaging.Agent.Store.SQLite.Lease (getUserDevicesRestoredWaiting, setDeviceRcvLostUncommitted)
+import Simplex.Messaging.Agent.Store.SQLite.Lease (getDevicesStateWait, getUserDevicesRestoredWaiting, setDeviceRcvLostUncommitted)
 import Simplex.Messaging.Agent.Store.SQLite.Lease (deleteOrphanConnLeases, getConnDeviceConnIds, getConnHolds, getDeviceConn, getDeviceConnGone, getDeviceConnIds, getDevicesRcvAuth, getDevicesRcvLost, getNotHeldConnIds, getUserDeviceConnIds, keepConnLeaseTombstone, setConnSendDirty, setDeviceRcvAuth)
 #endif
 
@@ -2753,6 +2754,14 @@ userDevicesRestoredWaiting :: DB.Connection -> UserId -> IO [ConnId]
 userDevicesRestoredWaiting _ _ = pure []
 #else
 userDevicesRestoredWaiting = getUserDevicesRestoredWaiting
+#endif
+
+-- | E9vf10c: one of these device connections waits for the answer to a state request (leaseFenceOpen, before a send).
+devicesStateWait :: DB.Connection -> [ConnId] -> IO Bool
+#if defined(dbPostgres)
+devicesStateWait _ _ = pure False
+#else
+devicesStateWait = getDevicesStateWait
 #endif
 
 -- | The connections to the other devices of the user of this connection.

@@ -2219,7 +2219,7 @@ leaseFenceOpen c chk connId =
   leaseConnDeviceConns c connId >>= \case
     Just deviceConnIds
       | null deviceConnIds || connId `elem` deviceConnIds -> pure True
-      | otherwise -> deviceFenceOpen c chk deviceConnIds
+      | otherwise -> stateWaitClosed c chk deviceConnIds >>= \closed -> if closed then pure False else deviceFenceOpen c chk deviceConnIds
     Nothing -> pure False
 
 -- | As leaseFenceOpen, with the time when the fence was found open (E9vf3): the send-by time of a SEND starts there.
@@ -2229,8 +2229,21 @@ leaseFenceOpenAt c chk connId =
   leaseConnDeviceConns c connId >>= \case
     Just deviceConnIds
       | null deviceConnIds || connId `elem` deviceConnIds -> pure $ Just Nothing
-      | otherwise -> fmap Just <$> deviceFenceOpenAt c chk deviceConnIds
+      | otherwise -> stateWaitClosed c chk deviceConnIds >>= \closed -> if closed then pure Nothing else fmap Just <$> deviceFenceOpenAt c chk deviceConnIds
     Nothing -> pure Nothing
+
+-- | E9vf10c (E8's re-check, 4): before a send on a connection of the user (fenceSend, the check that waits for what was
+-- received), the fence is closed while a device waits for the answer to a state request after the forget of a device
+-- that the restore quarantine waited for (rcv_restored 3): as LeaseX's quarantined device, this device does not send on
+-- a connection that it got by a grant meanwhile. Only the lease fence of a connection: the fence of the devices stays
+-- open (the client commits the removal with it, and the state request follows the commit). A store error closes it.
+stateWaitClosed :: AgentClient -> FenceCheck -> [ConnId] -> AM' Bool
+stateWaitClosed c FenceCheck {fenceWaitRcv} deviceConnIds
+  | fenceWaitRcv = do
+      closed <- either (const True) id <$> runExceptT (withStore' c (`devicesStateWait` deviceConnIds))
+      when closed $ liftIO $ atomically $ writeTVar (leaseFenceWhy c) "state"
+      pure closed
+  | otherwise = pure False
 
 -- | The send-by time of a SEND whose fence was found open at the time (E9vf3), with the delay of the test knob when it
 -- is set for the connection (it is used once).
